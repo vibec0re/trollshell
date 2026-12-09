@@ -43,6 +43,7 @@
 //! cadence here plus one key in `agents.toml`, and nothing else moves.
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use hytte_config::xdg::Layers;
@@ -53,6 +54,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::config::{self, AgentsConfig, AgentsFile};
 use crate::hive::wire::{AgentStatusRow, Approval, HiveUrls, Request};
 use crate::hive::{HiveError, client};
+use crate::swarm::{self, Swarmctl, TokenSource};
 
 /// A command from the reducer to this task — the sanctioned outbound lane
 /// (#280). `update` is sync, so it cannot do the I/O itself.
@@ -233,6 +235,17 @@ pub async fn poll_task_with(
                 }
                 poll_once(&cfg, &msg_tx, &mut urls_done, &mut pending_failing).await;
             }
+            Wake::Cmd(Cmd::Send(req)) if cfg.swarm.is_some() => {
+                // The roster comes from the swarm, but starting and stopping
+                // still goes to `host.sock`, which the swarm client does not
+                // replace yet: say so rather than write to a socket this
+                // setup may not have.
+                let _ = msg_tx.send(Msg::WriteRefused {
+                    request: req.clone(),
+                    reason: "starting and stopping agents through the swarm is not wired up yet"
+                        .to_owned(),
+                });
+            }
             Wake::Cmd(Cmd::Send(req)) => {
                 match client::request(Path::new(&cfg.socket), &req).await {
                     Ok(_) => tracing::debug!(?req, "hive accepted"),
@@ -261,6 +274,24 @@ pub async fn poll_task_with(
             return;
         }
     }
+}
+
+/// One roster poll against the swarm: the blocking fetch on a blocking thread,
+/// its answer sent as the same [`Msg::Status`] a `host.sock` poll sends.
+pub(crate) async fn poll_swarm_with(
+    swarm: &str,
+    tokens: Arc<dyn TokenSource + Send + Sync>,
+    msg_tx: &UnboundedSender<Msg>,
+) {
+    let swarm = swarm.to_owned();
+    let status = tokio::task::spawn_blocking(move || swarm::fetch_status(&swarm, tokens.as_ref()))
+        .await
+        .unwrap_or_else(|e| {
+            Err(HiveError::Protocol {
+                reason: format!("the roster fetch stopped unexpectedly: {e}"),
+            })
+        });
+    let _ = msg_tx.send(Msg::Status(status));
 }
 
 /// Re-read `agents.toml` when a layer moved. `true` when the config changed
@@ -311,6 +342,16 @@ async fn poll_once(
     urls_done: &mut bool,
     pending_failing: &mut bool,
 ) {
+    if let Some(swarm) = &cfg.swarm {
+        // The swarm carries no approval queue (removed upstream) and no
+        // `HiveUrls`, so the roster is all there is to ask for.
+        let source = Arc::new(Swarmctl {
+            bin: "swarmctl".to_owned(),
+            swarm: swarm.clone(),
+        });
+        poll_swarm_with(swarm, source, msg_tx).await;
+        return;
+    }
     let socket = Path::new(&cfg.socket);
     let status = match client::request(socket, &Request::AgentStatus).await {
         // A daemon that answers `ok` but carries no roster is answering a
@@ -356,5 +397,60 @@ async fn poll_once(
     {
         *urls_done = true;
         let _ = msg_tx.send(Msg::Urls(Box::new(urls)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::swarm::testing::gateway;
+    use tokio::sync::mpsc;
+
+    /// A token source that hands out one answer.
+    struct Fixed(Result<String, String>);
+
+    impl TokenSource for Fixed {
+        fn token(&self, _refresh: bool) -> Result<String, String> {
+            self.0.clone()
+        }
+    }
+
+    /// The swarm's roster reaches the reducer as the same `Msg::Status` a
+    /// `host.sock` poll sends, with the swarm's rows mapped onto the hive's.
+    #[tokio::test]
+    async fn a_swarm_poll_sends_the_mapped_roster_as_the_status_message() {
+        let gw = gateway(vec![(
+            200,
+            "",
+            r#"[{"name":"iris","freshness":"fresh","snapshot":{"running":true,"status_text":"busy"},"wanted":"up"},
+                {"name":"argus","freshness":"fresh","snapshot":{"running":true},"wanted":"paused"}]"#,
+        )]);
+        let (msg_tx, mut msg_rx) = mpsc::unbounded_channel();
+        poll_swarm_with(&gw.origin, Arc::new(Fixed(Ok("t".to_owned()))), &msg_tx).await;
+
+        let Some(Msg::Status(Ok(rows))) = msg_rx.recv().await else {
+            panic!("no roster");
+        };
+        assert_eq!(
+            rows.iter()
+                .map(|r| (r.name.as_str(), r.running, r.paused))
+                .collect::<Vec<_>>(),
+            [("iris", true, false), ("argus", true, true)]
+        );
+        assert_eq!(rows[0].status_text.as_deref(), Some("busy"));
+        assert!(msg_rx.try_recv().is_err(), "one message per poll");
+    }
+
+    /// No login is a refusal that reaches the row as text, not a panic or a
+    /// silent empty roster.
+    #[tokio::test]
+    async fn a_swarm_poll_without_a_login_sends_the_refusal() {
+        let (msg_tx, mut msg_rx) = mpsc::unbounded_channel();
+        let tokens = Fixed(Err("not logged in to https://s/".to_owned()));
+        poll_swarm_with("http://127.0.0.1:1", Arc::new(tokens), &msg_tx).await;
+        let Some(Msg::Status(Err(HiveError::Refused { reason }))) = msg_rx.recv().await else {
+            panic!("no refusal");
+        };
+        assert_eq!(reason, "not logged in to https://s/");
     }
 }

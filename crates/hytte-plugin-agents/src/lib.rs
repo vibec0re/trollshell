@@ -131,6 +131,7 @@ pub mod hive;
 pub mod model;
 pub mod plugin;
 pub mod poll;
+pub mod swarm;
 pub mod view;
 pub mod window;
 

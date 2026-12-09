@@ -103,6 +103,14 @@ pub const DEFAULT_TOML: &str = r#"# trollshell — the hyperhive agents sidebar 
 # outcome rather than a bug.
 socket = "/run/hyperhive/host.sock"
 
+# The swarm, as `https://<swarm domain>` or the bare domain. Empty (the
+# default) reads the roster from `socket`. Set, the roster comes from the
+# swarm's `GET /api/agents/status` through its gateway, as your own SSO login:
+# run `swarmctl --swarm <domain> login` once, and each poll then asks
+# `swarmctl token` for a token (`swarmctl` has to be on PATH). No `hive-admin`
+# membership is needed, and agents on other hives show up too.
+swarm = ""
+
 # Seconds between `AgentStatus` polls while the sidebar is open. The poll
 # parks entirely while the sidebar is closed, so a closed sidebar costs
 # nothing regardless of this value. 1..=3600.
@@ -151,6 +159,12 @@ pub const SCHEMA: Schema = Schema {
             // other half of the same rule.
             kind: Kind::Text { blank_ok: false },
             doc: "The hive's host admin socket — an absolute path.",
+        },
+        Field {
+            path: "swarm",
+            // Blank is the default and means "use `socket`".
+            kind: Kind::Text { blank_ok: true },
+            doc: "The swarm's domain or https:// URL; empty reads the roster from the host socket.",
         },
         Field {
             path: "poll_seconds",
@@ -250,6 +264,10 @@ pub const DEFAULT_RUNTIME_ICON: &str = "system-run-symbolic";
 pub struct AgentsConfig {
     /// The hive's host admin socket — an absolute path.
     pub socket: String,
+    /// The swarm's domain or `https://` origin, when the roster comes from its
+    /// HTTP API instead of [`socket`](Self::socket): `None` for the default.
+    /// See [`crate::swarm`].
+    pub swarm: Option<String>,
     /// Seconds between `AgentStatus` polls while the sidebar is open.
     pub poll_seconds: u64,
     /// Per-agent display overrides, keyed by the hive's own agent name.
@@ -292,6 +310,7 @@ impl Default for AgentsConfig {
     fn default() -> Self {
         Self {
             socket: crate::hive::DEFAULT_SOCKET.to_owned(),
+            swarm: None,
             poll_seconds: DEFAULT_POLL_SECONDS,
             display: BTreeMap::new(),
         }
@@ -384,6 +403,7 @@ impl AgentsConfig {
 #[serde(default)]
 pub struct AgentsFile {
     socket: toml::Value,
+    swarm: toml::Value,
     poll_seconds: toml::Value,
     #[serde(deserialize_with = "raw_display")]
     display: toml::Value,
@@ -483,6 +503,7 @@ impl Default for AgentsFile {
     fn default() -> Self {
         Self {
             socket: crate::hive::DEFAULT_SOCKET.into(),
+            swarm: "".into(),
             poll_seconds: toml::Value::Integer(DEFAULT_POLL_SECONDS.cast_signed()),
             display: toml::Value::Table(toml::Table::new()),
         }
@@ -505,6 +526,11 @@ impl Default for AgentsFile {
 //     display.*.label = argus: 5 is not valid; expected a string
 
 const SOCKET: EnvKnob = EnvKnob::same("", "socket", "an absolute path to the hive's host.sock");
+const SWARM: EnvKnob = EnvKnob::same(
+    "",
+    "swarm",
+    "a swarm domain or an https:// URL, or empty to read the host socket",
+);
 const POLL_SECONDS: EnvKnob =
     EnvKnob::same("", "poll_seconds", "a whole number of seconds, 1..=3600");
 // `POLL_SECONDS` restates the bounds in words, because a `const` cannot format
@@ -565,6 +591,13 @@ impl Subsystem for AgentsFile {
             fallback.socket,
             &mut rejected,
         );
+        let swarm = keep(
+            parse_swarm(&self.swarm)
+                .map(|text| Some(text).filter(|text| !text.is_empty()))
+                .ok_or_else(|| InvalidValue::of(&SWARM, &self.swarm)),
+            fallback.swarm,
+            &mut rejected,
+        );
         let poll_seconds = keep(
             parse_poll(&spelling(&self.poll_seconds))
                 .ok_or_else(|| InvalidValue::of(&POLL_SECONDS, &self.poll_seconds)),
@@ -575,6 +608,7 @@ impl Subsystem for AgentsFile {
         (
             AgentsConfig {
                 socket,
+                swarm,
                 poll_seconds,
                 display,
             },
@@ -593,6 +627,23 @@ fn parse_socket(value: &toml::Value) -> Option<String> {
         .as_str()
         .filter(|path| path.starts_with('/'))
         .map(str::to_owned)
+}
+
+/// `swarm`: a string, blank for none, else a domain or an `http(s)://` URL with
+/// no whitespace in it. Only the shape is judged here; whether the swarm
+/// answers is the roster row's business ([`crate::swarm::fetch_status`]).
+///
+/// `None` rejects the key; blank is `Some("")`, which [`AgentsFile::parsed`]
+/// turns into no swarm.
+fn parse_swarm(value: &toml::Value) -> Option<String> {
+    let text = value.as_str()?.trim();
+    let ok = text.is_empty()
+        || (!text.contains(char::is_whitespace)
+            && match text.split_once("://") {
+                Some((scheme, rest)) => matches!(scheme, "https" | "http") && !rest.is_empty(),
+                None => true,
+            });
+    ok.then(|| text.to_owned())
 }
 
 /// `poll_seconds`: a whole number of seconds inside
@@ -882,6 +933,45 @@ mod tests {
     /// nix example that produced it (or vice versa), and either this test
     /// or `nix build .#checks.x86_64-linux.nixos-module-agents-fixture`
     /// goes red — never both silently drifting the same way.
+    /// `swarm` is blank (off) by default, takes a bare domain or an `https://`
+    /// origin as written, and a bad value costs only itself: the key falls back
+    /// to off and `socket`, the cadence and the display overrides still load.
+    #[test]
+    fn swarm_is_off_by_default_and_a_bad_value_costs_only_itself() {
+        assert_eq!(AgentsConfig::default().swarm, None);
+        assert_eq!(from_toml("").swarm, None, "the shipped default is blank");
+        for (written, want) in [
+            ("swarm = \"swarm.example\"\n", "swarm.example"),
+            (
+                "swarm = \" https://swarm.example \"\n",
+                "https://swarm.example",
+            ),
+            (
+                "swarm = \"http://127.0.0.1:8080\"\n",
+                "http://127.0.0.1:8080",
+            ),
+        ] {
+            let (cfg, rejected) = parse(written);
+            assert_eq!(cfg.swarm.as_deref(), Some(want), "{written}");
+            assert!(rejected.is_empty(), "{written}: {rejected:?}");
+        }
+        let (blank, rejected) = parse("swarm = \"  \"\n");
+        assert_eq!(blank.swarm, None);
+        assert!(rejected.is_empty(), "blank is the default, not a mistake");
+
+        for bad in [
+            "swarm = \"two words\"\n",
+            "swarm = \"ftp://swarm.example\"\n",
+            "swarm = \"https://\"\n",
+            "swarm = 5\n",
+        ] {
+            let (cfg, rejected) = parse(&format!("{bad}poll_seconds = 9\n"));
+            assert_eq!(cfg.swarm, None, "{bad}");
+            assert_eq!(cfg.poll_seconds, 9, "{bad}: only the bad key is lost");
+            assert_eq!(keys(&rejected), ["swarm"], "{bad}");
+        }
+    }
+
     #[test]
     fn nix_rendered_fixture_round_trips_through_the_real_reader() {
         let path =
@@ -936,6 +1026,7 @@ mod tests {
             resolved,
             AgentsConfig {
                 socket: "/run/hyperhive/host.sock".to_owned(),
+                swarm: None,
                 poll_seconds: 5,
                 display,
             }
@@ -1242,6 +1333,7 @@ mod tests {
             cfg,
             AgentsConfig {
                 socket: "/srv/hive/host.sock".to_owned(),
+                swarm: None,
                 poll_seconds: 9,
                 display,
             }

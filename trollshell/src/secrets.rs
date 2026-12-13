@@ -30,10 +30,8 @@
 //! environment; they are **never logged** (only the slot name is), never
 //! returned by the list accessor, and reads fail *closed* — an unreadable or
 //! absent key resolves to "no key" (the plugin runs keyless, its own fallback
-//! applies) rather than surfacing anything. Every op is time-bounded so a locked
-//! or wedged keyring can't hang shell startup: by [`OP_TIMEOUT`], except the
-//! per-item attribute reads in [`list`], which only oo7's own 30 s per-call
-//! timeout bounds (see [`OP_TIMEOUT`]).
+//! applies) rather than surfacing anything. Every op is bounded by
+//! [`OP_TIMEOUT`], so a locked or wedged keyring can't hang shell startup.
 
 use std::collections::BTreeSet;
 use std::collections::HashMap;
@@ -118,13 +116,18 @@ pub fn is_valid_slot(slot: &str) -> bool {
 /// polls every 30s with nobody watching — see [`default_collection_no_create`],
 /// which it uses instead.
 async fn keyring_no_prompt() -> anyhow::Result<Keyring> {
-    // Boxed because oo7 0.7.3's constructor future (`new` → `host` →
-    // `Service::new` → zbus 6's connection builder) nests deep enough that
-    // `control.rs`'s `start_plugin`, which reaches it through the launcher's
-    // `resolve_secret_env` → `get`, overflowed rustc's query depth limit
-    // ("queries overflow the depth limit!" computing that future's layout).
-    // The box ends the chain here, at the cost of one allocation per open.
-    tokio::time::timeout(OP_TIMEOUT, Box::pin(Keyring::new()))
+    // Boxed **and type-erased** because oo7 0.7.3's constructor future (`new` →
+    // `host` → `Service::new` → zbus 6's connection builder) nests deep enough
+    // that `control.rs`'s `start_plugin`, which reaches it through the
+    // launcher's `resolve_secret_env` → `get`, overflowed rustc's query depth
+    // limit ("queries overflow the depth limit!" computing that future's
+    // layout). A plain `Box::pin` ends the layout chain but not the `Send`
+    // proof, which still walked all of oo7/ashpd/zbus 6 and sat 9 levels under
+    // the default `recursion_limit` (#1678 review). The `dyn Future + Send`
+    // ends both, at the same one allocation per open.
+    let open: std::pin::Pin<Box<dyn Future<Output = oo7::Result<Keyring>> + Send>> =
+        Box::pin(Keyring::new());
+    tokio::time::timeout(OP_TIMEOUT, open)
         .await
         .context("opening the secret service timed out")?
         .context("opening the secret service")
@@ -378,8 +381,11 @@ pub async fn list() -> anyhow::Result<Vec<String>> {
     let mut slots = BTreeSet::new();
     for item in items {
         // An item whose attributes we can't read is skipped rather than failing
-        // the whole list — one broken item shouldn't hide the rest.
-        if let Ok(attrs) = item.attributes().await
+        // the whole list — one broken item shouldn't hide the rest. A read that
+        // runs out [`OP_TIMEOUT`] is skipped the same way: under oo7 0.7.3 it
+        // is a `GetAll` plus a live `Get`, each of which oo7 alone would let
+        // run 30 s (#1678 review).
+        if let Ok(Ok(attrs)) = tokio::time::timeout(OP_TIMEOUT, item.attributes()).await
             && let Some(slot) = attrs.get("slot")
         {
             slots.insert(slot.clone());

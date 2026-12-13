@@ -1,5 +1,6 @@
-//! The swarm's HTTP API as the roster's source: `GET /api/agents/status` through
-//! the swarm domain's gateway, in place of `host.sock`.
+//! The swarm's HTTP API as the roster's source and the way to change an agent:
+//! `GET /api/agents/status` and `PUT /api/hives/{hive}/agents/{agent}/state`
+//! through the swarm domain's gateway, in place of `host.sock`.
 //!
 //! The gateway's `/api/` takes an OAuth bearer token for the operator's own SSO
 //! account. This crate never holds a login: it asks `swarmctl token` for a
@@ -29,6 +30,7 @@ use serde::Deserialize;
 
 use crate::hive::client::MAX_ANSWER_BYTES;
 use crate::hive::{AgentStatusRow, HiveError};
+use crate::model::AgentName;
 
 /// The roster route, relative to the swarm's origin.
 pub const STATUS_PATH: &str = "api/agents/status";
@@ -311,13 +313,60 @@ fn http_agent(roots: ureq::tls::RootCerts) -> ureq::Agent {
         .into()
 }
 
-fn get(agent: &ureq::Agent, url: &str, token: &str) -> Answer {
-    let mut resp = match agent
-        .get(url)
-        .header("Authorization", format!("Bearer {token}"))
-        .header("Accept", "application/json")
-        .call()
-    {
+/// The most of a refusal's reason shown, in characters.
+const REASON_CHARS: usize = 300;
+
+/// The most of a refusal body read: a problem+json wrapper with a long
+/// `detail` (an `anyhow` chain) is well past a few hundred bytes.
+const REASON_BODY_BYTES: u64 = 8 * 1024;
+
+/// The reason a refusal body gives: a problem+json `detail` (or `title`), else
+/// the first line of a plain body, never a page of HTML. Control characters
+/// become spaces and a long reason is cut on a character boundary.
+fn reason_in(body: &str) -> Option<String> {
+    let found = if let Ok(serde_json::Value::Object(problem)) = serde_json::from_str(body) {
+        ["detail", "title"]
+            .iter()
+            .filter_map(|key| problem.get(*key)?.as_str())
+            .map(str::trim)
+            .find(|text| !text.is_empty())
+            .map(str::to_owned)
+    } else {
+        body.lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty() && !l.starts_with('<'))
+            .map(str::to_owned)
+    }?;
+    let clean: String = found
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let mut chars = clean.chars();
+    let head: String = chars.by_ref().take(REASON_CHARS).collect();
+    Some(if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    })
+}
+
+/// One request to the gateway: `GET`, or a `PUT` carrying `json`.
+fn send(agent: &ureq::Agent, url: &str, token: &str, json: Option<&str>) -> Answer {
+    let auth = format!("Bearer {token}");
+    let called = match json {
+        None => agent
+            .get(url)
+            .header("Authorization", &auth)
+            .header("Accept", "application/json")
+            .call(),
+        Some(body) => agent
+            .put(url)
+            .header("Authorization", &auth)
+            .header("Accept", "application/json")
+            .header("Content-Type", "application/json")
+            .send(body),
+    };
+    let mut resp = match called {
         Ok(resp) => resp,
         Err(e) => {
             let hint = if e.to_string().contains("UnknownIssuer") {
@@ -342,24 +391,20 @@ fn get(agent: &ureq::Agent, url: &str, token: &str) -> Answer {
             });
         }
         _ => {
-            // The controller names its reason in a short plain body ("no
-            // identity bridge is configured on this host"); show what it says.
+            // The controller names its reason in a short body ("no identity
+            // bridge is configured on this host", or a problem+json `detail`);
+            // show what it says.
             let why = resp
                 .body_mut()
                 .with_config()
-                .limit(512)
+                .limit(REASON_BODY_BYTES)
                 .read_to_string()
                 .ok()
-                .and_then(|b| {
-                    b.lines()
-                        .map(str::trim)
-                        .find(|l| !l.is_empty())
-                        .map(str::to_owned)
-                });
+                .and_then(|b| reason_in(&b));
             return Answer::Failed(HiveError::Refused {
                 reason: match why {
-                    Some(why) if status >= 500 => format!("the swarm answered {status}: {why}"),
-                    _ => format!("the swarm answered {status}"),
+                    Some(why) => format!("the swarm answered {status}: {why}"),
+                    None => format!("the swarm answered {status}"),
                 },
             });
         }
@@ -377,32 +422,23 @@ fn get(agent: &ureq::Agent, url: &str, token: &str) -> Answer {
     }
 }
 
-/// The roster as the swarm serves it, mapped to the rows the plugin renders.
+/// One call to the gateway with the operator's login: a token from `tokens`,
+/// the request `request` makes with it, and on a 401 one refresh and one retry.
+/// What the request answered is the body, or why it did not.
 ///
-/// Blocking: call it from `spawn_blocking`. A 401 is answered by one token
-/// refresh and one retry; a second 401 is a refusal that says to log in.
-///
-/// `refused` carries what that second 401 learned from one poll to the next:
-/// the token the gateway refused even fresh. While `swarmctl token` still
-/// hands back that token, the poll refuses without asking the gateway or
-/// refreshing again, so a login the gateway will not accept costs one refresh,
-/// not one every poll. A different token, or an answer, clears it.
+/// `refused` carries what a second 401 learned from one call to the next: the
+/// token the gateway refused even fresh. While `swarmctl token` still hands
+/// back that token, the call refuses without asking the gateway or refreshing
+/// again, so a login the gateway will not accept costs one refresh, not one
+/// every poll. A different token, or an answer, clears it.
 ///
 /// `ca_file` is the PEM of the swarm's own CA, when its gateway needs one.
-///
-/// # Errors
-///
-/// [`HiveError::Unreachable`] when the gateway cannot be reached,
-/// [`HiveError::Refused`] when there is no login, the login is refused, the CA
-/// file is unusable or the swarm answers an error status,
-/// [`HiveError::Protocol`] when the answer is not a roster.
-pub fn fetch_status(
-    swarm: &str,
+fn call(
     tokens: &dyn TokenSource,
     ca_file: Option<&str>,
     refused: &RefusedToken,
-) -> Result<Vec<AgentStatusRow>, HiveError> {
-    let url = status_url(swarm)?;
+    request: impl Fn(&ureq::Agent, &str) -> Answer,
+) -> Result<Vec<u8>, HiveError> {
     let refuse = |reason: String| HiveError::Refused { reason };
     let agent = http_agent(root_certs(ca_file, system_bundle().as_deref()).map_err(refuse)?);
     let login_refused = || HiveError::Refused {
@@ -415,15 +451,15 @@ pub fn fetch_status(
     if last.as_deref() == Some(token.as_str()) {
         return Err(login_refused());
     }
-    let mut answer = get(&agent, &url, &token);
+    let mut answer = request(&agent, &token);
     if matches!(answer, Answer::Unauthorized) {
         token = tokens.token(true).map_err(refuse)?;
-        answer = get(&agent, &url, &token);
+        answer = request(&agent, &token);
     }
     match answer {
         Answer::Body(body) => {
             *last = None;
-            rows(&body)
+            Ok(body)
         }
         Answer::Unauthorized => {
             *last = Some(token);
@@ -433,11 +469,122 @@ pub fn fetch_status(
     }
 }
 
+/// The roster as the swarm serves it, mapped to the rows the plugin renders,
+/// and which hive each agent is on (a write needs it).
+///
+/// Blocking: call it from `spawn_blocking`. The token comes from `tokens`; a 401
+/// is answered by one refresh and one retry, and `refused` carries the token a
+/// second 401 refused from one poll to the next, so a login the gateway will not
+/// accept costs one refresh, not one every poll.
+///
+/// # Errors
+///
+/// [`HiveError::Unreachable`] when the gateway cannot be reached,
+/// [`HiveError::Refused`] when there is no login, the login is refused, the CA
+/// file is unusable or the swarm answers an error status,
+/// [`HiveError::Protocol`] when the answer is not a roster.
+pub fn fetch_status(
+    swarm: &str,
+    tokens: &dyn TokenSource,
+    ca_file: Option<&str>,
+    refused: &RefusedToken,
+) -> Result<Roster, HiveError> {
+    let url = status_url(swarm)?;
+    let body = call(tokens, ca_file, refused, |agent, token| {
+        send(agent, &url, token, None)
+    })?;
+    roster(&body)
+}
+
+/// What the swarm should want of one agent, as `PUT .../state` spells it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wanted {
+    /// Running.
+    Up,
+    /// Not running.
+    Offline,
+    /// Running with its turn loop parked.
+    Paused,
+}
+
+impl Wanted {
+    /// The wire spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Up => "up",
+            Self::Offline => "offline",
+            Self::Paused => "paused",
+        }
+    }
+}
+
+/// Declare what the swarm wants of `agent` on `hive`: `PUT
+/// /api/hives/{hive}/agents/{agent}/state`. The swarm converges the agent to it
+/// after this returns; nothing here waits for that. Blocking, like
+/// [`fetch_status`].
+///
+/// # Errors
+///
+/// As [`fetch_status`], and [`HiveError::Refused`] with the controller's reason
+/// when it declines (an agent it does not know, a destroyed one) or when a name
+/// is not an identifier.
+pub fn set_state(
+    swarm: &str,
+    tokens: &dyn TokenSource,
+    ca_file: Option<&str>,
+    refused: &RefusedToken,
+    (hive, agent): (&str, &str),
+    wanted: Wanted,
+) -> Result<(), HiveError> {
+    // `AgentName` is the controller's own `Ident` rule, so nothing a name can
+    // hold changes the path.
+    if AgentName::parse(hive).is_none() || AgentName::parse(agent).is_none() {
+        return Err(HiveError::Refused {
+            reason: format!("{hive:?}/{agent:?} is not a hive and an agent name"),
+        });
+    }
+    let status = status_url(swarm)?;
+    let base = status.strip_suffix(STATUS_PATH).unwrap_or(&status);
+    let url = format!("{base}api/hives/{hive}/agents/{agent}/state");
+    let json = serde_json::json!({ "state": wanted.as_str() }).to_string();
+    call(tokens, ca_file, refused, |client, token| {
+        send(client, &url, token, Some(&json))
+    })
+    .map(|_| ())
+}
+
+/// The roster the swarm served.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Roster {
+    /// The rows, mapped to what the plugin renders.
+    pub rows: Vec<AgentStatusRow>,
+    /// Where each agent is and what the swarm says of it, by agent name, for the
+    /// agents that named a hive.
+    pub placed: std::collections::HashMap<String, Placed>,
+}
+
+/// What a write needs to know of one agent from the last roster.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Placed {
+    /// The hive the agent is on.
+    pub hive: String,
+    /// Whether it is reported running now (a fresh report that says so).
+    pub running: bool,
+    /// What the swarm last declared of it: `up`, `offline` or `paused`.
+    pub wanted: Option<String>,
+    /// Whether it is parked on a used-up usage window, which `up` does not lift.
+    pub usage_parked: bool,
+}
+
 /// One roster row, as the swarm serves it. Only what the plugin shows is read;
 /// the rest (config PR, archetype, last-seen time) is ignored.
 #[derive(Debug, Deserialize)]
 struct SwarmRow {
     name: String,
+    /// The hive the agent is on; `null` for one the swarm has not placed.
+    #[serde(default)]
+    hive: Option<String>,
     /// `fresh`, `stale`, `never_reported` or `unknown`. `unknown` is an agent
     /// that reports but is not in the swarm's roster; it never counts as
     /// running, however recent its report.
@@ -505,21 +652,41 @@ impl From<SwarmRow> for AgentStatusRow {
 ///
 /// [`HiveError::Protocol`] when the body is not a JSON array.
 pub fn rows(body: &[u8]) -> Result<Vec<AgentStatusRow>, HiveError> {
+    roster(body).map(|roster| roster.rows)
+}
+
+/// [`rows`], with the hive each agent is on.
+///
+/// # Errors
+///
+/// As [`rows`].
+pub fn roster(body: &[u8]) -> Result<Roster, HiveError> {
     let values: Vec<serde_json::Value> =
         serde_json::from_slice(body).map_err(|e| HiveError::Protocol {
             reason: format!("the swarm's roster is not a JSON array: {e}"),
         })?;
-    Ok(values
-        .into_iter()
-        .filter_map(|v| match serde_json::from_value::<SwarmRow>(v) {
-            Ok(row) if row.wanted.as_deref() == Some("destroyed") => None,
-            Ok(row) => Some(row.into()),
-            Err(e) => {
-                tracing::warn!(%e, "skipping a roster row this build cannot read");
-                None
+    let mut roster = Roster::default();
+    for value in values {
+        match serde_json::from_value::<SwarmRow>(value) {
+            Ok(row) if row.wanted.as_deref() == Some("destroyed") => {}
+            Ok(row) => {
+                let placed = row.hive.clone().map(|hive| Placed {
+                    hive,
+                    running: row.freshness.as_deref() == Some("fresh")
+                        && row.snapshot.as_ref().is_some_and(|s| s.running),
+                    wanted: row.wanted.clone(),
+                    usage_parked: row.paused_usage_limit.is_some(),
+                });
+                let name = row.name.clone();
+                roster.rows.push(row.into());
+                if let Some(placed) = placed {
+                    roster.placed.insert(name, placed);
+                }
             }
-        })
-        .collect())
+            Err(e) => tracing::warn!(%e, "skipping a roster row this build cannot read"),
+        }
+    }
+    Ok(roster)
 }
 
 /// A loopback gateway for tests here and in [`crate::poll`].
@@ -555,9 +722,30 @@ pub(crate) mod testing {
                         Ok(n) => head.extend_from_slice(&buf[..n]),
                     }
                 }
-                seen.lock()
-                    .expect("requests")
-                    .push(String::from_utf8_lossy(&head).into_owned());
+                // A request with a body (`PUT`): read what `Content-Length` says
+                // follows the head, so the test can see it.
+                let text = String::from_utf8_lossy(&head).into_owned();
+                let want = text
+                    .to_ascii_lowercase()
+                    .lines()
+                    .find_map(|l| {
+                        l.strip_prefix("content-length:")
+                            .and_then(|n| n.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                let split = text.find("\r\n\r\n").map_or(text.len(), |at| at + 4);
+                let mut got = head[split..].to_vec();
+                while got.len() < want {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => got.extend_from_slice(&buf[..n]),
+                    }
+                }
+                seen.lock().expect("requests").push(format!(
+                    "{}{}",
+                    &text[..split],
+                    String::from_utf8_lossy(&got)
+                ));
                 let reply = format!(
                     "HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Length: {}\r\n{extra}\r\n{body}",
                     body.len()
@@ -596,7 +784,7 @@ mod tests {
     ]"#;
 
     fn fetch(origin: &str, tokens: &dyn TokenSource) -> Result<Vec<AgentStatusRow>, HiveError> {
-        fetch_status(origin, tokens, None, &RefusedToken::default())
+        fetch_status(origin, tokens, None, &RefusedToken::default()).map(|r| r.rows)
     }
 
     fn by_name<'a>(rows: &'a [AgentStatusRow], name: &str) -> &'a AgentStatusRow {
@@ -1097,7 +1285,7 @@ mod tests {
         let tokens = Tokens::new(vec![ok_token("t"), ok_token("t")]);
         let all = fetch_status(&ours, &tokens, Some(&ca), &RefusedToken::default())
             .expect("trusted through the file");
-        assert_eq!(all.len(), 5);
+        assert_eq!(all.rows.len(), 5);
         let err =
             fetch_status(&ours, &tokens, None, &RefusedToken::default()).expect_err("unknown CA");
         let HiveError::Unreachable { reason } = &err else {
@@ -1242,7 +1430,238 @@ mod tests {
         fetch_status(&gw.origin, &tokens, None, &refused).expect_err("refused");
         assert_eq!(refused.lock().expect("latch").as_deref(), Some("b"));
         let all = fetch_status(&gw.origin, &tokens, None, &refused).expect("c is accepted");
-        assert_eq!(all.len(), 5);
+        assert_eq!(all.rows.len(), 5);
         assert_eq!(*refused.lock().expect("latch"), None);
+    }
+
+    // ── Declaring what the swarm wants of an agent ──────────────────────────
+
+    fn put(
+        origin: &str,
+        tokens: &dyn TokenSource,
+        hive: &str,
+        agent: &str,
+        w: Wanted,
+    ) -> Result<(), HiveError> {
+        set_state(
+            origin,
+            tokens,
+            None,
+            &RefusedToken::default(),
+            (hive, agent),
+            w,
+        )
+    }
+
+    #[test]
+    fn the_roster_keeps_where_each_agent_is_and_what_the_swarm_says_of_it() {
+        let roster = roster(ROSTER.as_bytes()).expect("a roster");
+        assert_eq!(roster.placed.len(), 5);
+        let iris = &roster.placed["iris"];
+        assert_eq!(
+            (
+                iris.hive.as_str(),
+                iris.running,
+                iris.wanted.as_deref(),
+                iris.usage_parked
+            ),
+            ("pr1ma", true, Some("up"), false)
+        );
+        assert!(
+            !roster.placed["lexis"].running,
+            "a stale report is not running"
+        );
+        assert!(!roster.placed["updo"].running, "never reported");
+        let unplaced = br#"[{"name":"x","hive":null,"wanted":"up"},{"name":"y","wanted":"up"}]"#;
+        assert!(self::roster(unplaced).expect("a roster").placed.is_empty());
+        let parked = br#"[{"name":"z","hive":"h","freshness":"fresh","snapshot":{"running":true},"wanted":"up","paused_usage_limit":{"resets_at":1}}]"#;
+        assert!(self::roster(parked).expect("a roster").placed["z"].usage_parked);
+    }
+
+    #[test]
+    fn a_state_is_put_to_the_agents_path_with_the_bearer_token() {
+        let gw = gateway(vec![(200, "", "[]")]);
+        let tokens = Tokens::new(vec![ok_token("at-1")]);
+        put(&gw.origin, &tokens, "pr1ma", "iris", Wanted::Offline).expect("declared");
+        let sent = gw.requests.lock().expect("requests");
+        assert!(
+            sent[0].starts_with("PUT /api/hives/pr1ma/agents/iris/state "),
+            "{}",
+            sent[0]
+        );
+        let lower = sent[0].to_ascii_lowercase();
+        assert!(lower.contains("authorization: bearer at-1"), "{}", sent[0]);
+        assert!(
+            lower.contains("content-type: application/json"),
+            "{}",
+            sent[0]
+        );
+        assert!(sent[0].ends_with(r#"{"state":"offline"}"#), "{}", sent[0]);
+    }
+
+    #[test]
+    fn a_state_put_is_answered_by_one_refresh_after_a_401_too() {
+        let gw = gateway(vec![(401, "", ""), (200, "", "[]")]);
+        let tokens = Tokens::new(vec![ok_token("old"), ok_token("new")]);
+        put(&gw.origin, &tokens, "pr1ma", "iris", Wanted::Up).expect("declared");
+        assert_eq!(*tokens.asked.borrow(), [false, true]);
+    }
+
+    /// The controller's problem+json reason reaches the operator, not just "404".
+    #[test]
+    fn a_controller_refusal_shows_its_reason() {
+        let gw = gateway(vec![(
+            404,
+            "",
+            r#"{"status":404,"title":"Not Found","detail":"agent \"iris\" is not declared at swarm level on hive \"pr1ma\"; create it there"}"#,
+        )]);
+        let tokens = Tokens::new(vec![ok_token("t")]);
+        let err = put(&gw.origin, &tokens, "pr1ma", "iris", Wanted::Up).expect_err("declined");
+        assert_eq!(
+            err,
+            HiveError::Refused {
+                reason: "the swarm answered 404: agent \"iris\" is not declared at swarm level on hive \"pr1ma\"; create it there"
+                    .to_owned()
+            }
+        );
+    }
+
+    /// A name that is not an identifier never reaches the path.
+    #[test]
+    fn a_name_that_could_change_the_path_is_refused_before_any_token() {
+        let tokens = Tokens::new(Vec::new());
+        for (hive, agent) in [
+            ("pr1ma", "../x"),
+            ("pr1ma", "a/b"),
+            ("", "iris"),
+            ("p?q", "iris"),
+            ("pr1ma", ""),
+        ] {
+            let err = put("https://s", &tokens, hive, agent, Wanted::Up).expect_err(agent);
+            assert!(
+                matches!(err, HiveError::Refused { .. }),
+                "{hive}/{agent}: {err:?}"
+            );
+        }
+        assert_eq!(tokens.calls.get(), 0);
+    }
+
+    #[test]
+    fn each_wanted_state_has_the_controllers_spelling() {
+        assert_eq!(
+            [Wanted::Up, Wanted::Offline, Wanted::Paused].map(Wanted::as_str),
+            ["up", "offline", "paused"]
+        );
+    }
+
+    /// The request as the controller reads it, and its literal conflict answer.
+    #[test]
+    fn the_put_bytes_and_the_controllers_literal_conflict() {
+        let detail = "agent \"iris\" is placed on hive pr1ma, not \"beta\" - agent names are unique across the swarm; declare its state there, or destroy it there first to move it";
+        let body: &'static str = Box::leak(
+            format!(
+                r#"{{"status":409,"title":"Conflict","detail":"{}"}}"#,
+                detail.replace('"', "\\\"")
+            )
+            .into_boxed_str(),
+        );
+        let gw = gateway(vec![(
+            409,
+            "Content-Type: application/problem+json\r\n",
+            body,
+        )]);
+        let tokens = Tokens::new(vec![ok_token("t")]);
+        let err = put(&gw.origin, &tokens, "beta", "iris", Wanted::Up).expect_err("409");
+        assert_eq!(
+            err,
+            HiveError::Refused {
+                reason: format!("the swarm answered 409: {detail}")
+            }
+        );
+        let sent = gw.requests.lock().expect("requests")[0].clone();
+        let lower = sent.to_ascii_lowercase();
+        assert!(
+            sent.starts_with("PUT /api/hives/beta/agents/iris/state HTTP/1.1\r\n"),
+            "{sent}"
+        );
+        assert!(lower.contains("authorization: bearer t\r\n"), "{sent}");
+        assert_eq!(lower.matches("content-type:").count(), 1, "{sent}");
+        assert!(
+            lower.contains("content-type: application/json\r\n"),
+            "{sent}"
+        );
+        assert!(sent.ends_with("\r\n\r\n{\"state\":\"up\"}"), "{sent}");
+    }
+
+    /// A long `detail` (an `anyhow` chain) is shortened, not dropped, and its
+    /// control characters do not reach the toast.
+    #[test]
+    fn a_long_problem_detail_is_shortened_not_dropped() {
+        let detail = format!(
+            "cannot tell whether iris is already declared, so it was not placed:\\n{}",
+            "reading hive-wanted-pr1ma: nats: timed out: ".repeat(40)
+        );
+        let body: &'static str = Box::leak(
+            format!(r#"{{"status":500,"title":"Internal Server Error","detail":"{detail}"}}"#)
+                .into_boxed_str(),
+        );
+        assert!(body.len() > 1024);
+        let gw = gateway(vec![(500, "", body)]);
+        let tokens = Tokens::new(vec![ok_token("t")]);
+        let err = put(&gw.origin, &tokens, "pr1ma", "iris", Wanted::Up).expect_err("500");
+        let HiveError::Refused { reason } = &err else {
+            panic!("{err:?}");
+        };
+        assert!(
+            reason.starts_with(
+                "the swarm answered 500: cannot tell whether iris is already declared"
+            ),
+            "{reason}"
+        );
+        assert!(reason.ends_with('…'), "{reason}");
+        assert!(
+            !reason.contains('\n') && reason.chars().count() < 340,
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn an_empty_detail_falls_back_to_the_title_and_then_to_the_bare_status() {
+        let gw = gateway(vec![(409, "", r#"{"title":"Conflict","detail":""}"#)]);
+        let tokens = Tokens::new(vec![ok_token("t")]);
+        let err = put(&gw.origin, &tokens, "pr1ma", "iris", Wanted::Up).expect_err("409");
+        assert_eq!(
+            err,
+            HiveError::Refused {
+                reason: "the swarm answered 409: Conflict".to_owned()
+            }
+        );
+        let gw = gateway(vec![(409, "", r#"{"detail":""}"#)]);
+        let tokens = Tokens::new(vec![ok_token("t")]);
+        let err = put(&gw.origin, &tokens, "pr1ma", "iris", Wanted::Up).expect_err("409");
+        assert_eq!(
+            err,
+            HiveError::Refused {
+                reason: "the swarm answered 409".to_owned()
+            }
+        );
+    }
+
+    /// An nginx error page is not a reason.
+    #[test]
+    fn an_html_error_page_is_not_shown_as_the_reason() {
+        let gw = gateway(vec![(
+            403,
+            "Content-Type: text/html\r\n",
+            "<html>\r\n<head><title>403 Forbidden</title></head>\r\n<body>\r\n<center><h1>403 Forbidden</h1></center>\r\n<hr><center>nginx</center>\r\n</body>\r\n</html>\r\n",
+        )]);
+        let tokens = Tokens::new(vec![ok_token("t")]);
+        let err = put(&gw.origin, &tokens, "pr1ma", "iris", Wanted::Up).expect_err("403");
+        assert_eq!(
+            err,
+            HiveError::Refused {
+                reason: "the swarm answered 403".to_owned()
+            }
+        );
     }
 }

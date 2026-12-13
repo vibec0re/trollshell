@@ -211,13 +211,13 @@ const DESCRIBE: &str = r#"{
 }"#;
 
 /// A connection owning networkd's name with two links, `eth0` and `wlan0`,
-/// both routable. With `leave_on`, it gives the name up when it is first
-/// sent that member (`ListLinks`, `Describe` or `Get`), before it answers:
-/// networkd exiting in the middle of a read. Returns the connection and the
-/// members it was sent.
+/// both routable. With `leave_on = Some((member, nth))`, it gives the name up
+/// when it is sent that member (`ListLinks`, `Describe` or `Get`) for the
+/// `nth` time (from 1), before it answers: networkd exiting in the middle of
+/// a read. Returns the connection and the members it was sent.
 async fn fake_networkd(
     address: &str,
-    leave_on: Option<&'static str>,
+    leave_on: Option<(&'static str, usize)>,
 ) -> (zbus::Connection, Arc<Mutex<Vec<String>>>) {
     let conn = zbus::connection::Builder::address(address)
         .expect("the broker's address")
@@ -235,8 +235,12 @@ async fn fake_networkd(
             }
             let hdr = msg.header();
             let member = hdr.member().map(ToString::to_string).unwrap_or_default();
-            task_calls.lock().expect("calls").push(member.clone());
-            if leave_on == Some(member.as_str()) {
+            let nth = {
+                let mut calls = task_calls.lock().expect("calls");
+                calls.push(member.clone());
+                calls.iter().filter(|m| **m == member).count()
+            };
+            if leave_on == Some((member.as_str(), nth)) {
                 leave_on = None;
                 let _ = task_conn.release_name(NETWORKD_NAME).await;
             }
@@ -379,20 +383,25 @@ async fn n1_networkd_not_running_is_not_started_and_falls_back() {
 }
 
 /// networkd exiting in the middle of a read, after it answered `ListLinks`
-/// or a link's `Describe`: the read's next call goes to networkd's name with
-/// no owner, starts nothing, and fails the whole read, so a refresh keeps the
-/// links it had (#1652). Read as a failed `Describe` or a failed state read,
-/// as any other error there is, the bus's answer would publish every link
-/// address-less, or `Missing`, which is not what networkd had.
+/// or the last link's `Describe`: the read's next call goes to networkd's
+/// name with no owner, starts nothing, and fails the whole read, so a refresh
+/// keeps the links it had (#1652). Read as a failed state read, as any other
+/// error there is, the bus's answer would publish the last link `Missing`,
+/// which is not what networkd had.
 ///
 /// The first round is the scripted networkd staying up, so the reads are
 /// known to publish its two links when nothing goes wrong. The positive
 /// control is a plain `ListLinks` ([`plain_list_links`]).
 ///
 /// **Falsification:** drop `no_auto_start()` from `Describe` and the round
-/// that leaves after `ListLinks` starts networkd; drop it from the
-/// `OperationalState` read and the round that leaves after `Describe` does;
-/// drop either call's no-owner arm and that round publishes changed links.
+/// that leaves on `ListLinks` starts networkd; drop it from the
+/// `OperationalState` read and the round that leaves on the last `Describe`
+/// does; drop the state read's no-owner arm and that round publishes the
+/// last link `Missing`. `Describe`'s own no-owner arm does not show here
+/// (measured): a `Describe` the bus refuses is followed by that link's state
+/// read, which the bus refuses too, and the read fails either way. The arm
+/// saves that call and the "treating link as address-less" `warn!` the
+/// refused `Describe` would log.
 #[tokio::test(flavor = "multi_thread")]
 async fn n2_networkd_leaving_mid_read_starts_nothing_and_keeps_the_links() {
     const TEST: &str = "n2_networkd_leaving_mid_read_starts_nothing_and_keeps_the_links";
@@ -421,7 +430,9 @@ async fn n2_networkd_leaving_mid_read_starts_nothing_and_keeps_the_links() {
         .await
         .expect("release org.freedesktop.network1");
 
-    for leave_on in ["ListLinks", "Describe"] {
+    // On `ListLinks`, `Describe` meets no owner; on the second (last)
+    // `Describe`, the state read of the last link does.
+    for leave_on in [("ListLinks", 1), ("Describe", 2)] {
         let (_networkd, calls) = fake_networkd(&address, Some(leave_on)).await;
         let links = published_before();
         let primary = Mutable::new(None);
@@ -432,18 +443,18 @@ async fn n2_networkd_leaving_mid_read_starts_nothing_and_keeps_the_links() {
         assert_eq!(
             activations(),
             0,
-            "networkd left on {leave_on} and the read started it; it saw {seen:?}"
+            "networkd left on {leave_on:?} and the read started it; it saw {seen:?}"
         );
         assert!(
             matches!(&refreshed, Err(e) if networkd_not_running(e)),
-            "networkd left on {leave_on}: {refreshed:?}"
+            "networkd left on {leave_on:?}: {refreshed:?}"
         );
         assert_eq!(
             link_view(&links),
             before,
-            "networkd left on {leave_on} and the read changed the links"
+            "networkd left on {leave_on:?} and the read changed the links"
         );
-        assert_eq!(source.get(), LinkSource::Unknown, "left on {leave_on}");
+        assert_eq!(source.get(), LinkSource::Unknown, "left on {leave_on:?}");
     }
 
     let plain = plain_list_links().await;

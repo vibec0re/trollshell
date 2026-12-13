@@ -1171,9 +1171,10 @@ mod tests {
     /// error of its own, not the failed activation's error a plain call got,
     /// and not the right name in a `reason` alone.
     ///
-    /// **Falsification:** match `NameHasNoOwner` without reaching under the
-    /// context (`e.downcast_ref` on the outer type only) and the wrapped
-    /// answers are not recognised; accept any `Permanent` and the others are.
+    /// **Falsification:** match the name in the error's text instead
+    /// (`e.to_string().contains("NameHasNoOwner")`, which shows only the
+    /// context) and the wrapped answers are not recognised; let `is_no_owner`
+    /// accept any `Permanent` and the other errors are.
     #[test]
     fn only_the_buses_no_owner_answer_reads_as_networkd_not_running() {
         for name in [

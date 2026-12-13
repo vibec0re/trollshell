@@ -21,7 +21,6 @@
 
 use std::io::Read;
 use std::process::{Command, Stdio};
-use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -89,32 +88,26 @@ impl Swarmctl {
     /// Run the child to its end or its deadline: its exit status, stdout and
     /// stderr.
     ///
-    /// Both pipes are read on their own threads from the start, so a child that
-    /// writes more than a pipe holds is not stuck on a full buffer, and the
-    /// wait for what they read has the same deadline: a background process a
-    /// wrapper left holding the pipe cannot outlast it.
+    /// The child writes to two anonymous temporary files, not pipes, and they
+    /// are read after it has exited. Nothing here ever blocks on the child's
+    /// output: a chatty child cannot fill a pipe and stall, and a background
+    /// process a wrapper left holding its stdout cannot hold a reader (there is
+    /// none) past the deadline.
     fn run(&self, refresh: bool) -> Result<(std::process::ExitStatus, String, String), String> {
         let mut cmd = Command::new(&self.bin);
         cmd.args(["--swarm", &self.swarm, "token"]);
         if refresh {
             cmd.arg("--refresh");
         }
+        let scratch = || tempfile::tempfile().map_err(|e| format!("no scratch file: {e}"));
+        let (mut stdout, mut stderr) = (scratch()?, scratch()?);
         let mut child = cmd
             .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stdout(Stdio::from(stdout.try_clone().map_err(|e| e.to_string())?))
+            .stderr(Stdio::from(stderr.try_clone().map_err(|e| e.to_string())?))
             .spawn()
             .map_err(|e| format!("could not run {}: {e}", self.bin))?;
-        let stdout = read_in_background(child.stdout.take());
-        let stderr = read_in_background(child.stderr.take());
         let started = Instant::now();
-        let too_slow = || {
-            format!(
-                "{} did not answer within {:.1} s",
-                self.bin,
-                self.deadline.as_secs_f32()
-            )
-        };
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status,
@@ -124,38 +117,29 @@ impl Swarmctl {
                 Ok(None) => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(too_slow());
+                    return Err(format!(
+                        "{} did not answer within {:.1} s",
+                        self.bin,
+                        self.deadline.as_secs_f32()
+                    ));
                 }
                 Err(e) => return Err(format!("could not wait for {}: {e}", self.bin)),
             }
         };
-        let left = || self.deadline.saturating_sub(started.elapsed());
-        let stdout = stdout.recv_timeout(left()).map_err(|_| too_slow())?;
-        let stderr = stderr.recv_timeout(left()).map_err(|_| too_slow())?;
-        Ok((status, stdout, stderr))
+        Ok((status, kept(&mut stdout), kept(&mut stderr)))
     }
 }
 
-/// The most of a pipe kept as text; the rest is read and dropped, so a chatty
-/// child never blocks on a full pipe and never grows this process.
-const PIPE_KEEP_BYTES: usize = 64 * 1024;
+/// The most of a child's output kept as text.
+const OUTPUT_KEEP_BYTES: u64 = 64 * 1024;
 
-/// Read a child's pipe to its end on a thread, keeping the first
-/// [`PIPE_KEEP_BYTES`]. The thread ends when every holder of the pipe closes it.
-fn read_in_background(pipe: Option<impl Read + Send + 'static>) -> Receiver<String> {
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let mut kept = Vec::new();
-        if let Some(mut pipe) = pipe {
-            let mut chunk = [0u8; 8192];
-            while let Ok(n @ 1..) = pipe.read(&mut chunk) {
-                let room = PIPE_KEEP_BYTES.saturating_sub(kept.len());
-                kept.extend_from_slice(&chunk[..n.min(room)]);
-            }
-        }
-        let _ = tx.send(String::from_utf8_lossy(&kept).into_owned());
-    });
-    rx
+/// What a child wrote to its scratch file, up to [`OUTPUT_KEEP_BYTES`].
+fn kept(file: &mut std::fs::File) -> String {
+    use std::io::Seek as _;
+    let mut bytes = Vec::new();
+    let _ = file.rewind();
+    let _ = file.take(OUTPUT_KEEP_BYTES).read_to_end(&mut bytes);
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 /// The reason in swarmctl's stderr. Its `main` returns an `anyhow` error, which
@@ -1146,7 +1130,7 @@ mod tests {
     /// A wrapper that exits while a background process still holds its stdout
     /// must not hold the poll past the deadline.
     #[test]
-    fn a_pipe_held_open_after_exit_is_still_under_the_deadline() {
+    fn a_background_process_holding_stdout_neither_delays_nor_leaks() {
         let dir = tempfile::tempdir().expect("tempdir");
         let bin = fake_swarmctl(dir.path(), "bg", "sleep 4 & echo tok");
         let source = Swarmctl {
@@ -1154,7 +1138,7 @@ mod tests {
             ..Swarmctl::new(bin, "s")
         };
         let started = Instant::now();
-        let _ = source.token(false);
+        assert_eq!(source.token(false).as_deref(), Ok("tok"));
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "{:?}",

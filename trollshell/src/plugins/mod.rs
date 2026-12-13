@@ -200,6 +200,8 @@ mod listener;
 pub(crate) mod preem_gl;
 mod preem_render;
 mod pump;
+#[cfg(test)]
+pub(crate) use pump::set_slot_visible_for_test;
 mod region;
 mod session;
 pub mod settings;

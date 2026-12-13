@@ -54,7 +54,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::config::{self, AgentsConfig, AgentsFile};
 use crate::hive::wire::{AgentStatusRow, Approval, HiveUrls, Request};
 use crate::hive::{HiveError, client};
-use crate::swarm::{self, CA_FILE_ENV, RefusedToken, Swarmctl, TokenSource};
+use crate::swarm::{self, CA_FILE_ENV, RefusedToken, Swarmctl, TokenSource, Wanted};
 
 /// A command from the reducer to this task — the sanctioned outbound lane
 /// (#280). `update` is sync, so it cannot do the I/O itself.
@@ -243,7 +243,7 @@ pub async fn poll_task_with_swarm(
     // that decides `warn!` from `debug!`. Per task, so a plugin restart says it
     // once more rather than staying quiet about a hive that never answered.
     let mut pending_failing = false;
-    let refused = RefusedToken::default();
+    let memory = SwarmMemory::default();
 
     // The parking, the cadence, the `biased;` lane-before-tick ordering and
     // the reset on the open edge are the SDK's since #1168 — `departures`,
@@ -262,7 +262,7 @@ pub async fn poll_task_with_swarm(
         &msg_tx,
         &mut urls_done,
         &mut pending_failing,
-        &refused,
+        &memory,
         &swarm_env,
     )
     .await;
@@ -280,21 +280,35 @@ pub async fn poll_task_with_swarm(
                     &msg_tx,
                     &mut urls_done,
                     &mut pending_failing,
-                    &refused,
+                    &memory,
                     &swarm_env,
                 )
                 .await;
             }
             Wake::Cmd(Cmd::Send(req)) if cfg.swarm.is_some() => {
-                // The roster comes from the swarm, but starting and stopping
-                // still goes to `host.sock`, which the swarm client does not
-                // replace yet: say so rather than write to a socket this
-                // setup may not have.
-                let _ = msg_tx.send(Msg::WriteRefused {
-                    request: req.clone(),
-                    reason: "starting and stopping agents through the swarm is not wired up yet"
-                        .to_owned(),
-                });
+                // The roster comes from the swarm, so a start, stop or pause is
+                // a declaration to the swarm, never a write to `host.sock`,
+                // which this setup may not have.
+                let swarm = cfg.swarm.as_deref().unwrap_or_default();
+                if let Err(reason) = write_swarm(&req, swarm, &swarm_env, &memory).await {
+                    tracing::warn!(?req, %reason, "swarm refused");
+                    let _ = msg_tx.send(Msg::WriteRefused {
+                        request: req.clone(),
+                        reason,
+                    });
+                }
+                // Re-poll regardless, as for `host.sock`: the roster is the
+                // truth, and a refused write must un-stick the optimistic flip.
+                gate.reset();
+                poll_once(
+                    &cfg,
+                    &msg_tx,
+                    &mut urls_done,
+                    &mut pending_failing,
+                    &memory,
+                    &swarm_env,
+                )
+                .await;
             }
             Wake::Cmd(Cmd::Send(req)) => {
                 match client::request(Path::new(&cfg.socket), &req).await {
@@ -318,7 +332,7 @@ pub async fn poll_task_with_swarm(
                     &msg_tx,
                     &mut urls_done,
                     &mut pending_failing,
-                    &refused,
+                    &memory,
                     &swarm_env,
                 )
                 .await;
@@ -337,18 +351,18 @@ pub async fn poll_task_with_swarm(
 /// One roster poll against the swarm: the blocking fetch on a blocking thread,
 /// its answer sent as the same [`Msg::Status`] a `host.sock` poll sends.
 ///
-/// `ca_file` is the swarm's own CA, when its gateway needs one; `refused` is the
-/// token the gateway refused last time (see [`swarm::fetch_status`]).
+/// `ca_file` is the swarm's own CA, when its gateway needs one; `memory` is what
+/// the task keeps between polls.
 pub(crate) async fn poll_swarm_with(
     swarm: &str,
     tokens: Arc<dyn TokenSource + Send + Sync>,
     ca_file: Option<String>,
-    refused: &RefusedToken,
+    memory: &SwarmMemory,
     msg_tx: &UnboundedSender<Msg>,
 ) {
     let swarm = swarm.to_owned();
-    let refused = Arc::clone(refused);
-    let status = tokio::task::spawn_blocking(move || {
+    let refused = Arc::clone(&memory.refused);
+    let roster = tokio::task::spawn_blocking(move || {
         swarm::fetch_status(&swarm, tokens.as_ref(), ca_file.as_deref(), &refused)
     })
     .await
@@ -357,7 +371,81 @@ pub(crate) async fn poll_swarm_with(
             reason: format!("the roster fetch stopped unexpectedly: {e}"),
         })
     });
+    let status = roster.map(|roster| {
+        *memory
+            .hive_of
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = roster.hive_of;
+        roster.rows
+    });
     let _ = msg_tx.send(Msg::Status(status));
+}
+
+/// What a swarm poll task keeps between polls.
+#[derive(Clone, Debug, Default)]
+pub struct SwarmMemory {
+    /// The token the gateway refused even fresh ([`swarm::fetch_status`]).
+    pub refused: RefusedToken,
+    /// The hive each agent is on, from the last roster: a write names it.
+    pub hive_of: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+}
+
+/// What `req` asks of the swarm, or why the swarm has no such thing: the agent
+/// and what the swarm should want of it. A resume is `up`, since the swarm's
+/// `paused` is an agent that is running with its turn loop parked.
+fn swarm_wanted(req: &Request) -> Result<(String, Wanted), String> {
+    match req {
+        Request::Start { scope } | Request::Stop { scope, .. } => {
+            let wanted = if matches!(req, Request::Start { .. }) {
+                Wanted::Up
+            } else {
+                Wanted::Offline
+            };
+            match scope.agent_names() {
+                [name] => Ok((name.clone(), wanted)),
+                _ => Err("the swarm starts and stops one agent at a time".to_owned()),
+            }
+        }
+        Request::SetPaused { name, paused } => Ok((
+            name.clone(),
+            if *paused { Wanted::Paused } else { Wanted::Up },
+        )),
+        _ => Err("the swarm has no such request (restart, approvals); use the swarm UI".to_owned()),
+    }
+}
+
+/// A write to the swarm: declare what it wants of one agent. The error is the
+/// reason the operator gets in a toast.
+async fn write_swarm(
+    req: &Request,
+    swarm: &str,
+    env: &SwarmEnv,
+    memory: &SwarmMemory,
+) -> Result<(), String> {
+    let (agent, wanted) = swarm_wanted(req)?;
+    let hive = memory
+        .hive_of
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&agent)
+        .cloned()
+        .ok_or_else(|| format!("the swarm has not said which hive {agent} is on yet"))?;
+    let (swarm, ca_file) = (swarm.to_owned(), env.ca_file.clone());
+    let tokens = Swarmctl::new(env.bin.clone(), swarm.clone());
+    let refused = Arc::clone(&memory.refused);
+    tokio::task::spawn_blocking(move || {
+        swarm::set_state(
+            &swarm,
+            &tokens,
+            ca_file.as_deref(),
+            &refused,
+            (&hive, &agent),
+            wanted,
+        )
+    })
+    .await
+    .map_err(|e| format!("the write stopped unexpectedly: {e}"))?
+    .map_err(|e| e.to_string())
 }
 
 /// Re-read `agents.toml` when a layer moved. `true` when the config changed
@@ -407,14 +495,14 @@ async fn poll_once(
     msg_tx: &UnboundedSender<Msg>,
     urls_done: &mut bool,
     pending_failing: &mut bool,
-    refused: &RefusedToken,
+    memory: &SwarmMemory,
     swarm_env: &SwarmEnv,
 ) {
     if let Some(swarm) = &cfg.swarm {
         // The swarm carries no approval queue (removed upstream) and no
         // `HiveUrls`, so the roster is all there is to ask for.
         let source = Arc::new(Swarmctl::new(swarm_env.bin.clone(), swarm.clone()));
-        poll_swarm_with(swarm, source, swarm_env.ca_file.clone(), refused, msg_tx).await;
+        poll_swarm_with(swarm, source, swarm_env.ca_file.clone(), memory, msg_tx).await;
         return;
     }
     let socket = Path::new(&cfg.socket);
@@ -495,7 +583,7 @@ mod tests {
             &gw.origin,
             Arc::new(Fixed(Ok("t".to_owned()))),
             None,
-            &RefusedToken::default(),
+            &SwarmMemory::default(),
             &msg_tx,
         )
         .await;
@@ -523,7 +611,7 @@ mod tests {
             "http://127.0.0.1:1",
             Arc::new(tokens),
             None,
-            &RefusedToken::default(),
+            &SwarmMemory::default(),
             &msg_tx,
         )
         .await;

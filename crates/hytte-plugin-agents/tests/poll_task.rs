@@ -809,7 +809,7 @@ async fn swarm_mode_never_dials_host_sock_and_refuses_writes() {
     .expect("the lane is open");
     match recv_soon(&mut msg_rx, "the refusal").await {
         Msg::WriteRefused { reason, .. } => {
-            assert!(reason.contains("not wired up"), "{reason}");
+            assert!(reason.contains("which hive"), "{reason}");
         }
         other => panic!("expected the swarm-mode refusal, got {other:?}"),
     }
@@ -960,5 +960,217 @@ async fn the_swarm_ca_from_the_environment_reaches_the_poll() {
         other => panic!("expected the CA refusal, got {other:?}"),
     }
     assert!(!calls.exists(), "swarmctl ran for a swarm we cannot verify");
+    task.abort();
+}
+
+/// A swarm gateway on loopback: the roster for a `GET`, `[]` for a `PUT`, and
+/// every request as `METHOD path body`.
+fn swarm_gateway(roster: &'static str) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{Read as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let origin = format!("http://{}", listener.local_addr().expect("addr"));
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = std::sync::Arc::clone(&seen);
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let (mut raw, mut buf) = (Vec::new(), [0u8; 1024]);
+            let split = loop {
+                if let Some(at) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break at + 4;
+                }
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break raw.len(),
+                    Ok(n) => raw.extend_from_slice(&buf[..n]),
+                }
+            };
+            let head = String::from_utf8_lossy(&raw[..split]).into_owned();
+            let want = head
+                .to_ascii_lowercase()
+                .lines()
+                .find_map(|l| {
+                    l.strip_prefix("content-length:")
+                        .and_then(|n| n.trim().parse().ok())
+                })
+                .unwrap_or(0usize);
+            while raw.len() < split + want {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => raw.extend_from_slice(&buf[..n]),
+                }
+            }
+            let line = head.lines().next().unwrap_or_default();
+            let (method, rest) = line.split_once(' ').unwrap_or_default();
+            let path = rest.split(' ').next().unwrap_or_default();
+            let body = String::from_utf8_lossy(&raw[split..]).into_owned();
+            log.lock()
+                .expect("log")
+                .push(format!("{method} {path} {body}"));
+            let answer = if method == "GET" { roster } else { "[]" };
+            let _ = stream.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{answer}",
+                    answer.len()
+                )
+                .as_bytes(),
+            );
+        }
+    });
+    (origin, seen)
+}
+
+/// In swarm mode a stop, a start and a pause are declarations to the swarm:
+/// `PUT /api/hives/{hive}/agents/{agent}/state` with the state, on the hive the
+/// roster named for the agent, and the roster is read again after each.
+///
+/// Falsification: send them to `host.sock` (the fake hive sees them), or drop
+/// the hive lookup, and the gateway's log differs.
+#[tokio::test]
+async fn swarm_mode_declares_start_stop_and_pause_to_the_swarm() {
+    use hytte_plugin_agents::hive::wire::Scope;
+    use hytte_plugin_agents::model::AgentName;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (bin, _calls) = fake_swarmctl(dir.path());
+    let (origin, seen) = swarm_gateway(
+        r#"[{"name":"iris","hive":"pr1ma","freshness":"fresh","snapshot":{"running":true},"wanted":"up"}]"#,
+    );
+    let hive = FakeHive::serve(replies(&[]));
+    let cfg = AgentsConfig {
+        socket: hive.path().display().to_string(),
+        swarm: Some(origin),
+        poll_seconds: 3600,
+        ..AgentsConfig::default()
+    };
+    let (tx, rx) = cmd_channel();
+    let (msg_tx, mut msg_rx) = mpsc::unbounded_channel();
+    let task = tokio::spawn(poll_task_with_swarm(
+        rx,
+        msg_tx,
+        cfg,
+        ConfigSource::over(Vec::new()),
+        SwarmEnv { bin, ca_file: None },
+    ));
+    assert!(matches!(
+        recv_soon(&mut msg_rx, "the seed config").await,
+        Msg::Config(_)
+    ));
+    assert!(matches!(
+        recv_soon(&mut msg_rx, "the seed roster").await,
+        Msg::Status(Ok(_))
+    ));
+
+    let iris = AgentName::parse("iris").expect("legal");
+    for request in [
+        Request::Stop {
+            scope: Scope::agent(&iris),
+            graceful: true,
+        },
+        Request::Start {
+            scope: Scope::agent(&iris),
+        },
+        Request::SetPaused {
+            name: "iris".to_owned(),
+            paused: true,
+        },
+        Request::SetPaused {
+            name: "iris".to_owned(),
+            paused: false,
+        },
+    ] {
+        tx.send(Cmd::Send(request)).expect("the lane is open");
+        assert!(
+            matches!(
+                recv_soon(&mut msg_rx, "the re-poll").await,
+                Msg::Status(Ok(_))
+            ),
+            "a write is followed by a roster read, and no refusal"
+        );
+    }
+
+    let log = seen.lock().expect("log").clone();
+    let puts: Vec<&str> = log
+        .iter()
+        .filter(|l| l.starts_with("PUT "))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        puts,
+        [
+            r#"PUT /api/hives/pr1ma/agents/iris/state {"state":"offline"}"#,
+            r#"PUT /api/hives/pr1ma/agents/iris/state {"state":"up"}"#,
+            r#"PUT /api/hives/pr1ma/agents/iris/state {"state":"paused"}"#,
+            r#"PUT /api/hives/pr1ma/agents/iris/state {"state":"up"}"#,
+        ]
+    );
+    assert!(
+        hive.seen().is_empty(),
+        "host.sock was dialled: {:?}",
+        hive.seen()
+    );
+    task.abort();
+}
+
+/// What the swarm cannot do is refused with a reason, and an agent the roster
+/// has not placed on a hive is not guessed at.
+#[tokio::test]
+async fn swarm_mode_refuses_what_the_swarm_cannot_do() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (bin, _calls) = fake_swarmctl(dir.path());
+    let (origin, seen) = swarm_gateway(
+        r#"[{"name":"iris","hive":"pr1ma","freshness":"fresh","snapshot":{"running":true},"wanted":"up"}]"#,
+    );
+    let cfg = AgentsConfig {
+        swarm: Some(origin),
+        poll_seconds: 3600,
+        ..AgentsConfig::default()
+    };
+    let (tx, rx) = cmd_channel();
+    let (msg_tx, mut msg_rx) = mpsc::unbounded_channel();
+    let task = tokio::spawn(poll_task_with_swarm(
+        rx,
+        msg_tx,
+        cfg,
+        ConfigSource::over(Vec::new()),
+        SwarmEnv { bin, ca_file: None },
+    ));
+    assert!(matches!(
+        recv_soon(&mut msg_rx, "the seed config").await,
+        Msg::Config(_)
+    ));
+    assert!(matches!(
+        recv_soon(&mut msg_rx, "the seed roster").await,
+        Msg::Status(Ok(_))
+    ));
+    for (request, want) in [
+        (
+            Request::Restart {
+                name: "iris".to_owned(),
+            },
+            "no such request",
+        ),
+        (
+            Request::SetPaused {
+                name: "stranger".to_owned(),
+                paused: true,
+            },
+            "which hive stranger",
+        ),
+    ] {
+        tx.send(Cmd::Send(request)).expect("the lane is open");
+        match recv_soon(&mut msg_rx, "the refusal").await {
+            Msg::WriteRefused { reason, .. } => assert!(reason.contains(want), "{reason}"),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        assert!(matches!(
+            recv_soon(&mut msg_rx, "the re-poll").await,
+            Msg::Status(Ok(_))
+        ));
+    }
+    assert!(
+        seen.lock()
+            .expect("log")
+            .iter()
+            .all(|l| !l.starts_with("PUT ")),
+        "nothing was declared"
+    );
     task.abort();
 }

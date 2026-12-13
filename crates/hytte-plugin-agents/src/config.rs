@@ -104,7 +104,8 @@ pub const DEFAULT_TOML: &str = r#"# trollshell — the hyperhive agents sidebar 
 socket = "/run/hyperhive/host.sock"
 
 # The swarm, as `https://<swarm domain>` or the bare domain. Empty (the
-# default) reads the roster from `socket`. Set, the roster comes from the
+# default) shows a hint to set it, since the sidebar and the Agents tab
+# have no other source. Set, the roster comes from the
 # swarm's `GET /api/agents/status` through its gateway, as your own SSO login:
 # run `swarmctl --swarm <domain> login` once, and each poll then asks
 # `swarmctl token` for a token (`swarmctl` has to be on PATH). No `hive-admin`
@@ -164,7 +165,7 @@ pub const SCHEMA: Schema = Schema {
             path: "swarm",
             // Blank is the default and means "use `socket`".
             kind: Kind::Text { blank_ok: true },
-            doc: "The swarm's domain or https:// URL; empty reads the roster from the host socket.",
+            doc: "The swarm's domain or https:// URL the roster comes from; empty shows a hint to set it.",
         },
         Field {
             path: "poll_seconds",
@@ -529,7 +530,7 @@ const SOCKET: EnvKnob = EnvKnob::same("", "socket", "an absolute path to the hiv
 const SWARM: EnvKnob = EnvKnob::same(
     "",
     "swarm",
-    "a swarm domain or an https:// URL, or empty to read the host socket",
+    "a swarm domain or an https:// URL, or empty for none",
 );
 const POLL_SECONDS: EnvKnob =
     EnvKnob::same("", "poll_seconds", "a whole number of seconds, 1..=3600");

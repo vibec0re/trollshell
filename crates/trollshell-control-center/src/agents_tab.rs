@@ -2173,7 +2173,15 @@ fn up_rows(state: &AgentsState, snapshot: &Hive) -> Option<Vec<RowModel>> {
         set_placeholder(
             state,
             "No agents",
-            &format!("the hive at {} manages none", origin(&state.cfg)),
+            &format!(
+                "the {} at {} manages none",
+                if state.cfg.swarm.is_some() {
+                    "swarm"
+                } else {
+                    "hive"
+                },
+                origin(&state.cfg)
+            ),
         );
         return None;
     }

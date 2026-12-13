@@ -668,21 +668,32 @@ fn flag_chips(agent: &Agent) -> Vec<Node> {
 /// worst direction on the one path that matters (a start that fails would read
 /// as running until the poll corrected it).
 ///
-/// The correct fix is not a flip but a **transient state** — `starting…` /
-/// `stopping…` as its own [`Status`], which is neither a lie nor stale. That is
-/// a model field, a precedence row, a glyph and a golden per state; a feature,
-/// not a fix-round line. Until then the stale window is bounded by the poll and
-/// harmless in both directions: `Stop` is `graceful: true` (hyperhive's
-/// per-agent quiesce) and a second click on either verb is idempotent.
+/// The correct fix is not a flip but a **transient state**, and a swarm row
+/// has the data for one: [`Status::Starting`] / [`Status::Stopping`], read off
+/// the controller's declaration against the hive's report (#1672). The
+/// button then offers the way back - a stop for a start in flight, a start for
+/// a stop in flight. `host.sock` rows carry no declaration, so there the stale
+/// window stays bounded by the poll and harmless in both directions: `Stop` is
+/// `graceful: true` (hyperhive's per-agent quiesce) and a second click on
+/// either verb is idempotent.
 fn lifecycle_affordance(agent: &Agent) -> (&'static str, &'static str, &'static str) {
-    if agent.status() == Status::Stopped {
-        (
+    match agent.status() {
+        Status::Stopping => (
+            ids::START,
+            "media-playback-start-symbolic",
+            "keep this agent up - it is stopping",
+        ),
+        Status::Starting => (
+            ids::STOP,
+            "media-playback-stop-symbolic",
+            "stop this agent - it is starting",
+        ),
+        status if status.offers_start() => (
             ids::START,
             "media-playback-start-symbolic",
             "start this agent",
-        )
-    } else {
-        (ids::STOP, "media-playback-stop-symbolic", "stop this agent")
+        ),
+        _ => (ids::STOP, "media-playback-stop-symbolic", "stop this agent"),
     }
 }
 
@@ -1805,6 +1816,42 @@ mod tests {
     /// the removed detail rows back and the button-id assertion reds; move the
     /// state glyph back to line 1 and the last assertion does; drop the row
     /// button and the first id goes.
+    /// A declaration the swarm's report has not caught up with reads
+    /// `starting…` / `stopping…`, and the one button offers the way back: no
+    /// `start` on an agent being started, no `stop` on one being stopped.
+    #[test]
+    fn a_transient_row_says_so_and_offers_the_way_back() {
+        let mut up = stopped("rising");
+        up.row.wants_running = Some(true);
+        let mut down = running("falling", "Clauding…");
+        down.row.wants_running = Some(false);
+        let rising = find_class(&card_of(vec![up]), "ts-agent-row").expect("a row renders");
+        assert_eq!(
+            button_ids(&rising),
+            vec!["row:rising".to_owned(), "stop:rising".to_owned()]
+        );
+        assert!(
+            find_text(&rising, "starting…").is_some(),
+            "{:?}",
+            texts(&rising)
+        );
+        assert!(
+            icon_hover(&rising, super::Status::Starting.icon()).is_some(),
+            "the state glyph carries the word as its hover"
+        );
+
+        let falling = find_class(&card_of(vec![down]), "ts-agent-row").expect("a row renders");
+        assert_eq!(
+            button_ids(&falling),
+            vec!["row:falling".to_owned(), "start:falling".to_owned()]
+        );
+        assert!(
+            find_text(&falling, "stopping…").is_some(),
+            "{:?}",
+            texts(&falling)
+        );
+    }
+
     #[test]
     fn a_card_row_is_two_lines_with_exactly_the_mocks_one_button() {
         let mut a = running("argus", "Clauding…");

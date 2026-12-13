@@ -283,15 +283,10 @@ impl Agent {
 /// The hive's approval queue, filtered to what is still waiting on a human and
 /// ordered oldest first (#947 P3, spec §6.5).
 ///
-/// A type rather than a bare `Vec<Approval>` because four call sites ask it
-/// four different questions — "how many badges does this row wear", "which one
-/// does a badge click raise", "which one has never been prompted", "is this
-/// decision still answerable" — and each of those answers has to agree about
-/// *ordering* and about *what counts as waiting*, or the badge and the prompt
-/// would disagree about which approval is the oldest.
-///
-/// So both rules are established once, in [`PendingApprovals::new`], and every
-/// method below reads them as an invariant rather than re-deriving them.
+/// Only the companion window reads a queue now - the sidebar plugin and the
+/// Agents tab dropped their approval flow with `host.sock` (#1466). Both rules
+/// are established once, in [`PendingApprovals::new`], and every method below
+/// reads them as an invariant rather than re-deriving them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PendingApprovals {
     /// Status-[`Pending`](ApprovalStatus::Pending) rows, ascending by id.
@@ -370,45 +365,10 @@ impl PendingApprovals {
     pub fn get(&self, id: i64) -> Option<&Approval> {
         self.queue.iter().find(|a| a.id == id)
     }
-
-    /// How many approvals `agent` is waiting on — the badge's count.
-    #[must_use]
-    pub fn count_for(&self, agent: &str) -> usize {
-        self.queue.iter().filter(|a| a.agent == agent).count()
-    }
-
-    /// The oldest approval `agent` is waiting on — what its badge click raises.
-    #[must_use]
-    pub fn oldest_for(&self, agent: &str) -> Option<&Approval> {
-        self.queue.iter().find(|a| a.agent == agent)
-    }
-
-    /// The oldest approval no prompt has been raised for yet.
-    ///
-    /// `prompted` answers the dedup question for one row: an approval prompts
-    /// **once** and then waits for a decision or a badge click, so a hive with
-    /// one unanswered approval does not raise a modal every poll. It is a
-    /// predicate over the whole row rather than a set of ids so the caller can
-    /// bind "already asked" to the request it asked about, not to an id the
-    /// hive may since have handed to another one.
-    #[must_use]
-    pub fn oldest_unprompted(&self, prompted: impl Fn(&Approval) -> bool) -> Option<&Approval> {
-        self.queue.iter().find(|a| !prompted(a))
-    }
 }
 
 /// The badge icon for `needs_update` (spec §6.2's badge row).
 pub const UPDATE_BADGE_ICON: &str = "software-update-available-symbolic";
-
-/// The badge icon for a pending approval (#947 P3).
-///
-/// A **question**, not a warning: an approval is the hive asking, and the row's
-/// warning vocabulary (`failed`, `needs_login`) is already spoken for by
-/// [`Status`], which this badge must not be mistaken for.
-pub const APPROVAL_BADGE_ICON: &str = "dialog-question-symbolic";
-
-/// The approval badge's style class.
-pub const APPROVAL_BADGE_CLASS: &str = "ts-agent-approvals";
 
 /// The badge's style class.
 pub const UPDATE_BADGE_CLASS: &str = "ts-agent-upd";
@@ -736,7 +696,6 @@ mod tests {
     use crate::hive::wire::{
         AgentStatusRow, Approval, ApprovalKind, ApprovalStatus, VersionMismatch,
     };
-    use std::collections::BTreeSet;
 
     // ── #947 P3: the approval queue's two invariants ─────────────────────────
 
@@ -794,7 +753,6 @@ mod tests {
             queued(4, "argus", ApprovalStatus::Pending),
         ]);
         assert_eq!(q.all().iter().map(|a| a.id).collect::<Vec<_>>(), vec![4]);
-        assert_eq!(q.count_for("argus"), 1, "and no badge counts them");
         assert!(!q.contains(0));
     }
 
@@ -811,35 +769,6 @@ mod tests {
             queued(2, "argus", ApprovalStatus::Pending),
         ]);
         assert_eq!(q.all().iter().map(|a| a.id).collect::<Vec<_>>(), vec![2]);
-    }
-
-    /// The three questions the badge and the prompt ask, and they must agree:
-    /// the count is per agent, the badge click's target is that agent's oldest,
-    /// and the prompt's target is the oldest nobody has been asked about.
-    #[test]
-    fn the_queue_answers_per_agent_and_agrees_about_oldest() {
-        let q = PendingApprovals::new(vec![
-            queued(5, "argus", ApprovalStatus::Pending),
-            queued(7, "bosun", ApprovalStatus::Pending),
-            queued(9, "argus", ApprovalStatus::Pending),
-        ]);
-        assert_eq!(q.count_for("argus"), 2);
-        assert_eq!(q.count_for("bosun"), 1);
-        assert_eq!(q.count_for("nobody"), 0);
-        assert_eq!(q.oldest_for("argus").map(|a| a.id), Some(5));
-        assert_eq!(q.oldest_for("nobody"), None);
-        assert!(q.contains(7) && !q.contains(8));
-
-        let mut prompted = BTreeSet::new();
-        let unasked = |p: &BTreeSet<i64>| q.oldest_unprompted(|a| p.contains(&a.id)).map(|a| a.id);
-        assert_eq!(unasked(&prompted), Some(5));
-        prompted.insert(5);
-        assert_eq!(unasked(&prompted), Some(7));
-        prompted.insert(7);
-        prompted.insert(9);
-        assert_eq!(unasked(&prompted), None);
-        assert_eq!(q.get(7).map(|a| a.agent.as_str()), Some("bosun"));
-        assert_eq!(q.get(8), None);
     }
 
     fn agent(name: &str, row: AgentStatusRow) -> Agent {

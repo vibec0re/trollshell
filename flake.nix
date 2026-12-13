@@ -1775,7 +1775,8 @@
                     }
                     { programs.trollshell = extra; }
                   ];
-                }).config.systemd.user.services ? swaybg;
+                }).config.systemd.user.services
+                  ? swaybg;
               probe =
                 # plugins (#419): entries render to the launch-state file, not
                 # static units; enable = false is *declared disabled* (listed,

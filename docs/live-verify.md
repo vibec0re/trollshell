@@ -5607,10 +5607,10 @@ color-scheme` → `'prefer-light'`), open the Settings drawer: the "Dark
   - **The file is live.** With the shell up, hand-write
     `~/.config/trollshell/workspaces.toml`:
     `toml
-    [workspace.chat]
-    monitor = "DP-1"
-    apps = [{ id = "Alacritty" }]
-    `
+[workspace.chat]
+monitor = "DP-1"
+apps = [{ id = "Alacritty" }]
+`
     Within ~3 s a greyed `chat` card appears in `DP-1`'s column saying **"Not on
     a screen"**, with one dim Alacritty icon and a **▶** button. No shell
     restart. Add a typo'd key (`layuot = "golden"`) → the journal gets exactly

@@ -1,32 +1,23 @@
-//! The plugin's own I/O: the poll loop — `AgentStatus`, and since #947 P3 the
-//! `Pending` approval queue on the same tick — plus the command lane.
+//! The plugin's own I/O: the swarm poll loop plus the command lane.
 //!
 //! Spec §5.1 picks the shape deliberately. `hytte-claude-bridge` binds its
 //! listener *before* handing the main thread to the SDK, because its clients
 //! are other plugins; `hytte-plugin-infobroker` starts its server from
 //! `sources()`, because it serves the shell. This plugin is the infobroker's
 //! shape: it serves nobody but the shell, so with no shell there is nothing to
-//! render and a poll loop that outlived the session would burn socket round
-//! trips for no reader. The loop is created per session and dies with it.
+//! render and a poll loop that outlived the session would burn round trips for
+//! no reader. The loop is created per session and dies with it.
+//!
+//! The roster comes from the swarm (`agents.toml`'s `swarm`). The old
+//! `host.sock` path is gone (#1466): with `swarm` blank each poll answers one
+//! refusal telling the operator to set it, with no I/O.
 //!
 //! # Parking
 //!
-//! Spec §5.4 was written when `host.sock` was poll-only. It is not any more:
-//! **`SubscribeAgentStatus` landed** (hyperhive#4064,
-//! `hive-host-sock/src/lib.rs:209-224`) and turns the connection into a push
-//! feed. P1 still polls, by decision rather than by necessity — switching the
-//! data path is the first follow-up after this merges, and it is a change
-//! rather than a swap: the feed is best-effort by its own contract ("a slow
-//! reader can miss updates rather than back-pressuring the daemon"), so a
-//! client must *still* reconcile with a fresh `AgentStatus` after a gap. The
-//! poll does not go away; it becomes the reconciler behind the stream. See
-//! [`crate::hive::wire::Request::SubscribeAgentStatus`].
-//!
-//! So v1 polls on a cadence. Two mitigations, both free (spec §5.4): the plugin
-//! mounts in the **sidebar**, so it subscribes `StateKey::SlotVisible` and
-//! parks the poll while the sidebar is closed; and a poll answering
+//! The plugin mounts in the **sidebar**, so it subscribes `StateKey::SlotVisible`
+//! and parks the poll while the sidebar is closed; and a poll answering
 //! identically re-renders to an identical `View`, which the SDK dedups before
-//! it reaches the wire, so a quiet hive costs one round trip and zero frames.
+//! it reaches the wire, so a quiet swarm costs one round trip and zero frames.
 //!
 //! One deliberate exception to the parking: a **single seed poll at task
 //! start**, regardless of visibility. The `SlotVisible` seed the runtime
@@ -37,10 +28,9 @@
 //!
 //! **A known tension, recorded rather than silently resolved.** §8's
 //! `Effect::Notify` fires on a `failed` / `needs_login` **edge**, and a parked
-//! poll observes no edges — so with the sidebar closed the toast does not
-//! fire. §5.4 is explicit about the parking, so P1 implements the parking; if
-//! Annika wants toasts from a closed sidebar, the change is a slow hidden
-//! cadence here plus one key in `agents.toml`, and nothing else moves.
+//! poll observes no edges - so with the sidebar closed the toast does not
+//! fire. If toasts from a closed sidebar are wanted, the change is a slow
+//! hidden cadence here plus one key in `agents.toml`, and nothing else moves.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -52,9 +42,12 @@ use hytte_plugin::poll::{Gate, Wake};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::config::{self, AgentsConfig, AgentsFile};
-use crate::hive::wire::{AgentStatusRow, Approval, HiveUrls, Request};
-use crate::hive::{HiveError, client};
+use crate::hive::HiveError;
+use crate::hive::wire::{AgentStatusRow, Request};
 use crate::swarm::{self, CA_FILE_ENV, Placed, RefusedToken, Swarmctl, TokenSource, Wanted};
+
+/// What a poll or a write says when `agents.toml` names no swarm.
+pub const NO_SWARM: &str = "set `swarm` in `agents.toml`";
 
 /// A command from the reducer to this task — the sanctioned outbound lane
 /// (#280). `update` is sync, so it cannot do the I/O itself.
@@ -62,7 +55,7 @@ use crate::swarm::{self, CA_FILE_ENV, Placed, RefusedToken, Swarmctl, TokenSourc
 pub enum Cmd {
     /// The mount surface showed (`true`) or hid (`false`).
     SetVisible(bool),
-    /// Send one frame to the hive, then re-poll immediately so the row
+    /// Declare one write to the swarm, then re-poll immediately so the row
     /// reconciles against reality rather than against the optimistic flip.
     Send(Request),
 }
@@ -73,28 +66,10 @@ pub enum Msg {
     /// `agents.toml` was (re)loaded. Boxed because it is much larger than the
     /// other variants and `clippy::large_enum_variant` is right about it.
     Config(Box<AgentsConfig>),
-    /// One poll answered.
+    /// One poll answered. With no `swarm` configured this is a refusal that
+    /// says so.
     Status(Result<Vec<AgentStatusRow>, HiveError>),
-    /// The hive's `Urls`, fetched once per session after the first successful
-    /// poll — it backs the panel's agent-page link and changes about never.
-    Urls(Box<HiveUrls>),
-    /// The approval queue as the hive returned it (#947 P3), unfiltered — the
-    /// reducer establishes "still waiting, oldest first" in one place,
-    /// [`crate::model::PendingApprovals::new`], rather than trusting this
-    /// task to have done it.
-    ///
-    /// **A refusal is carried, not swallowed** (#1140's review, LOW-3). It used
-    /// to be a `debug!` and nothing else, which left `self.pending` holding the
-    /// last good queue indefinitely: a hive that answers `agent_status` but
-    /// refuses `pending` — an older daemon, a permissions change — kept drawing
-    /// badges for approvals that may no longer exist, and clicking one raised a
-    /// card whose `Approve` the hive then refused. The reducer's `Err` arm
-    /// clears the badges without touching `prompted` or the in-flight prompt,
-    /// so a one-tick blip costs a badge rather than a duplicate prompt.
-    ///
-    /// Only sent when the *status* call succeeded — see `poll_once`.
-    Pending(Result<Vec<Approval>, HiveError>),
-    /// A [`Cmd::Send`] the hive did not accept.
+    /// A [`Cmd::Send`] the swarm did not accept.
     ///
     /// The row un-sticks on the next poll either way, but "the button flipped
     /// and snapped back" explains nothing — least of all on the two failures
@@ -185,15 +160,14 @@ pub async fn poll_task(cmds: CmdReceiver<Cmd>, msg_tx: UnboundedSender<Msg>) {
 }
 
 /// [`poll_task`] with its seed config injected — the seam the park / reload /
-/// seed / `urls_done` tests drive.
+/// seed tests drive.
 ///
 /// It exists only because [`poll_task`] resolves its config from the **process
 /// environment** (`$XDG_CONFIG_HOME`, `$HOME`), which a test cannot set without
 /// serialising every other test in the binary against a global mutation. With
 /// `cfg` passed in, the loop's four behaviours — parking on visibility,
-/// reloading on an `agents.toml` mtime, the seed poll, and the one-shot `Urls`
-/// latch — are drivable against a `FakeHive` in a tempdir with no environment
-/// at all. The live reload still watches the real XDG layers, so what the
+/// reloading on an `agents.toml` mtime and the seed poll — are drivable in a
+/// tempdir with no environment at all. The live reload still watches the real XDG layers, so what the
 /// tests do not cover is only *which files* are watched.
 pub async fn poll_task_with(
     cmds: CmdReceiver<Cmd>,
@@ -238,11 +212,6 @@ pub async fn poll_task_with_swarm(
         return;
     }
 
-    let mut urls_done = false;
-    // Whether the `Pending` verb is currently refusing — the transition edge
-    // that decides `warn!` from `debug!`. Per task, so a plugin restart says it
-    // once more rather than staying quiet about a hive that never answered.
-    let mut pending_failing = false;
     let memory = SwarmMemory::default();
 
     // The parking, the cadence, the `biased;` lane-before-tick ordering and
@@ -257,15 +226,7 @@ pub async fn poll_task_with_swarm(
     });
 
     // The seed poll — see the module docs on why it ignores visibility.
-    poll_once(
-        &cfg,
-        &msg_tx,
-        &mut urls_done,
-        &mut pending_failing,
-        &memory,
-        &swarm_env,
-    )
-    .await;
+    poll_once(&cfg, &msg_tx, &memory, &swarm_env).await;
 
     while let Some(wake) = gate.next().await {
         match wake {
@@ -275,68 +236,27 @@ pub async fn poll_task_with_swarm(
                 if reload(&mut cfg, &mut watch, &msg_tx) {
                     gate.set_period(cfg.poll_interval());
                 }
-                poll_once(
-                    &cfg,
-                    &msg_tx,
-                    &mut urls_done,
-                    &mut pending_failing,
-                    &memory,
-                    &swarm_env,
-                )
-                .await;
+                poll_once(&cfg, &msg_tx, &memory, &swarm_env).await;
             }
-            Wake::Cmd(Cmd::Send(req)) if cfg.swarm.is_some() => {
-                // The roster comes from the swarm, so a start, stop or pause is
-                // a declaration to the swarm, never a write to `host.sock`,
-                // which this setup may not have.
-                let swarm = cfg.swarm.as_deref().unwrap_or_default();
-                if let Err(reason) = write_swarm(&req, swarm, &swarm_env, &memory).await {
+            Wake::Cmd(Cmd::Send(req)) => {
+                // A start, stop or pause is a declaration to the swarm; with no
+                // swarm configured it is refused with the way to set one.
+                let written = match cfg.swarm.as_deref() {
+                    Some(swarm) => write_swarm(&req, swarm, &swarm_env, &memory).await,
+                    None => Err(NO_SWARM.to_owned()),
+                };
+                if let Err(reason) = written {
                     tracing::warn!(?req, %reason, "swarm write refused");
                     let _ = msg_tx.send(Msg::WriteRefused {
                         request: req.clone(),
                         reason,
                     });
                 }
-                // Re-poll regardless, as for `host.sock`: the roster is the
-                // truth, and a refused write (the plugin's own included) must
-                // un-stick the row's optimistic flip just as fast.
+                // Re-poll regardless: the roster is the truth, and a refused
+                // write (the plugin's own included) must un-stick the row's
+                // optimistic flip just as fast.
                 gate.reset();
-                poll_once(
-                    &cfg,
-                    &msg_tx,
-                    &mut urls_done,
-                    &mut pending_failing,
-                    &memory,
-                    &swarm_env,
-                )
-                .await;
-            }
-            Wake::Cmd(Cmd::Send(req)) => {
-                match client::request(Path::new(&cfg.socket), &req).await {
-                    Ok(_) => tracing::debug!(?req, "hive accepted"),
-                    Err(e) => {
-                        tracing::warn!(?req, %e, "hive refused");
-                        // One message per refusal — the reducer turns it into
-                        // exactly one toast.
-                        let _ = msg_tx.send(Msg::WriteRefused {
-                            request: req.clone(),
-                            reason: e.to_string(),
-                        });
-                    }
-                }
-                // Re-poll regardless of the outcome: the roster is the truth,
-                // and a refused write must un-stick the row's optimistic flip
-                // just as fast as an accepted one.
-                gate.reset();
-                poll_once(
-                    &cfg,
-                    &msg_tx,
-                    &mut urls_done,
-                    &mut pending_failing,
-                    &memory,
-                    &swarm_env,
-                )
-                .await;
+                poll_once(&cfg, &msg_tx, &memory, &swarm_env).await;
             }
             // Absorbed by the gate, which answers an open edge with
             // `Wake::Refresh`. Spelled out rather than caught by a wildcard so
@@ -350,7 +270,7 @@ pub async fn poll_task_with_swarm(
 }
 
 /// One roster poll against the swarm: the blocking fetch on a blocking thread,
-/// its answer sent as the same [`Msg::Status`] a `host.sock` poll sends.
+/// its answer sent as a [`Msg::Status`].
 ///
 /// `ca_file` is the swarm's own CA, when its gateway needs one; `memory` is what
 /// the task keeps between polls.
@@ -499,96 +419,28 @@ fn reload(cfg: &mut AgentsConfig, watch: &mut ConfigSource, msg_tx: &UnboundedSe
         // An mtime moved but nothing we read did (a comment edit, a touch).
         return false;
     }
-    tracing::info!(socket = %next.socket, poll_seconds = next.poll_seconds, "agents.toml reloaded");
+    tracing::info!(swarm = ?next.swarm, poll_seconds = next.poll_seconds, "agents.toml reloaded");
     *cfg = next;
     let _ = msg_tx.send(Msg::Config(Box::new(cfg.clone())));
     true
 }
 
-/// One `AgentStatus` round trip, then the `Pending` queue, plus a one-shot
-/// `Urls` once the hive answers.
-///
-/// # Why `Pending` rides this tick rather than a task of its own (#947 P3)
-///
-/// Spec §5.4 gives the status poll one cadence, one parking rule and one
-/// config key, and the approval queue wants all three to be *the same* ones —
-/// so this is the existing poll extended, not a second task:
-///
-/// - **The badge is on the row.** A badge count folded from a different tick
-///   than the roster it decorates can describe an agent the card is no longer
-///   drawing. One round of I/O per tick keeps them a single observation.
-/// - **Parking is the whole energy argument.** A second task would need its own
-///   copy of the `SlotVisible` gate, the `agents.toml` reload and the seed
-///   poll, and any divergence between the two copies would be an approval
-///   prompt firing at a closed sidebar.
-/// - **It costs one round trip on a unix socket**, on a cadence measured in
-///   seconds, and only after the status call already proved the socket is
-///   answering.
-///
-/// The order matters and is not alphabetical: `AgentStatus` goes first so a
-/// dead hive costs exactly one failed connect, and `Pending` is skipped
-/// entirely when it failed.
+/// One roster poll: the swarm's, or - with no `swarm` configured, and no I/O -
+/// the refusal that says to set one.
 async fn poll_once(
     cfg: &AgentsConfig,
     msg_tx: &UnboundedSender<Msg>,
-    urls_done: &mut bool,
-    pending_failing: &mut bool,
     memory: &SwarmMemory,
     swarm_env: &SwarmEnv,
 ) {
-    if let Some(swarm) = &cfg.swarm {
-        // The swarm carries no approval queue (removed upstream) and no
-        // `HiveUrls`, so the roster is all there is to ask for.
-        let source = Arc::new(Swarmctl::new(swarm_env.bin.clone(), swarm.clone()));
-        poll_swarm_with(swarm, source, swarm_env.ca_file.clone(), memory, msg_tx).await;
+    let Some(swarm) = &cfg.swarm else {
+        let _ = msg_tx.send(Msg::Status(Err(HiveError::Refused {
+            reason: NO_SWARM.to_owned(),
+        })));
         return;
-    }
-    let socket = Path::new(&cfg.socket);
-    let status = match client::request(socket, &Request::AgentStatus).await {
-        // A daemon that answers `ok` but carries no roster is answering a
-        // question we did not ask; an empty roster is a legitimate answer and
-        // `unwrap_or_default` renders it as "no agents" rather than an error.
-        Ok(resp) => Ok(resp.agent_statuses.unwrap_or_default()),
-        Err(e) => Err(e),
     };
-    let ok = status.is_ok();
-    if msg_tx.send(Msg::Status(status)).is_err() {
-        return;
-    }
-    if !ok {
-        return;
-    }
-
-    // #947 P3. A refusal rides the same `Msg`, so the reducer can drop badges
-    // it can no longer vouch for — and is announced **once per transition**
-    // (#1140's review, LOW-3): a hive that refuses this verb every tick would
-    // otherwise be invisible at the default log level, twice a second, forever.
-    let approvals = client::request(socket, &Request::Pending)
-        .await
-        .map(|resp| resp.approvals.unwrap_or_default());
-    match (&approvals, *pending_failing) {
-        (Err(e), false) => {
-            *pending_failing = true;
-            tracing::warn!(%e, "the hive refuses the approval queue; badges are cleared until it answers");
-        }
-        (Err(e), true) => tracing::debug!(%e, "the approval queue is still refusing"),
-        (Ok(_), true) => {
-            *pending_failing = false;
-            tracing::info!("the approval queue is answering again");
-        }
-        (Ok(_), false) => {}
-    }
-    if msg_tx.send(Msg::Pending(approvals)).is_err() {
-        return;
-    }
-
-    if !*urls_done
-        && let Ok(resp) = client::request(socket, &Request::Urls).await
-        && let Some(urls) = resp.urls
-    {
-        *urls_done = true;
-        let _ = msg_tx.send(Msg::Urls(Box::new(urls)));
-    }
+    let source = Arc::new(Swarmctl::new(swarm_env.bin.clone(), swarm.clone()));
+    poll_swarm_with(swarm, source, swarm_env.ca_file.clone(), memory, msg_tx).await;
 }
 
 #[cfg(test)]
@@ -607,7 +459,7 @@ mod tests {
     }
 
     /// The swarm's roster reaches the reducer as the same `Msg::Status` a
-    /// `host.sock` poll sends, with the swarm's rows mapped onto the hive's.
+    /// poll sends, with the swarm's rows mapped onto the hive's.
     #[tokio::test]
     async fn a_swarm_poll_sends_the_mapped_roster_as_the_status_message() {
         let gw = gateway(vec![(

@@ -29,9 +29,7 @@ use hytte_plugin::{Input, Plugin, cmd_channel};
 use hytte_plugin_agents::Agents;
 use hytte_plugin_agents::config::{AgentsConfig, AgentsFile};
 use hytte_plugin_agents::hive::client::HiveError;
-use hytte_plugin_agents::hive::wire::{
-    AgentStatusRow, Approval, ApprovalKind, ApprovalStatus, Response, VersionMismatch,
-};
+use hytte_plugin_agents::hive::wire::{AgentStatusRow, Response, VersionMismatch};
 use hytte_plugin_agents::poll::Msg;
 use std::path::{Path, PathBuf};
 
@@ -117,6 +115,15 @@ fn scenarios() -> Vec<(&'static str, Agents)> {
             }))));
             m
         }),
+        // `agents.toml` names no swarm: the poll answers one refusal that says
+        // how to fix it, and that is all the card draws.
+        ("no_swarm", {
+            let mut m = seed(GOLDEN_NOW);
+            m.update(Input::App(Msg::Status(Err(HiveError::Refused {
+                reason: hytte_plugin_agents::poll::NO_SWARM.to_owned(),
+            }))));
+            m
+        }),
         ("incompatible", {
             let mut m = seed(GOLDEN_NOW);
             m.update(Input::App(Msg::Status(Err(HiveError::Version(
@@ -161,21 +168,6 @@ fn scenarios() -> Vec<(&'static str, Agents)> {
             m.update(Input::App(Msg::Status(Ok(many_agents(12)))));
             m
         }),
-        // #947 P3's badge, on the card that carries it: one agent waiting on a
-        // single approval (glyph only), one waiting on three (glyph plus the
-        // count), and one waiting on nothing at all — so the golden shows both
-        // badge shapes *and* the row that must stay exactly as P1 drew it.
-        //
-        // The prompt the fold raises is not in the tree (an `Effect` is not a
-        // node), which is the point: what a reviewer reads here is the row.
-        ("approvals", {
-            let mut m = seed(GOLDEN_NOW);
-            m.update(Input::App(Msg::Status(Ok(roster(
-                "agent_status_grouped.json",
-            )))));
-            m.update(Input::App(Msg::Pending(Ok(approval_queue()))));
-            m
-        }),
         // The same roster with one agent selected — the §6.4 panel in full.
         //
         // Selected with a `select:` click — the panel roster's own id since
@@ -185,13 +177,6 @@ fn scenarios() -> Vec<(&'static str, Agents)> {
             m.update(Input::App(Msg::Status(Ok(roster(
                 "agent_status_grouped.json",
             )))));
-            m.update(Input::App(Msg::Urls(Box::new(
-                hytte_plugin_agents::hive::wire::HiveUrls {
-                    domain: Some("hive.local".to_owned()),
-                    home: Some("https://hive.local/".to_owned()),
-                    forge: None,
-                },
-            ))));
             m.update(Input::event(
                 "select:trollshell-choom",
                 hytte_plugin::proto::EventKind::Click,
@@ -199,33 +184,6 @@ fn scenarios() -> Vec<(&'static str, Agents)> {
             m
         }),
     ]
-}
-
-/// The `approvals` golden's queue: three waiting on `trollshell-choom`, one on
-/// `nixos-choom`, none on `stray`, plus one already-approved row that must not
-/// reach a badge.
-fn approval_queue() -> Vec<Approval> {
-    let mut queue: Vec<Approval> = [
-        (1_i64, "trollshell-choom", ApprovalStatus::Pending),
-        (2, "trollshell-choom", ApprovalStatus::Pending),
-        (3, "trollshell-choom", ApprovalStatus::Pending),
-        (4, "nixos-choom", ApprovalStatus::Pending),
-        (5, "stray", ApprovalStatus::Approved),
-    ]
-    .into_iter()
-    .map(|(id, agent, status)| Approval {
-        id,
-        agent: agent.to_owned(),
-        kind: ApprovalKind::MergeConfigPr,
-        requested_at: "2026-09-07T12:40:00Z".to_owned(),
-        status,
-        description: Some("bump the meta flake inputs".to_owned()),
-    })
-    .collect();
-    // The hive's order is not the queue's order; the model sorts. Handing it
-    // something out of order here is what makes that visible in the golden.
-    queue.reverse();
-    queue
 }
 
 /// `n` running agents named `agent-0…`, in one ungrouped hive.
@@ -263,17 +221,10 @@ fn node_scenarios() -> Vec<(&'static str, hytte_plugin::proto::Node)> {
         )))));
         m.hive
     };
-    let urls = hytte_plugin_agents::hive::wire::HiveUrls {
-        domain: Some("hive.local".to_owned()),
-        home: Some("https://hive.local/".to_owned()),
-        forge: None,
-    };
     let ctx = |viewport_px| hytte_plugin_agents::view::PanelContext {
         now_unix: GOLDEN_NOW,
         last_poll_unix: Some(GOLDEN_NOW - 60),
-        socket: "/run/hive/host.sock",
-        swarm: None,
-        urls: Some(&urls),
+        swarm: Some("swarm.example"),
         viewport_px,
     };
     let name = hytte_plugin_agents::model::AgentName::parse("trollshell-choom").expect("legal");

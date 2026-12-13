@@ -1,36 +1,34 @@
 //! The **Agents** tab (#947 phase P4, spec
 //! `docs/superpowers/specs/2026-09-07-agentic-desktop-design.md` §10) — the
-//! hyperhive roster, read-only, polled straight off `host.sock` - or, with
-//! `agents.toml`'s `swarm` set, off the swarm's API (see [`swarm_answer`]).
+//! hyperhive roster, read-only, polled off the swarm's API (`agents.toml`'s
+//! `swarm`, see [`swarm_answer`]). With `swarm` blank the tab says to set it and
+//! polls nothing: the `host.sock` path is gone (#1466).
 //!
 //! # What it is
 //!
-//! One row per agent of the one hive `agents.toml` configures, with the detail
-//! pane carrying **what the wire reports and nothing else**: the five flags
+//! One row per agent of the swarm `agents.toml` names, with the detail pane
+//! carrying **what the wire reports and nothing else**: the five flags
 //! (running, paused, failed, needs update, needs login), the harness's status
-//! text and when it was set, the active model, the deployed sha, and two
-//! links — the agent's own page and the hive's config repo.
+//! text and when it was set, the active model, the deployed sha, and one link —
+//! the agent's own page.
 //!
 //! **v1 is read-only, and read-only is not a placeholder** (spec §10): edits
-//! hive-side are a forge PR plus an operator approval
-//! (`ApprovalKind::MergeConfigPr`), with no field-level write to offer. So
+//! hive-side are a forge PR plus an operator approval, with no field-level
+//! write to offer. So
 //! there is no switch, no pause button, no `Start`/`Stop` — and, deliberately,
 //! **no new `Control` D-Bus method and no new service**. The write path is
 //! downstream of #952 and stays with P5.
 //!
 //! # It is the plugin's client, not a second one
 //!
-//! Everything on the wire — [`Request`],
-//! the row, the version check, the one-connection-per-request round trip, the
-//! `Status` precedence collapse, the `group` ordering and `agents.toml` itself
-//! — comes from `hytte-plugin-agents`, which exposes `hive`, `model`, `config`
-//! and `window` as a library for exactly this. That crate is GTK-free (it
-//! drags the plugin SDK's rlib — proto + `hytte-preem` + tokio — and no GUI
-//! closure, and no `hytte-services`), which is the #640 argument for
-//! `hytte-config` applied to a wire: **three** readers of one socket now (the
-//! sidebar card, the companion window, this tab) have to agree byte for byte
-//! about its verbs, and a third mirror would be a third thing to update when
-//! hyperhive moves.
+//! Everything on the wire — the row, the swarm fetch, the `Status` precedence
+//! collapse, the `group` ordering and `agents.toml` itself — comes from
+//! `hytte-plugin-agents`, which exposes `hive`, `model`, `config`, `swarm` and
+//! `window` as a library for exactly this. That crate is GTK-free (it drags the
+//! plugin SDK's rlib — proto + `hytte-preem` + tokio — and no GUI closure, and
+//! no `hytte-services`), which is the #640 argument for `hytte-config` applied
+//! to a wire: the sidebar card and this tab read one roster and have to agree
+//! byte for byte about it.
 //!
 //! The **cadence** is `agents.toml`'s `poll_seconds` too, so an operator who
 //! slowed the sidebar down has slowed this down as well.
@@ -54,10 +52,10 @@
 //!   reason: a teardown costs the selection and, collapsed, the pushed page.
 //! - **An unreachable hive is a state, never an empty tab.** Every non-`Up`
 //!   [`Hive`] renders one non-selectable sidebar row plus a detail status page
-//!   that **names the socket path** ([`placeholder`]), because the three ways
-//!   this fails — no daemon, no `hive-admin` group, a wire version this build
-//!   refuses to guess at — all send the operator somewhere different and all
-//!   start with "which socket did you mean".
+//!   that **names the swarm** ([`placeholder`]) - or says to set `swarm` in
+//!   `agents.toml` when there is none - because the ways this fails (no
+//!   `swarmctl`, no login, a gateway that refuses) all send the operator
+//!   somewhere different and all start with "which swarm did you mean".
 //!
 //! # Nothing off the wire is ever parsed as markup
 //!
@@ -79,9 +77,9 @@
 //!   handed any wire text: a label parses markup the moment it gets text, so
 //!   a builder carrying the hive's string logs a `Gtk-WARNING` per build even
 //!   with `.use_markup(false)` in the same builder (#1564). Rows whose builder
-//!   text is a literal keep `.use_markup(false)` there; the two that are
-//!   built around wire text (the unassigned approvals and the placeholder)
-//!   are built empty, then `crate::markup::plain_text`, then the text.
+//!   text is a literal keep `.use_markup(false)` there; the one built around
+//!   wire text (the placeholder) is built empty, then
+//!   `crate::markup::plain_text`, then the text.
 //! - `AdwStatusPage:description` has no such switch (its label is
 //!   `use-markup: True` in `adw-status-page.ui`, unlike its title label, which
 //!   is plain), so the one wire string that reaches it — the placeholder's
@@ -108,9 +106,9 @@
 //! `Control` calls use, so the window's existing "drop the timer on close"
 //! bookkeeping (#542) covers this tab with no new machinery.
 //!
-//! **One round trip at a time.** `client::REQUEST_TIMEOUT` is 5 s and the
-//! default cadence is 2 s, so an unguarded poll would have two or three
-//! `AgentStatus` requests in flight against a slow hive, resolving in
+//! **One round trip at a time.** The default cadence is 2 s and a slow swarm
+//! can take longer, so an unguarded poll would have two or three roster
+//! requests in flight against it, resolving in
 //! completion order rather than issue order — a 5 s timeout issued at t=0
 //! landing *after* a good answer issued at t=4 s, flipping the roster to
 //! "Hive unreachable" and back. [`AgentsState::claim`] is `ShellStatusUi`'s
@@ -121,28 +119,23 @@
 //! # Testing without a hive
 //!
 //! The row and detail mapping is a pure function of one wire snapshot
-//! ([`rows_of`], [`detail_of`], [`hive_of`]) and is tested as one; the socket
-//! path itself is driven against a scripted `UnixListener` in a tempdir
-//! (`tests::scripted`), the shape `hytte-plugin-agents/tests/fake_socket.rs`
-//! uses. Nothing here needs a hive, and nothing here reads the real
-//! `$XDG_CONFIG_HOME`: every test builds its own [`AgentsConfig`].
+//! ([`rows_of`], [`detail_of`], [`hive_of`]) and is tested as one; the poll is
+//! driven against a loopback gateway and a fake `swarmctl`. Nothing here needs
+//! a hive, and nothing here reads the real `$XDG_CONFIG_HOME`: every test
+//! builds its own [`AgentsConfig`].
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::rc::Rc;
 
 use adw::prelude::*;
 use gtk::{gdk, glib};
 
 use hytte_plugin_agents::config::AgentsConfig;
-use hytte_plugin_agents::hive::client::{self, HiveError};
-use hytte_plugin_agents::hive::wire::{Approval, HiveUrls, Request, Response};
-use hytte_plugin_agents::model::{
-    Agent, AgentName, Hive, PendingApprovals, Status, agent_url, group,
-};
-use hytte_plugin_agents::plugin::detail_line;
-use hytte_plugin_agents::poll::SwarmEnv;
+use hytte_plugin_agents::hive::client::HiveError;
+use hytte_plugin_agents::hive::wire::Response;
+use hytte_plugin_agents::model::{Agent, AgentName, Hive, Status, agent_url, group};
+use hytte_plugin_agents::poll::{NO_SWARM, SwarmEnv};
 use hytte_plugin_agents::swarm::{self, RefusedToken, Swarmctl};
 use hytte_plugin_agents::view::{age, parse_set_at};
 use hytte_plugin_agents::window as agent_window;
@@ -188,17 +181,6 @@ const BIN_MIN_WIDTH_PX: i32 = 360;
 
 /// The bin's own minimum height — the other half of the same contract.
 const BIN_MIN_HEIGHT_PX: i32 = 200;
-
-/// How tall the "Unassigned approvals" group may grow before it scrolls
-/// (#1149 N1, this round's review HIGH).
-///
-/// Measured against the row it holds: an unassigned row is ~84 px (three
-/// subtitle lines), so this is about two and a half rows — enough that the
-/// common case (one or two orphans) never scrolls at all, and small enough
-/// that at the window's own 560 px the roster keeps the clear majority of the
-/// sidebar. Everything past it is reachable by scrolling instead of being
-/// allocated off the bottom of the window, which is what it did before.
-const UNASSIGNED_MAX_HEIGHT_PX: i32 = 220;
 
 // ── The pure layer: one wire snapshot → what the widgets show ────────────────
 
@@ -353,9 +335,6 @@ pub(crate) struct DetailModel {
     /// tree). That does **not** make the row dead: the companion window is
     /// launched by name and needs none of this — see [`route_for`].
     pub(crate) agent_page: Option<String>,
-    /// The hive's forge, where the agent's config repo lives. `None` until a
-    /// `Urls` answer has landed, and on a hive whose gateway publishes none.
-    pub(crate) config_repo: Option<String>,
 }
 
 /// What a fact the hive did not report renders as.
@@ -372,18 +351,12 @@ pub(crate) const ABSENT: &str = "—";
 /// `hytte_plugin_agents::view::PanelContext` uses.
 ///
 /// Nothing here is derived, computed or guessed: every value is a field of
-/// [`AgentStatusRow`](hytte_plugin_agents::hive::wire::AgentStatusRow) or of
-/// the hive's own `Urls` answer, and the two that are *rendered* rather than
-/// echoed — the status age and the model chip — keep the raw value beside them
+/// [`AgentStatusRow`](hytte_plugin_agents::hive::wire::AgentStatusRow), and the
+/// two that are *rendered* rather than echoed — the status age and the model chip — keep the raw value beside them
 /// (the timestamp) or on the hover (the full model id), which is this
 /// workspace's standing idiom for a shortened string.
 #[must_use]
-pub(crate) fn detail_of(
-    agent: &Agent,
-    cfg: &AgentsConfig,
-    urls: Option<&HiveUrls>,
-    now_unix: i64,
-) -> DetailModel {
+pub(crate) fn detail_of(agent: &Agent, cfg: &AgentsConfig, now_unix: i64) -> DetailModel {
     let row = &agent.row;
     // In [`FACT_LABELS`] order — the built rows are zipped against this, so
     // the two lists are one contract and `the_built_row_labels_match_the_models_order`
@@ -407,11 +380,6 @@ pub(crate) fn detail_of(
         flags: flags_of(agent),
         facts,
         agent_page: agent_url(agent).map(str::to_owned),
-        config_repo: urls
-            .and_then(|u| u.forge.as_deref())
-            .map(str::trim)
-            .filter(|u| !u.is_empty())
-            .map(str::to_owned),
     }
 }
 
@@ -446,42 +414,38 @@ pub(crate) fn status_set(raw: Option<&str>, now_unix: i64) -> String {
 ///
 /// Returns `None` for [`Hive::Up`] — there is no placeholder then, however
 /// empty the roster is; an `Up` hive with no agents gets its own "no agents"
-/// wording from the caller, because "the hive has none" and "we could not ask"
+/// wording from the caller, because "the swarm has none" and "we could not ask"
 /// are different sentences and a status surface that conflates them has failed
 /// at its one job.
 ///
-/// Every arm **names the socket path**, which is the P4 note's explicit
-/// requirement: all three failure modes (no daemon, no `hive-admin` group, a
-/// wire version this build refuses to guess at) start with "which socket did
-/// you mean", and the reason strings the client hands up deliberately do not
-/// repeat it — they are sized for a 320 px sidebar row in the shell.
+/// With no `swarm` configured every non-`Up` state reads as the one thing to
+/// do about it ([`NO_SWARM`]). Otherwise every arm **names the swarm**: the
+/// reason strings the client hands up deliberately do not repeat it — they are
+/// sized for a 320 px sidebar row in the shell.
 #[must_use]
-pub(crate) fn placeholder(hive: &Hive, socket: &str) -> Option<(String, String)> {
+pub(crate) fn placeholder(hive: &Hive, swarm: Option<&str>) -> Option<(String, String)> {
     let (title, reason) = match hive {
         Hive::Up { .. } => return None,
         Hive::Connecting => ("Connecting…".to_owned(), String::new()),
-        Hive::Unreachable { reason } => ("Hive unreachable".to_owned(), reason.clone()),
-        Hive::Error { reason } => ("Hive refused".to_owned(), reason.clone()),
+        Hive::Unreachable { reason } => ("Swarm unreachable".to_owned(), reason.clone()),
+        Hive::Error { reason } => ("Swarm refused".to_owned(), reason.clone()),
         Hive::Incompatible(mismatch) => (
-            "Hive too new".to_owned(),
+            "Swarm too new".to_owned(),
             format!(
-                "hive protocol v{}, this build speaks v{}",
+                "protocol v{}, this build speaks v{}",
                 mismatch.theirs, mismatch.ours
             ),
         ),
     };
+    let Some(swarm) = swarm else {
+        return Some(("No swarm".to_owned(), NO_SWARM.to_owned()));
+    };
     let detail = if reason.is_empty() {
-        socket.to_owned()
+        swarm.to_owned()
     } else {
-        format!("{reason} ({socket})")
+        format!("{reason} ({swarm})")
     };
     Some((title, detail))
-}
-
-/// Where this tab's roster comes from, for the words that name it: the swarm
-/// in swarm mode, the socket path otherwise.
-fn origin(cfg: &AgentsConfig) -> &str {
-    cfg.swarm.as_deref().unwrap_or(&cfg.socket)
 }
 
 /// Whether the sidebar already holds exactly these agents.
@@ -493,85 +457,6 @@ fn origin(cfg: &AgentsConfig) -> &str {
 #[must_use]
 pub(crate) fn same_agent_set(known: &[String], listed: &[String]) -> bool {
     known.len() == listed.len() && listed.iter().all(|name| known.contains(name))
-}
-
-// ── Unassigned approvals (#1149 N1) ──────────────────────────────────────────
-//
-// The sidebar card and the companion window both filter `Pending` by agent —
-// `hytte_plugin_agents::model::PendingApprovals::count_for`/`oldest_for` for
-// the card, `trollshell-agent-window::chrome::pending_for`'s identical
-// `a.agent == name` narrowing for the window — so a hive-side approval whose
-// `agent` is absent (an empty string, the wire's decode for a missing key,
-// `hive/wire.rs`) or names an agent not on this hive's roster matches neither
-// and is never shown, never denied, anywhere on the desktop. This tab is the
-// natural catch-all (#1149's own framing): it already links `hytte-plugin-
-// agents` for the roster, and #1147 already established it as read-only, so
-// an orphan approval fits the same contract every other row on this tab does
-// — show what the wire says, write nothing.
-
-/// The `Pending` answer, narrowed to the rows neither per-agent surface can
-/// ever show: still-waiting (`PendingApprovals::new`, the one place "which
-/// statuses count" is decided) and naming an agent outside `known`.
-///
-/// `known` is this tab's own roster at the moment the queue was polled — the
-/// same one `Hive::agents()` already carries from the paired `AgentStatus`
-/// answer, so this is never asked to guess about an agent it cannot see.
-#[must_use]
-pub(crate) fn unassigned_approvals(queue: Vec<Approval>, known: &[String]) -> Vec<Approval> {
-    PendingApprovals::new(queue)
-        .all()
-        .iter()
-        .filter(|a| a.agent.trim().is_empty() || !known.iter().any(|k| k == &a.agent))
-        .cloned()
-        .collect()
-}
-
-/// Where to answer one unassigned approval — the **first** line of its row.
-///
-/// This tab writes nothing (#1147's contract), so the row's only job once it
-/// has named the request is to say which *other* surface might still be able
-/// to decide it. Three answers, not two (this round's review, LOW 5):
-///
-/// - No name at all: nothing but the hive's own dashboard can reach it.
-/// - A name this build will not render: [`hive_of`] drops any roster row whose
-///   name fails [`AgentName::parse`], so such an agent has no sidebar card and
-///   never will — telling the operator to wait for one is telling them to wait
-///   forever.
-/// - A legal name that is merely absent (renamed, or removed from
-///   `agents.toml`): its own card is the place, if it comes back.
-#[must_use]
-fn unassigned_destination(agent: &str) -> String {
-    let agent = agent.trim();
-    if agent.is_empty() {
-        "no agent named on this request — answer from the hive's dashboard".to_owned()
-    } else if AgentName::parse(agent).is_none() {
-        format!(
-            "for \"{agent}\", a name this build will not show anywhere — answer from the hive's \
-             dashboard"
-        )
-    } else {
-        format!(
-            "for \"{agent}\", not on this hive's roster — answer from that agent's own sidebar \
-             card if it returns, or the hive's dashboard"
-        )
-    }
-}
-
-/// One unassigned row's subtitle: where to answer it, then the plugin's own
-/// detail line (kind, description, stamp —
-/// `hytte_plugin_agents::plugin::detail_line`, not a copy of it, for the
-/// reason `chrome::ApprovalRow::of`'s doc gives: two renderers of one queue's
-/// free text have to agree).
-///
-/// **The destination comes first** (this round's review, LOW 4). The row is
-/// clamped to three lines and `detail_line` carries up to `DETAIL_CHARS` of
-/// the manager's own prose, which wraps to three lines on its own at this
-/// sidebar's width — so with the order the other way round, the one sentence
-/// this row exists to say was ellipsized away exactly when the description was
-/// long enough to need it.
-#[must_use]
-fn unassigned_subtitle(a: &Approval) -> String {
-    format!("{}\n{}", unassigned_destination(&a.agent), detail_line(a))
 }
 
 // ── The widget tree ──────────────────────────────────────────────────────────
@@ -617,7 +502,6 @@ struct AgentDetail {
     flags: Vec<FlagRow>,
     facts: Vec<adw::ActionRow>,
     agent_page: adw::ActionRow,
-    config_repo: adw::ActionRow,
 }
 
 /// The tab's state. The Plugins tab's shape, minus everything that exists
@@ -641,8 +525,6 @@ struct AgentsState {
     /// The last poll's roster, so a selection change between polls renders
     /// from a snapshot rather than re-dialling.
     snapshot: Rc<RefCell<Hive>>,
-    /// The hive's `Urls` answer, once it has landed.
-    urls: Rc<RefCell<Option<HiveUrls>>>,
     /// The selected agent's name, or `None` for the empty state.
     selected: Rc<RefCell<Option<String>>>,
     /// The selection held over a placeholder, restored by the next good poll —
@@ -654,8 +536,6 @@ struct AgentsState {
     /// the `row-selected(None)` that removing rows emits — does not run the
     /// user-driven path.
     selecting: Rc<Cell<bool>>,
-    /// Whether a `Urls` round trip is still worth making.
-    urls_wanted: Rc<Cell<bool>>,
     /// The companion window's resolve-once probe. **Resolved before an action
     /// is taken, never after** — see [`open_agent_page`].
     probe: Rc<RefCell<agent_window::Probe>>,
@@ -670,16 +550,6 @@ struct AgentsState {
     /// `WeakAgentsState` cloned at connect time, so a test that swaps the
     /// actions after `build_tab` has to swap them through shared ownership.
     actions: Rc<RefCell<Actions>>,
-    /// The "Unassigned approvals" group (#1149 N1) — read-only, mounted below
-    /// the roster so it is visible regardless of which agent (if any) is
-    /// selected. Hidden whenever there is nothing to show.
-    unassigned_group: adw::PreferencesGroup,
-    /// The group's current rows. Rebuilt on every apply
-    /// ([`render_unassigned`]) rather than retargeted by id: unlike the
-    /// companion window's approvals (#1149 N2), these rows carry no buttons
-    /// and no in-flight latch, so there is no widget state a rebuild could
-    /// lose and no click that could land on one mid-replacement.
-    unassigned_rows: Rc<RefCell<Vec<adw::ActionRow>>>,
     /// Whether this tab is on screen, and when it last asked because of that
     /// — the poll's park gate. See [`Presentation`].
     presentation: Rc<Presentation>,
@@ -756,18 +626,14 @@ struct WeakAgentsState {
     rows: Rc<RefCell<Vec<gtk::Widget>>>,
     by_name: Rc<RefCell<HashMap<String, AgentRow>>>,
     snapshot: Rc<RefCell<Hive>>,
-    urls: Rc<RefCell<Option<HiveUrls>>>,
     selected: Rc<RefCell<Option<String>>>,
     parked: Rc<RefCell<Option<ParkedSelection>>>,
     view: Rc<Cell<AgentsView>>,
     selecting: Rc<Cell<bool>>,
-    urls_wanted: Rc<Cell<bool>>,
     probe: Rc<RefCell<agent_window::Probe>>,
     in_flight: Rc<Cell<bool>>,
     swarm: Rc<SwarmPoll>,
     actions: Rc<RefCell<Actions>>,
-    unassigned_group: glib::WeakRef<adw::PreferencesGroup>,
-    unassigned_rows: Rc<RefCell<Vec<adw::ActionRow>>>,
     presentation: Rc<Presentation>,
 }
 
@@ -787,7 +653,6 @@ struct WeakAgentDetail {
     flags: Vec<WeakFlagRow>,
     facts: Vec<glib::WeakRef<adw::ActionRow>>,
     agent_page: glib::WeakRef<adw::ActionRow>,
-    config_repo: glib::WeakRef<adw::ActionRow>,
 }
 
 impl AgentsState {
@@ -827,25 +692,20 @@ impl AgentsState {
                     .collect(),
                 facts: self.detail.facts.iter().map(ObjectExt::downgrade).collect(),
                 agent_page: self.detail.agent_page.downgrade(),
-                config_repo: self.detail.config_repo.downgrade(),
             },
             cfg: self.cfg.clone(),
             rows: self.rows.clone(),
             by_name: self.by_name.clone(),
             snapshot: self.snapshot.clone(),
-            urls: self.urls.clone(),
             selected: self.selected.clone(),
             parked: self.parked.clone(),
             view: self.view.clone(),
             selecting: self.selecting.clone(),
-            urls_wanted: self.urls_wanted.clone(),
             probe: self.probe.clone(),
             in_flight: self.in_flight.clone(),
             swarm: self.swarm.clone(),
             actions: self.actions.clone(),
-            unassigned_group: self.unassigned_group.downgrade(),
             presentation: self.presentation.clone(),
-            unassigned_rows: self.unassigned_rows.clone(),
         }
     }
 }
@@ -881,25 +741,20 @@ impl WeakAgentsState {
                     .map(glib::WeakRef::upgrade)
                     .collect::<Option<Vec<_>>>()?,
                 agent_page: self.detail.agent_page.upgrade()?,
-                config_repo: self.detail.config_repo.upgrade()?,
             },
             cfg: self.cfg.clone(),
             rows: self.rows.clone(),
             by_name: self.by_name.clone(),
             snapshot: self.snapshot.clone(),
-            urls: self.urls.clone(),
             selected: self.selected.clone(),
             parked: self.parked.clone(),
             view: self.view.clone(),
             selecting: self.selecting.clone(),
-            urls_wanted: self.urls_wanted.clone(),
             probe: self.probe.clone(),
             in_flight: self.in_flight.clone(),
             swarm: self.swarm.clone(),
             actions: self.actions.clone(),
-            unassigned_group: self.unassigned_group.upgrade()?,
             presentation: self.presentation.clone(),
-            unassigned_rows: self.unassigned_rows.clone(),
         })
     }
 }
@@ -922,7 +777,7 @@ pub(crate) fn build_page() -> (adw::BreakpointBin, glib::SourceId) {
 /// Start the tab's poll on `interval` and hand back its `SourceId`.
 ///
 /// Split out of [`build_page`] so a test can start a real timer against a
-/// scripted socket without [`build_page`]'s `config::load()` reading the real
+/// gateway without [`build_page`]'s `config::load()` reading the real
 /// `$XDG_CONFIG_HOME` (#1101) — which is what makes the `ControlFlow` below
 /// testable at all. Before #1147's review, turning it into
 /// [`glib::ControlFlow::Break`] — a tab that polls exactly once and then never
@@ -1027,7 +882,7 @@ fn on_presented(state: &AgentsState, on: bool) {
     refresh(state);
 }
 
-/// The widget tree and its state, with no socket traffic and no timer.
+/// The widget tree and its state, with no network traffic and no timer.
 ///
 /// Split out of [`build_page`] the way `plugins_tab::build_tab` is, and for
 /// the same reason: the GTK tests drive the layout and the apply path with
@@ -1050,57 +905,9 @@ fn build_tab(cfg: AgentsConfig) -> (adw::BreakpointBin, AgentsState) {
         .child(&list)
         .build();
 
-    // "Unassigned approvals" (#1149 N1) — mounted below the roster rather
-    // than inside the detail pane, because it is not about any one agent
-    // and has to stay visible whichever (if any) is selected. Hidden by
-    // default; `render_unassigned` reveals it once there is something to
-    // show.
-    let unassigned_group = adw::PreferencesGroup::builder()
-        .title("Unassigned approvals")
-        .description(
-            "Queued decisions the hive could not match to an agent on this roster. Read-only \
-             here, like every other row on this tab — see each row for where to answer it.",
-        )
-        .build();
-    unassigned_group.set_visible(false);
-
-    // **In a scroller of its own, capped** (this round's review, HIGH). In a
-    // plain `Box` the group had no scroller and no cap, so every row cost the
-    // roster ~84 px until the roster hit its own floor, and past four rows the
-    // group's own rows were allocated *below the window* with no scrollbar to
-    // reach them. That defeats exactly what N1 is for: one agent renamed out
-    // of `agents.toml` orphans its whole queue at once, not one row, so the
-    // feature stops working at the size that triggers it.
-    //
-    // `propagate_natural_height` + `max_content_height` is "as tall as the
-    // rows need, up to the cap"; a `ScrolledWindow`'s minimum height is its
-    // own, not its child's, so under pressure it shrinks rather than pushing
-    // anything off-screen. `Automatic` horizontally for `list_scroller`'s
-    // reason above.
-    let unassigned_scroller = gtk::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk::PolicyType::Automatic)
-        .propagate_natural_height(true)
-        .max_content_height(UNASSIGNED_MAX_HEIGHT_PX)
-        .vexpand(false)
-        .child(&unassigned_group)
-        .build();
-    unassigned_scroller.set_visible(false);
-    // One visibility, two widgets: `render_unassigned` still toggles the
-    // group, and an empty scroller must not sit on the roster's height
-    // budget. A property binding rather than a second `set_visible` call so
-    // there is no way to hide one and leave the other showing.
-    unassigned_group
-        .bind_property("visible", &unassigned_scroller, "visible")
-        .sync_create()
-        .build();
-
-    let sidebar_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    sidebar_box.append(&list_scroller);
-    sidebar_box.append(&unassigned_scroller);
-
     let sidebar_toolbar = adw::ToolbarView::new();
     sidebar_toolbar.add_top_bar(&crate::plugins_tab::tab_header_bar());
-    sidebar_toolbar.set_content(Some(&sidebar_box));
+    sidebar_toolbar.set_content(Some(&list_scroller));
     let sidebar_page = adw::NavigationPage::new(&sidebar_toolbar, "Agents");
 
     let detail = build_detail();
@@ -1140,14 +947,12 @@ fn build_tab(cfg: AgentsConfig) -> (adw::BreakpointBin, AgentsState) {
         rows: Rc::new(RefCell::new(Vec::new())),
         by_name: Rc::new(RefCell::new(HashMap::new())),
         snapshot: Rc::new(RefCell::new(Hive::Connecting)),
-        urls: Rc::new(RefCell::new(None)),
         selected: Rc::new(RefCell::new(None)),
         parked: Rc::new(RefCell::new(None)),
         view: Rc::new(Cell::new(AgentsView::Uninit)),
         selecting: Rc::new(Cell::new(false)),
-        // The swarm has no `Urls` verb, and the companion window reads
-        // `host.sock`, so neither is offered in swarm mode.
-        urls_wanted: Rc::new(Cell::new(!swarm_mode)),
+        // The companion window reads `host.sock`, so it is not offered in
+        // swarm mode.
         probe: Rc::new(RefCell::new(if swarm_mode {
             agent_window::Probe::fixed(false)
         } else {
@@ -1156,8 +961,6 @@ fn build_tab(cfg: AgentsConfig) -> (adw::BreakpointBin, AgentsState) {
         in_flight: Rc::new(Cell::new(false)),
         swarm: Rc::new(SwarmPoll::from_env()),
         actions: Rc::new(RefCell::new(Actions::default())),
-        unassigned_group,
-        unassigned_rows: Rc::new(RefCell::new(Vec::new())),
         presentation: Rc::new(Presentation::default()),
     };
 
@@ -1230,14 +1033,10 @@ fn build_detail() -> AgentDetail {
 
     let links_group = adw::PreferencesGroup::builder()
         .title("Links")
-        .description(
-            "Opened outside this window: the agent's own page, and the forge the hive publishes.",
-        )
+        .description("Opened outside this window: the agent's own page.")
         .build();
     let agent_page = link_row("Agent page", "go-next-symbolic");
-    let config_repo = link_row("Config repo", "go-next-symbolic");
     links_group.add(&agent_page);
-    links_group.add(&config_repo);
 
     let agent_page_view = adw::PreferencesPage::new();
     agent_page_view.add(&flags_group);
@@ -1262,7 +1061,6 @@ fn build_detail() -> AgentDetail {
         flags,
         facts,
         agent_page,
-        config_repo,
     }
 }
 
@@ -1339,33 +1137,12 @@ fn connect_selection(state: &AgentsState) {
 /// snapshot rather than capturing a URL, so a row whose agent has since
 /// vanished opens nothing instead of a stale destination.
 fn connect_links(state: &AgentsState) {
-    {
-        let weak = state.downgrade();
-        state.detail.agent_page.connect_activated(move |_| {
-            if let Some(state) = weak.upgrade() {
-                open_agent_page(&state);
-            }
-        });
-    }
-    {
-        let weak = state.downgrade();
-        state.detail.config_repo.connect_activated(move |_| {
-            let Some(state) = weak.upgrade() else {
-                return;
-            };
-            let uri = state
-                .urls
-                .borrow()
-                .as_ref()
-                .and_then(|u| u.forge.clone())
-                .map(|u| u.trim().to_owned())
-                .filter(|u| !u.is_empty());
-            if let Some(uri) = uri {
-                let open = state.actions.borrow().open_uri.clone();
-                open(&uri);
-            }
-        });
-    }
+    let weak = state.downgrade();
+    state.detail.agent_page.connect_activated(move |_| {
+        if let Some(state) = weak.upgrade() {
+            open_agent_page(&state);
+        }
+    });
 }
 
 /// Where a click on **Agent page** goes.
@@ -1778,8 +1555,7 @@ impl SwarmPoll {
     }
 }
 
-/// One swarm roster, answered the way a `host.sock` `AgentStatus` is, so
-/// [`on_status`] folds both the same.
+/// One swarm roster, as the [`Response`] [`on_status`] folds.
 ///
 /// `swarmctl` and the HTTPS call block, so they run off the runtime's workers.
 async fn swarm_answer(
@@ -1804,11 +1580,9 @@ async fn swarm_answer(
     })
 }
 
-/// One tick: ask for the roster — **unless the last ask is still
-/// outstanding**, in which case this tick is skipped.
-///
-/// The `Urls` fetch is not issued here but from [`on_status`], so it only ever
-/// rides a roster answer that actually arrived (see [`refresh_urls`]).
+/// One tick: ask the swarm for the roster — **unless the last ask is still
+/// outstanding**, in which case this tick is skipped. With no `swarm`
+/// configured there is nothing to ask: [`placeholder`] already says to set it.
 ///
 /// The slot guard is **moved into the completion closure**, so the slot is
 /// released whether that closure runs or is dropped unrun — [`spawn_on_runtime`]
@@ -1817,195 +1591,33 @@ async fn swarm_answer(
 /// tab on its last snapshot forever. That is `ShellStatusUi::poll`'s own note
 /// in this crate, and it applies here unchanged.
 fn refresh(state: &AgentsState) {
-    let Some(slot) = state.claim() else {
-        tracing::debug!("an AgentStatus round trip is still in flight — skipping this tick");
+    let Some(swarm) = state.cfg.swarm.clone() else {
         return;
     };
-    if let Some(swarm) = state.cfg.swarm.clone() {
-        let (env, refused) = (
-            state.swarm.env.borrow().clone(),
-            state.swarm.refused.clone(),
-        );
-        let weak = state.downgrade();
-        spawn_on_runtime(
-            async move { swarm_answer(swarm, env, refused).await },
-            move |answer| {
-                drop(slot);
-                if let Some(state) = weak.upgrade() {
-                    on_status(&state, &answer);
-                    // The swarm carries no approval queue.
-                    apply_unassigned(&state, None);
-                }
-            },
-        );
+    let Some(slot) = state.claim() else {
+        tracing::debug!("a roster round trip is still in flight - skipping this tick");
         return;
-    }
-    let socket = PathBuf::from(&state.cfg.socket);
-    let weak = state.downgrade();
-    spawn_on_runtime(
-        async move {
-            let status = client::request(&socket, &Request::AgentStatus).await;
-            // `Pending` rides the same round trip, and only once `AgentStatus`
-            // itself answered — `hytte_plugin_agents::poll::poll_once`'s own
-            // order and reason (#1149 N1): a dead hive costs one failed
-            // connect, not two, and the roster this tick's queue is scoped
-            // against has to be the one that arrived with it.
-            let approvals = if status.is_ok() {
-                Some(
-                    client::request(&socket, &Request::Pending)
-                        .await
-                        .map(|resp| resp.approvals.unwrap_or_default())
-                        .map_err(|e| e.to_string()),
-                )
-            } else {
-                None
-            };
-            (status, approvals)
-        },
-        move |(answer, approvals)| {
-            drop(slot);
-            if let Some(state) = weak.upgrade() {
-                on_status(&state, &answer);
-                apply_unassigned(&state, approvals);
-            }
-        },
+    };
+    let (env, refused) = (
+        state.swarm.env.borrow().clone(),
+        state.swarm.refused.clone(),
     );
-}
-
-/// Ask for the hive's URLs — **once**, riding a roster answer that arrived.
-///
-/// Called from [`on_status`] with an `Up` snapshot, never from the tick: the
-/// `Urls` answer does not change under a running window, so the only thing a
-/// retry buys is a second round trip per tick. Three rules make "once" true
-/// (#1147 review, LOW 8):
-///
-/// - The want is **claimed** (taken, not read) before the request is issued,
-///   so two ticks cannot both dial.
-/// - A hive that **answered** — with a `urls` block or without one, or by
-///   refusing the verb outright — is never asked again. The earlier shape
-///   cleared the want only inside `Some(urls)`, so a hive answering
-///   `ok: true, urls: null` re-dialled every tick for the life of the window.
-/// - Only a transport failure puts the want back, so the fetch resumes when
-///   the hive comes back, with no backoff machinery of its own.
-fn refresh_urls(state: &AgentsState) {
-    if !state.urls_wanted.replace(false) {
-        return;
-    }
-    let socket = PathBuf::from(&state.cfg.socket);
     let weak = state.downgrade();
-    spawn_on_runtime(
-        async move { client::request(&socket, &Request::Urls).await },
-        move |answer| {
-            let Some(state) = weak.upgrade() else {
-                return;
-            };
-            match answer {
-                Ok(resp) => {
-                    if let Some(urls) = resp.urls {
-                        *state.urls.borrow_mut() = Some(urls);
-                        refresh_detail(&state);
-                    }
-                }
-                // Only a transport failure is worth another go. A hive that
-                // **answered** — refusing the verb, speaking a dialect this
-                // build cannot parse, or announcing a version it refuses to
-                // guess at — would answer the same way next tick.
-                Err(HiveError::Unreachable { .. }) => state.urls_wanted.set(true),
-                Err(
-                    HiveError::Refused { .. } | HiveError::Protocol { .. } | HiveError::Version(_),
-                ) => {}
-            }
-        },
-    );
+    spawn_on_runtime(swarm_answer(swarm, env, refused), move |answer| {
+        drop(slot);
+        if let Some(state) = weak.upgrade() {
+            on_status(&state, &answer);
+        }
+    });
 }
 
 /// Fold one roster answer into the snapshot and repaint.
 ///
 /// Public to the crate's tests rather than private, so the GTK tests drive the
 /// exact path a real poll does instead of a lookalike.
-///
-/// The `Urls` fetch hangs off **this** rather than off the tick, so it is
-/// issued against a hive that has just answered rather than against the
-/// *previous* tick's snapshot — the seed `Connecting` state used to spend one
-/// request on a hive already known to be unreachable.
 fn on_status(state: &AgentsState, answer: &Result<Response, HiveError>) {
-    let hive = hive_of(answer);
-    let up = matches!(hive, Hive::Up { .. });
-    *state.snapshot.borrow_mut() = hive;
+    *state.snapshot.borrow_mut() = hive_of(answer);
     apply(state);
-    if up {
-        refresh_urls(state);
-    }
-}
-
-/// Render the "Unassigned approvals" group off this tick's `Pending` answer
-/// (#1149 N1), scoped to the roster [`on_status`] just folded into
-/// `state.snapshot` — call this **after** `on_status`, not before, so the two
-/// are always one observation.
-///
-/// `None` (`refresh`'s own doc: `AgentStatus` itself failed, so `Pending` was
-/// never asked) and `Some(Err(reason))` (the hive answered `AgentStatus` but
-/// refused `Pending` — an older daemon, a permissions change) both clear the
-/// group rather than leaving it on its last good answer: this tab cannot
-/// vouch for rows it no longer has a fresh roster or a fresh queue for,
-/// mirroring the rule `hytte_plugin_agents::poll` and
-/// `trollshell-agent-window::feed` both follow for their own approval
-/// surfaces. Only `Some(Ok(queue))` renders real rows.
-fn apply_unassigned(state: &AgentsState, approvals: Option<Result<Vec<Approval>, String>>) {
-    let rows = match approvals {
-        Some(Ok(queue)) => {
-            let known: Vec<String> = state
-                .snapshot
-                .borrow()
-                .agents()
-                .iter()
-                .map(|a| a.name.as_str().to_owned())
-                .collect();
-            unassigned_approvals(queue, &known)
-        }
-        Some(Err(reason)) => {
-            tracing::debug!(
-                %reason,
-                "the hive refused the approval queue; the Unassigned group is cleared until it \
-                 answers"
-            );
-            Vec::new()
-        }
-        None => Vec::new(),
-    };
-    render_unassigned(state, &rows);
-}
-
-/// Replace the "Unassigned approvals" group's rows.
-///
-/// Rebuilt on every call rather than retargeted by id, unlike the companion
-/// window's approvals (#1149 N2): these rows are read-only (#1147's
-/// contract) — no buttons, no in-flight latch — so there is no widget state
-/// a rebuild could lose and no click that could land on one mid-replacement,
-/// which is the whole argument for retargeting there and does not apply
-/// here.
-fn render_unassigned(state: &AgentsState, rows: &[Approval]) {
-    for row in state.unassigned_rows.borrow_mut().drain(..) {
-        state.unassigned_group.remove(&row);
-    }
-    state.unassigned_group.set_visible(!rows.is_empty());
-
-    let mut tracked = state.unassigned_rows.borrow_mut();
-    for a in rows {
-        // The subtitle carries the manager's own free text (`detail_line`)
-        // plus this tab's own sentence — never markup, the module doc's rule
-        // for every hive-sourced string. Markup goes off before the row holds
-        // any text: this group is rebuilt every poll, and a label handed a
-        // hostile string while markup is still on logs a warning each time
-        // (#1564).
-        let row = adw::ActionRow::builder().subtitle_selectable(true).build();
-        crate::markup::plain_text(&row);
-        row.set_title(&a.kind.human());
-        row.set_subtitle(&unassigned_subtitle(a));
-        row.set_subtitle_lines(3);
-        state.unassigned_group.add(&row);
-        tracked.push(row);
-    }
 }
 
 // ── Applying a snapshot ──────────────────────────────────────────────────────
@@ -2164,7 +1776,7 @@ fn on_screen_order(state: &AgentsState) -> Vec<String> {
 /// its own wording because "the hive has none" and "we could not ask" are
 /// different sentences.
 fn up_rows(state: &AgentsState, snapshot: &Hive) -> Option<Vec<RowModel>> {
-    if let Some((title, detail)) = placeholder(snapshot, origin(&state.cfg)) {
+    if let Some((title, detail)) = placeholder(snapshot, state.cfg.swarm.as_deref()) {
         set_placeholder(state, &title, &detail);
         return None;
     }
@@ -2174,13 +1786,8 @@ fn up_rows(state: &AgentsState, snapshot: &Hive) -> Option<Vec<RowModel>> {
             state,
             "No agents",
             &format!(
-                "the {} at {} manages none",
-                if state.cfg.swarm.is_some() {
-                    "swarm"
-                } else {
-                    "hive"
-                },
-                origin(&state.cfg)
+                "the swarm at {} manages none",
+                state.cfg.swarm.as_deref().unwrap_or_default()
             ),
         );
         return None;
@@ -2236,7 +1843,7 @@ fn set_placeholder(state: &AgentsState, title: &str, detail: &str) {
         .activatable(false)
         .selectable(false)
         .build();
-    // The subtitle is the client's reason plus the socket path. See the
+    // The subtitle is the client's reason plus the swarm. See the
     // module doc's rule: markup off before the text is set (#1564).
     crate::markup::plain_text(&row);
     row.set_title(title);
@@ -2315,7 +1922,7 @@ fn refresh_detail(state: &AgentsState) {
         return;
     };
 
-    let model = detail_of(&agent, &state.cfg, state.urls.borrow().as_ref(), now_unix());
+    let model = detail_of(&agent, &state.cfg, now_unix());
     state.detail.page.set_title(&model.title);
     for (row, (_, set)) in state.detail.flags.iter().zip(model.flags) {
         set_flag_row(row, set);
@@ -2335,8 +1942,6 @@ fn refresh_detail(state: &AgentsState) {
         model.agent_page.as_deref(),
         agent_page_is_live(window_installed, model.agent_page.as_deref()),
     );
-    let forge = model.config_repo.as_deref();
-    set_link_row(&state.detail.config_repo, forge, forge.is_some());
     state.detail.stack.set_visible_child_name("agent");
 }
 
@@ -2359,14 +1964,13 @@ fn set_flag_row(flag: &FlagRow, set: bool) {
 /// Drive one link row: what the hive reported as its subtitle, and whether the
 /// row can be clicked at all.
 ///
-/// `uri` and `live` are **separate** arguments on purpose. For the config repo
-/// they say the same thing, but **Agent page** has two destinations and only
-/// one of them is a URL: an agent with no reported `url` still opens in the
-/// companion window, so the row reads `—` and stays live. Collapsing the two
-/// is exactly the coupling HIGH 3 found.
+/// `uri` and `live` are **separate** arguments on purpose: **Agent page** has
+/// two destinations and only one of them is a URL: an agent with no reported
+/// `url` still opens in the companion window, so the row reads `—` and stays
+/// live. Collapsing the two is exactly the coupling HIGH 3 found.
 ///
 /// Insensitive rather than hidden, for the reason a fact row shows [`ABSENT`]
-/// rather than disappearing: "the hive publishes no forge" is an answer, and a
+/// rather than disappearing: "the hive reports no page" is an answer, and a
 /// row that vanishes only raises the question again.
 fn set_link_row(row: &adw::ActionRow, uri: Option<&str>, live: bool) {
     row.set_subtitle(uri.unwrap_or(ABSENT));
@@ -2438,16 +2042,14 @@ mod tests {
     use super::{
         ABSENT, DetailModel, FACT_LABELS, Route, RowModel, agent_page_is_live, detail_of, flags_of,
         flags_of_labels, hive_of, ordered, placeholder, route_for, rows_of, same_agent_set,
-        status_set, systemd_run_argv, unassigned_approvals, unassigned_destination,
-        unassigned_subtitle, user_manager_unreachable,
+        status_set, systemd_run_argv, user_manager_unreachable,
     };
     use hytte_plugin_agents::config::{AgentsConfig, Display};
     use hytte_plugin_agents::hive::client::HiveError;
     use hytte_plugin_agents::hive::wire::{
-        AgentStatusRow, Approval, ApprovalStatus, HOST_SOCK_VERSION, HiveUrls, Response,
-        VersionMismatch,
+        AgentStatusRow, HOST_SOCK_VERSION, Response, VersionMismatch,
     };
-    use hytte_plugin_agents::model::{Agent, AgentName, Hive, PendingApprovals, Status};
+    use hytte_plugin_agents::model::{Agent, AgentName, Hive, Status};
 
     /// The `status_set_at` the plugin's own fixtures carry.
     const SET_AT: &str = "2026-09-07T12:34:56Z";
@@ -2596,24 +2198,24 @@ mod tests {
         assert_eq!(names, ["argus"]);
     }
 
-    // ── the unreachable state names the socket ──────────────────────────────
+    // ── the unreachable state names the swarm ───────────────────────────────
 
-    /// Every non-`Up` state renders, and every one of them **names the socket
-    /// path** — the P4 note's explicit requirement, and the reason it is worth
-    /// pinning is that the client's own reason strings deliberately omit it.
+    /// Every non-`Up` state renders, and every one of them **names the swarm**;
+    /// the reason it is worth pinning is that the client's own reason strings
+    /// deliberately omit it.
     ///
-    /// Mutation (run, verified red): drop the `({socket})` suffix from
+    /// Mutation (run, verified red): drop the `({swarm})` suffix from
     /// `placeholder`'s `detail` and all four `contains` assertions red.
     #[test]
-    fn every_unreachable_state_names_the_socket_path() {
-        let socket = "/run/hyperhive/host.sock";
+    fn every_unreachable_state_names_the_swarm() {
+        let swarm = "swarm.example.org";
         for hive in [
             Hive::Connecting,
             Hive::Unreachable {
-                reason: "no socket — hive-c0re is not running".to_owned(),
+                reason: "could not run swarmctl".to_owned(),
             },
             Hive::Error {
-                reason: "agent \"ghost\" is not managed by this hive".to_owned(),
+                reason: "not logged in".to_owned(),
             },
             Hive::Incompatible(VersionMismatch {
                 theirs: 9,
@@ -2621,9 +2223,24 @@ mod tests {
             }),
         ] {
             let (title, detail) =
-                placeholder(&hive, socket).expect("a non-Up hive always has a placeholder");
+                placeholder(&hive, Some(swarm)).expect("a non-Up hive always has a placeholder");
             assert!(!title.is_empty(), "{hive:?}");
-            assert!(detail.contains(socket), "{hive:?} → {detail}");
+            assert!(detail.contains(swarm), "{hive:?} -> {detail}");
+        }
+    }
+
+    /// With no `swarm` configured, every non-`Up` state says to set one - the
+    /// tab polls nothing, so there is no other reason to show.
+    #[test]
+    fn with_no_swarm_the_placeholder_says_to_set_one() {
+        for hive in [
+            Hive::Connecting,
+            Hive::Error {
+                reason: "not logged in".to_owned(),
+            },
+        ] {
+            let (_, detail) = placeholder(&hive, None).expect("a non-Up hive has a placeholder");
+            assert_eq!(detail, "set `swarm` in `agents.toml`", "{hive:?}");
         }
     }
 
@@ -2633,21 +2250,21 @@ mod tests {
     /// not have.
     #[test]
     fn an_up_hive_has_no_unreachable_placeholder() {
-        assert!(placeholder(&up(Vec::new()), "/run/x.sock").is_none());
-        assert!(placeholder(&up(vec![row("argus")]), "/run/x.sock").is_none());
+        assert!(placeholder(&up(Vec::new()), Some("swarm.example")).is_none());
+        assert!(placeholder(&up(vec![row("argus")]), Some("swarm.example")).is_none());
     }
 
     /// The operator-facing reason the client produced reaches the placeholder
-    /// unreworded — this tab must not soften "needs `hive-admin` group" into
-    /// something less actionable.
+    /// unreworded - this tab must not soften it into something less
+    /// actionable.
     #[test]
     fn the_clients_own_reason_survives_into_the_placeholder() {
-        let reason = "permission denied — needs `hive-admin` group (re-login after adding)";
+        let reason = "not logged in to https://swarm.example/ - run `swarmctl login`";
         let (_, detail) = placeholder(
             &Hive::Unreachable {
                 reason: reason.to_owned(),
             },
-            "/run/hyperhive/host.sock",
+            Some("swarm.example"),
         )
         .expect("unreachable has a placeholder");
         assert!(detail.contains(reason), "{detail}");
@@ -2727,7 +2344,7 @@ mod tests {
         let flag_labels: Vec<&str> = flags_of(&a).iter().map(|(l, _)| *l).collect();
         assert_eq!(flag_labels, flags_of_labels().to_vec());
 
-        let d = detail_of(&a, &AgentsConfig::default(), None, now());
+        let d = detail_of(&a, &AgentsConfig::default(), now());
         let fact_labels: Vec<&str> = d.facts.iter().map(|(l, _)| *l).collect();
         assert_eq!(fact_labels, FACT_LABELS.to_vec());
     }
@@ -2747,7 +2364,7 @@ mod tests {
             status_set_at: Some("2026-09-07T12:34:56Z".to_owned()),
             ..row("argus")
         });
-        let d = detail_of(&a, &cfg_with(&[("argus", "trollshell")]), None, now());
+        let d = detail_of(&a, &cfg_with(&[("argus", "trollshell")]), now());
         let fact = |label: &str| {
             d.facts
                 .iter()
@@ -2766,7 +2383,7 @@ mod tests {
     /// it again.
     #[test]
     fn an_unreported_fact_is_a_dash_and_not_a_missing_row() {
-        let d = detail_of(&agent(row("argus")), &AgentsConfig::default(), None, now());
+        let d = detail_of(&agent(row("argus")), &AgentsConfig::default(), now());
         assert_eq!(d.facts.len(), FACT_LABELS.len());
         for label in ["Model", "Deployed", "Status set", "Project"] {
             let (_, value) = d
@@ -2800,55 +2417,21 @@ mod tests {
         assert_eq!(status_set(Some("   "), now()), ABSENT);
     }
 
-    /// The two links come from the two places the wire states them: the
-    /// agent's own `url` field, and the hive's `Urls` answer. Neither is
-    /// derived from `domain`.
-    ///
-    /// Mutation (run, verified red): build `config_repo` from
-    /// `urls.domain` and the `None`-forge assertion reds.
+    /// The agent page is the agent's own `url` field as the hive states it,
+    /// never derived: an agent the hive publishes no URL for gets no link.
     #[test]
-    fn the_links_are_stated_by_the_wire_and_never_derived() {
+    fn the_agent_page_is_stated_by_the_wire_and_never_derived() {
+        let cfg = AgentsConfig::default();
         let a = agent(AgentStatusRow {
             url: Some("https://hive.local/agent/argus/".to_owned()),
             ..row("argus")
         });
-        let cfg = AgentsConfig::default();
-
-        let no_urls = detail_of(&a, &cfg, None, now());
         assert_eq!(
-            no_urls.agent_page.as_deref(),
+            detail_of(&a, &cfg, now()).agent_page.as_deref(),
             Some("https://hive.local/agent/argus/")
         );
-        assert_eq!(no_urls.config_repo, None, "no Urls answer, no forge link");
-
-        // A hive with a domain but no forge publishes no config repo, and the
-        // row must stay empty rather than guess `forge.<domain>`.
-        let domain_only = HiveUrls {
-            domain: Some("hive.local".to_owned()),
-            home: Some("https://hive.local/".to_owned()),
-            forge: None,
-        };
         assert_eq!(
-            detail_of(&a, &cfg, Some(&domain_only), now()).config_repo,
-            None
-        );
-
-        let with_forge = HiveUrls {
-            forge: Some("  https://forge.hive.local/  ".to_owned()),
-            ..domain_only
-        };
-        assert_eq!(
-            detail_of(&a, &cfg, Some(&with_forge), now())
-                .config_repo
-                .as_deref(),
-            Some("https://forge.hive.local/")
-        );
-
-        // An agent the hive publishes no URL for gets no link — the hive's
-        // domain being unconfigured is exactly when one would be dead.
-        let no_url = agent(row("argus"));
-        assert_eq!(
-            detail_of(&no_url, &cfg, Some(&with_forge), now()).agent_page,
+            detail_of(&agent(row("argus")), &cfg, now()).agent_page,
             None
         );
     }
@@ -2860,8 +2443,8 @@ mod tests {
     fn the_same_snapshot_twice_is_the_same_detail() {
         let a = agent(row("argus"));
         let cfg = AgentsConfig::default();
-        let one: DetailModel = detail_of(&a, &cfg, None, now());
-        let two: DetailModel = detail_of(&a, &cfg, None, now());
+        let one: DetailModel = detail_of(&a, &cfg, now());
+        let two: DetailModel = detail_of(&a, &cfg, now());
         assert_eq!(one, two);
     }
 
@@ -3029,224 +2612,6 @@ mod tests {
         ));
         assert!(!user_manager_unreachable(""));
     }
-
-    // ── the socket itself ───────────────────────────────────────────────────
-    //
-    // Deliberately **not** `system-tests`-gated, for the reason
-    // `hytte-plugin-agents/tests/fake_socket.rs` states for its own: that
-    // feature exists for tests needing a `dbus-daemon` or a display server,
-    // and a `UnixListener` in a `TempDir` needs neither. Gating them would
-    // mean the drift detector does not run in the hermetic bucket, which is
-    // exactly the run where a wire change should go red.
-
-    /// The tab's data path, end to end against a **real** unix socket: the
-    /// client dials the path `agents.toml` names, writes exactly
-    /// `{"cmd":"agent_status"}`, and the answer folds into the roster the
-    /// widgets render.
-    ///
-    /// A scripted `UnixListener` in a tempdir rather than the plugin's own
-    /// fake, which is a test-only module of another crate and so not reachable
-    /// from here. Nothing is stubbed but the daemon's answer.
-    ///
-    /// Mutation (run, verified red): send `Request::Urls` instead and the
-    /// pinned request line reds; make `hive_of`'s `Ok` arm return
-    /// `Hive::Connecting` and the roster assertion reds.
-    #[tokio::test]
-    async fn the_client_dials_the_configured_socket_and_folds_the_answer() {
-        let dir = tempfile::tempdir().expect("a tempdir");
-        let path = dir.path().join("host.sock");
-        let listener = tokio::net::UnixListener::bind(&path).expect("bind");
-
-        let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.expect("accept");
-            let (read, mut write) = stream.into_split();
-            let mut reader = tokio::io::BufReader::new(read);
-            let mut line = String::new();
-            tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut line)
-                .await
-                .expect("read the request");
-            tokio::io::AsyncWriteExt::write_all(
-                &mut write,
-                b"{\"version\":1,\"ok\":true,\"agent_statuses\":[{\"name\":\"argus\",\
-                  \"running\":true,\"status_text\":\"reviewing PR #947\"}]}\n",
-            )
-            .await
-            .expect("write the answer");
-            line
-        });
-
-        // The socket path comes out of the config the tab reads, not a
-        // literal: this is what pins "the tab dials what `agents.toml` says".
-        let cfg = AgentsConfig {
-            socket: path.to_string_lossy().into_owned(),
-            ..AgentsConfig::default()
-        };
-        let answer = hytte_plugin_agents::hive::client::request(
-            std::path::Path::new(&cfg.socket),
-            &hytte_plugin_agents::hive::wire::Request::AgentStatus,
-        )
-        .await;
-
-        let request_line = server.await.expect("the server task");
-        assert_eq!(request_line.trim(), r#"{"cmd":"agent_status"}"#);
-
-        let hive = hive_of(&answer);
-        let agents = hive.agents();
-        assert_eq!(agents.len(), 1);
-        assert_eq!(agents[0].name.as_str(), "argus");
-        assert_eq!(agents[0].status_line(), "reviewing PR #947");
-    }
-
-    /// An **absent** socket folds to [`Hive::Unreachable`] with the client's
-    /// own operator-facing reason — not a panic, and not an empty roster that
-    /// would read as "this hive has no agents".
-    #[tokio::test]
-    async fn a_missing_socket_folds_to_unreachable_and_not_to_an_empty_roster() {
-        let dir = tempfile::tempdir().expect("a tempdir");
-        let path = dir.path().join("nothing-here.sock");
-        let answer = hytte_plugin_agents::hive::client::request(
-            &path,
-            &hytte_plugin_agents::hive::wire::Request::AgentStatus,
-        )
-        .await;
-        match hive_of(&answer) {
-            Hive::Unreachable { reason } => assert!(reason.contains("not running"), "{reason}"),
-            other => panic!("expected Unreachable, got {other:?}"),
-        }
-    }
-
-    fn approval(id: i64, agent: &str, status: ApprovalStatus) -> Approval {
-        Approval {
-            id,
-            agent: agent.to_owned(),
-            status,
-            ..Approval::default()
-        }
-    }
-
-    /// **The current behaviour, stated as intended** (#1149 N1): an approval
-    /// with no `agent` (the wire's decode for an absent key, `hive/wire.rs`)
-    /// or one naming an agent not on this hive's roster is invisible to
-    /// *both* per-agent surfaces — the sidebar plugin's own
-    /// [`PendingApprovals::count_for`]/`oldest_for` selectors, and the
-    /// companion window's `chrome::pending_for`, which narrows the identical
-    /// [`PendingApprovals::new`] answer by the same `a.agent == name`
-    /// predicate restated here (a cross-crate call would need a dependency
-    /// this tab has no other reason to take) — but this tab's
-    /// [`unassigned_approvals`] is exactly the complement of that predicate,
-    /// so the two rows neither surface can show land here and nowhere else.
-    ///
-    /// Mutation (verified red): drop the `!known.iter().any(…)` arm of the
-    /// filter and the "unknown agent" row (id 2) vanishes from this tab too
-    /// — landing on no desktop surface at all. Drop the `agent.trim().is_empty()`
-    /// arm instead and the "no agent" row (id 1) vanishes the same way.
-    #[test]
-    fn an_agentless_or_unknown_agent_approval_is_invisible_to_the_per_agent_filters() {
-        let queue = vec![
-            approval(1, "", ApprovalStatus::Pending), // absent agent
-            approval(2, "ghost", ApprovalStatus::Pending), // unknown agent
-            approval(3, "stray", ApprovalStatus::Pending), // on the roster
-            approval(4, "stray", ApprovalStatus::Approved), // already decided
-        ];
-        let known = vec!["stray".to_owned()];
-
-        // The sidebar's own per-agent selectors, over the roster's one known
-        // name — real production functions, not a restatement of them. The
-        // sidebar only ever calls these with a name off its own roster
-        // (`agents.toml`/the wire's own agent rows), never with `""` or
-        // `"ghost"` — there is no row to raise a badge on for either — so
-        // the true claim to pin is that summing every *reachable* query
-        // never turns up ids 1 or 2, not that querying an unreachable one
-        // would happen to answer `None` (`oldest_for` has no idea "" is not
-        // a real name; it would cheerfully return the row if asked).
-        let pending = PendingApprovals::new(queue.clone());
-        let reachable_count: usize = known.iter().map(|a| pending.count_for(a)).sum();
-        assert_eq!(
-            reachable_count, 1,
-            "only the roster's own approval is reachable through any agent's badge"
-        );
-        assert_eq!(
-            pending.oldest_for("stray").map(|a| a.id),
-            Some(3),
-            "the one badge the roster can raise names the roster's own approval"
-        );
-
-        // The companion window's `chrome::pending_for` filter, restated:
-        // `PendingApprovals` narrowed to one agent's name — the identical
-        // expression that function applies after the identical `new`.
-        let window_sees: Vec<i64> = pending
-            .all()
-            .iter()
-            .filter(|a| a.agent == "stray")
-            .map(|a| a.id)
-            .collect();
-        assert_eq!(window_sees, vec![3], "the window sees only its own agent");
-
-        // This tab is the complement: exactly the two rows neither surface
-        // shows, still-pending only (id 4 is excluded on status, not agent).
-        let here = unassigned_approvals(queue, &known);
-        assert_eq!(
-            here.iter().map(|a| a.id).collect::<Vec<_>>(),
-            vec![1, 2],
-            "{here:?}"
-        );
-    }
-
-    /// A roster agent's queue does not leak into "unassigned" — the filter's
-    /// other arm, pinned on its own so a mutation that always returns `true`
-    /// (or drops the roster check entirely) cannot pass by accident.
-    #[test]
-    fn a_roster_agents_approval_is_not_unassigned() {
-        let queue = vec![approval(1, "stray", ApprovalStatus::Pending)];
-        let here = unassigned_approvals(queue, &["stray".to_owned()]);
-        assert!(here.is_empty(), "{here:?}");
-    }
-
-    /// **Each row is sent somewhere that can actually exist** (this round's
-    /// review, LOW 5), and the destination is the row's **first** line (LOW
-    /// 4) so a long description cannot ellipsize away the one sentence the
-    /// row is for.
-    ///
-    /// The middle case is the one the review caught: `hive_of` drops any
-    /// roster row whose name fails `AgentName::parse`, so an approval naming
-    /// `Bad Name` lands here *and* the sidebar will never grow a card for it —
-    /// "answer from that agent's own sidebar card if it returns" was advice
-    /// that could not be taken.
-    ///
-    /// Mutation (verified red): drop the `AgentName::parse` arm and the
-    /// illegal name is told to wait for a card again; put `detail_line` back
-    /// in front and the ordering assertion reds.
-    #[test]
-    fn an_unrenderable_agent_name_is_sent_to_the_dashboard_not_to_a_card() {
-        assert_eq!(
-            unassigned_destination(""),
-            "no agent named on this request — answer from the hive's dashboard"
-        );
-        let illegal = unassigned_destination("Bad Name");
-        assert!(
-            illegal.contains("dashboard") && !illegal.contains("card"),
-            "a name this build will not render has no card to wait for: {illegal}"
-        );
-        let stale = unassigned_destination("ghost");
-        assert!(
-            stale.contains("card") && stale.contains("dashboard"),
-            "a legal name that is merely absent keeps both routes: {stale}"
-        );
-
-        let row = Approval {
-            description: Some("a very long description the manager wrote".to_owned()),
-            ..approval(1, "ghost", ApprovalStatus::Pending)
-        };
-        let subtitle = unassigned_subtitle(&row);
-        let (first, rest) = subtitle
-            .split_once('\n')
-            .expect("the subtitle is two lines");
-        assert_eq!(first, stale, "the destination is the first line");
-        assert!(
-            rest.contains("a very long description the manager wrote"),
-            "the manager's own detail line follows it: {rest}"
-        );
-    }
 }
 
 #[cfg(all(test, feature = "system-tests"))]
@@ -3256,20 +2621,19 @@ mod gtk_tests {
 
     use std::cell::RefCell;
     use std::rc::Rc;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
     use super::{
-        ABSENT, Actions, AgentsState, AgentsView, FACT_LABELS, apply_unassigned, build_tab,
-        flags_of_labels, launch_detached, on_status, refresh, start_poll,
+        ABSENT, Actions, AgentsState, AgentsView, FACT_LABELS, build_tab, flags_of_labels,
+        launch_detached, on_status, refresh, start_poll,
     };
     use hytte_plugin_agents::config::{AgentsConfig, Display};
     use hytte_plugin_agents::hive::client::HiveError;
-    use hytte_plugin_agents::hive::wire::{
-        AgentStatusRow, Approval, ApprovalStatus, HOST_SOCK_VERSION, Response,
-    };
+    use hytte_plugin_agents::hive::wire::{AgentStatusRow, HOST_SOCK_VERSION, Response};
     use hytte_plugin_agents::model::Hive;
-    use hytte_plugin_agents::poll::SwarmEnv;
+    use hytte_plugin_agents::poll::{NO_SWARM, SwarmEnv};
     use hytte_plugin_agents::window as agent_window;
 
     /// Run the GTK main loop until it has nothing left to dispatch, so a
@@ -3297,108 +2661,93 @@ mod gtk_tests {
         pump();
     }
 
-    /// A scripted `host.sock` in a tempdir — the shape `tests::scripted` uses,
-    /// lifted here because these tests drive the tab's own poll rather than
-    /// the client directly.
+    /// A loopback swarm gateway: answers the *n*-th `GET` with `reply(n)` after
+    /// its delay, and counts the requests it read.
     ///
-    /// Each connection is served on its own task (so a slow answer does not
+    /// Each connection is served on its own thread (so a slow answer does not
     /// stop the next request from being *read*, which is exactly what the
-    /// in-flight guard has to be measured against), answered with the reply
-    /// the script picks for that request line, after that reply's delay.
-    struct Scripted {
-        _dir: tempfile::TempDir,
-        path: std::path::PathBuf,
-        seen: Arc<Mutex<Vec<String>>>,
+    /// in-flight guard has to be measured against).
+    struct Gateway {
+        origin: String,
+        asked: Arc<AtomicUsize>,
     }
 
-    impl Scripted {
-        /// The request lines the daemon has actually read, in arrival order.
-        fn seen(&self) -> Vec<String> {
-            self.seen.lock().expect("the script mutex").clone()
-        }
-
-        /// A config naming this socket. Built by hand — nothing here reads the
-        /// real `$XDG_CONFIG_HOME` (#1101).
-        fn cfg(&self) -> AgentsConfig {
-            AgentsConfig {
-                socket: self.path.to_string_lossy().into_owned(),
-                ..AgentsConfig::default()
-            }
+    impl Gateway {
+        /// How many requests the gateway has read.
+        fn asked(&self) -> usize {
+            self.asked.load(Ordering::SeqCst)
         }
     }
 
-    /// Bind a scripted socket whose answer to the *n*-th request is
-    /// `reply(n, request_line)` — `None` to hang up without answering.
-    fn scripted(
-        reply: impl Fn(usize, &str) -> Option<(Duration, String)> + Send + Sync + 'static,
-    ) -> Scripted {
-        let dir = tempfile::tempdir().expect("a tempdir");
-        let path = dir.path().join("host.sock");
-        let runtime = hytte_reactive::runtime::handle();
-        // Binding a `UnixListener` registers it with a reactor, and a
-        // `#[gtk::test]` thread is in none — so the bind happens inside the
-        // shared runtime's context, the same one the tab's own client uses.
-        let listener = {
-            let _guard = runtime.enter();
-            tokio::net::UnixListener::bind(&path).expect("bind")
-        };
-        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-
-        let reply = Arc::new(reply);
-        let served = seen.clone();
-        runtime.spawn(async move {
-            let mut n = 0usize;
-            while let Ok((stream, _)) = listener.accept().await {
-                let reply = reply.clone();
-                let served = served.clone();
-                let index = n;
-                n += 1;
-                tokio::spawn(async move {
-                    let (read, mut write) = stream.into_split();
-                    let mut reader = tokio::io::BufReader::new(read);
-                    let mut line = String::new();
-                    if tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut line)
-                        .await
-                        .is_err()
-                    {
-                        return;
+    fn gateway(reply: impl Fn(usize) -> (Duration, String) + Send + Sync + 'static) -> Gateway {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let origin = format!("http://{}", listener.local_addr().expect("addr"));
+        let asked = Arc::new(AtomicUsize::new(0));
+        let (counter, reply) = (asked.clone(), Arc::new(reply));
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let (counter, reply) = (counter.clone(), reply.clone());
+                std::thread::spawn(move || {
+                    let (mut raw, mut buf) = (Vec::new(), [0u8; 1024]);
+                    while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match stream.read(&mut buf) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => raw.extend_from_slice(&buf[..n]),
+                        }
                     }
-                    served.lock().expect("the script mutex").push(line.clone());
-                    if let Some((delay, answer)) = reply(index, line.trim()) {
-                        tokio::time::sleep(delay).await;
-                        let _ = tokio::io::AsyncWriteExt::write_all(&mut write, answer.as_bytes())
-                            .await;
-                    }
+                    let n = counter.fetch_add(1, Ordering::SeqCst);
+                    let (delay, body) = reply(n);
+                    std::thread::sleep(delay);
+                    let _ = stream.write_all(
+                        format!(
+                            "HTTP/1.1 200 X\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    );
                 });
             }
         });
-
-        Scripted {
-            _dir: dir,
-            path,
-            seen,
-        }
+        Gateway { origin, asked }
     }
 
-    /// How many `AgentStatus` round trips the daemon has been asked for — the
-    /// `Urls` request rides a good answer and is counted separately.
-    fn rosters_asked(hive: &Scripted) -> usize {
-        hive.seen()
-            .iter()
-            .filter(|line| line.contains("agent_status"))
-            .count()
-    }
-
-    /// One `AgentStatus` answer line carrying exactly these agents.
-    fn roster_line(names: &[&str]) -> String {
+    /// A swarm roster body carrying exactly these agents.
+    fn swarm_roster(names: &[&str]) -> String {
         let rows: Vec<String> = names
             .iter()
-            .map(|n| format!("{{\"name\":\"{n}\",\"running\":true}}"))
+            .map(|n| {
+                format!(
+                    r#"{{"name":"{n}","hive":"pr1ma","freshness":"fresh","snapshot":{{"running":true}},"wanted":"up"}}"#
+                )
+            })
             .collect();
-        format!(
-            "{{\"version\":1,\"ok\":true,\"agent_statuses\":[{}]}}\n",
-            rows.join(",")
-        )
+        format!("[{}]", rows.join(","))
+    }
+
+    /// A `swarmctl` that prints `output` and exits with `code`.
+    fn fake_swarmctl(dir: &std::path::Path, output: &str, code: i32) -> String {
+        use std::os::unix::fs::PermissionsExt as _;
+        let bin = dir.join("swarmctl");
+        std::fs::write(&bin, format!("#!/bin/sh\n{output}\nexit {code}\n")).expect("script");
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        bin.display().to_string()
+    }
+
+    /// A tab polling `gateway` with a `swarmctl` that hands out a token. The
+    /// tempdir holds the fake program and has to outlive the tab.
+    fn swarm_tab(gateway: &Gateway) -> (adw::BreakpointBin, AgentsState, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = AgentsConfig {
+            swarm: Some(gateway.origin.clone()),
+            ..AgentsConfig::default()
+        };
+        let (bin, state) = tab(cfg);
+        *state.swarm.env.borrow_mut() = SwarmEnv {
+            bin: fake_swarmctl(dir.path(), "echo token", 0),
+            ca_file: None,
+        };
+        (bin, state, dir)
     }
 
     /// Install a recording pair of [`Actions`] and hand back what they saw.
@@ -3425,11 +2774,21 @@ mod gtk_tests {
         opened: Rc<RefCell<Vec<String>>>,
     }
 
-    /// A config naming this tab's socket, built by hand — nothing here reads
-    /// the real `$XDG_CONFIG_HOME` (#1101).
+    /// The tab, with the map-time refresh [`super::on_presented`] would issue
+    /// ruled out by its own flap guard: a test that presents the tab and then
+    /// feeds it a roster would otherwise race a real fetch against its own
+    /// snapshot. A test that wants a poll calls [`refresh`] or [`start_poll`].
+    fn tab(cfg: AgentsConfig) -> (adw::BreakpointBin, AgentsState) {
+        let (bin, state) = build_tab(cfg);
+        state.presentation.last.set(Some(Instant::now()));
+        (bin, state)
+    }
+
+    /// A config naming a swarm, built by hand — nothing here reads the real
+    /// `$XDG_CONFIG_HOME` (#1101).
     fn cfg() -> AgentsConfig {
         AgentsConfig {
-            socket: "/run/test/host.sock".to_owned(),
+            swarm: Some("swarm.example.org".to_owned()),
             ..AgentsConfig::default()
         }
     }
@@ -3462,124 +2821,10 @@ mod gtk_tests {
         on_status(
             state,
             &Err(HiveError::Unreachable {
-                reason: "no socket — hive-c0re is not running".to_owned(),
+                reason: "could not run swarmctl".to_owned(),
             }),
         );
         pump();
-    }
-
-    /// One `Pending` fixture row.
-    fn approval(id: i64, agent: &str, status: ApprovalStatus) -> Approval {
-        Approval {
-            id,
-            agent: agent.to_owned(),
-            status,
-            ..Approval::default()
-        }
-    }
-
-    /// Every "Unassigned approvals" row's `title: subtitle`.
-    fn unassigned_row_text(state: &AgentsState) -> Vec<String> {
-        state
-            .unassigned_rows
-            .borrow()
-            .iter()
-            .map(|r| format!("{}: {}", r.title(), r.subtitle().unwrap_or_default()))
-            .collect()
-    }
-
-    /// **An orphan approval surfaces here, and nowhere else** (#1149 N1): the
-    /// group is hidden with nothing queued, shows exactly the rows neither
-    /// per-agent surface can (an absent agent, an agent this roster does not
-    /// carry) and none of the roster's own, and clears itself the moment the
-    /// hive refuses the queue — the "cannot vouch for it" rule
-    /// `apply_unassigned`'s doc states, mirroring what both per-agent
-    /// approval surfaces already do on the same refusal.
-    ///
-    /// Mutation (verified red): drop the `!known.iter().any(…)` arm in
-    /// `unassigned_approvals` and the row count assertion reds (the "ghost"
-    /// row stops appearing, or if the `agent.trim().is_empty()` arm is
-    /// dropped instead, the "no agent" row does); replace the `Err` arm's
-    /// `Vec::new()` in `apply_unassigned` with keeping the old rows and the
-    /// group stays visible after the refusal.
-    #[gtk::test]
-    fn an_orphan_approval_populates_the_group_and_clears_on_refusal() {
-        let (bin, state) = build_tab(cfg());
-        let window = present(&bin, 900);
-
-        apply(&state, &["stray"]);
-        assert!(
-            !state.unassigned_group.is_visible(),
-            "nothing queued yet — the group must not show empty"
-        );
-
-        apply_unassigned(
-            &state,
-            Some(Ok(vec![
-                approval(1, "", ApprovalStatus::Pending),
-                approval(2, "ghost", ApprovalStatus::Pending),
-                approval(3, "stray", ApprovalStatus::Pending),
-            ])),
-        );
-        pump();
-
-        assert!(
-            state.unassigned_group.is_visible(),
-            "two rows are unassigned; the group must show"
-        );
-        let text = unassigned_row_text(&state);
-        assert_eq!(
-            text.len(),
-            2,
-            "the roster's own row (id 3) must not leak in: {text:?}"
-        );
-
-        apply_unassigned(&state, Some(Err("permission denied".to_owned())));
-        pump();
-        assert!(
-            !state.unassigned_group.is_visible(),
-            "a hive that refuses the queue must not leave stale rows showing"
-        );
-        assert!(unassigned_row_text(&state).is_empty());
-
-        dismiss(&window);
-    }
-
-    /// **A status poll that never answered asks for nothing** (`refresh`'s
-    /// own doc): `apply_unassigned(state, None)` is what a failed
-    /// `AgentStatus` feeds it, and it must clear the group rather than leave
-    /// whatever the last successful tick drew.
-    #[gtk::test]
-    fn a_never_asked_tick_clears_the_group_rather_than_freezing_it() {
-        let (bin, state) = build_tab(cfg());
-        let window = present(&bin, 900);
-
-        apply(&state, &["stray"]);
-        apply_unassigned(
-            &state,
-            Some(Ok(vec![approval(1, "ghost", ApprovalStatus::Pending)])),
-        );
-        pump();
-        assert!(state.unassigned_group.is_visible());
-
-        apply_unassigned(&state, None);
-        pump();
-        assert!(
-            !state.unassigned_group.is_visible(),
-            "a tick that never asked must not leave the last answer's rows on screen"
-        );
-
-        dismiss(&window);
-    }
-
-    /// Put the tab in a window `width` × `height` px and let GTK allocate it.
-    fn present_sized(bin: &adw::BreakpointBin, width: i32, height: i32) -> gtk::Window {
-        let window = gtk::Window::new();
-        window.set_child(Some(bin));
-        window.set_default_size(width, height);
-        window.present();
-        pump();
-        window
     }
 
     /// Put the tab in a window `width` px wide and let GTK allocate it. The
@@ -3638,7 +2883,7 @@ mod gtk_tests {
     /// three identity assertions red.
     #[gtk::test]
     fn an_unchanged_roster_reuses_its_widgets_rather_than_rebuilding() {
-        let (bin, state) = build_tab(cfg());
+        let (bin, state) = tab(cfg());
         let window = present(&bin, 900);
         apply(&state, &["argus", "beta"]);
 
@@ -3687,7 +2932,7 @@ mod gtk_tests {
     /// "the poll is invisible".
     #[gtk::test]
     fn a_steady_poll_keeps_the_selection_and_the_pushed_page() {
-        let (bin, state) = build_tab(cfg());
+        let (bin, state) = tab(cfg());
         let window = present(&bin, 400); // collapsed
         apply(&state, &["argus", "beta", "gamma"]);
 
@@ -3716,7 +2961,7 @@ mod gtk_tests {
     /// `set_placeholder` and the restored-selection assertion reds.
     #[gtk::test]
     fn a_failed_poll_parks_the_selection_and_the_next_good_one_restores_it() {
-        let (bin, state) = build_tab(cfg());
+        let (bin, state) = tab(cfg());
         let window = present(&bin, 400);
         apply(&state, &["argus", "beta"]);
         let row = state.by_name.borrow()["beta"].row.clone();
@@ -3743,23 +2988,23 @@ mod gtk_tests {
 
     // ── the unreachable state ───────────────────────────────────────────────
 
-    /// An unreachable hive renders **one row naming the socket**, never an
-    /// empty tab — in the sidebar and on the detail status page both.
+    /// An unreachable swarm renders **one row naming the swarm**, never an
+    /// empty tab - in the sidebar and on the detail status page both.
     ///
     /// Mutation (run, verified red): return early from `set_placeholder`
     /// before appending the row and the sidebar assertion reds.
     #[gtk::test]
-    fn an_unreachable_hive_renders_a_row_that_names_the_socket() {
-        let (bin, state) = build_tab(cfg());
+    fn an_unreachable_swarm_renders_a_row_that_names_the_swarm() {
+        let (bin, state) = tab(cfg());
         let window = present(&bin, 900);
         apply_failure(&state);
 
         let titles = row_titles(&state);
         assert_eq!(titles.len(), 1, "one placeholder row, not an empty list");
-        assert_eq!(titles[0], "Hive unreachable");
+        assert_eq!(titles[0], "Swarm unreachable");
 
         let description = state.detail.empty.description().unwrap_or_default();
-        assert!(description.contains("/run/test/host.sock"), "{description}");
+        assert!(description.contains("swarm.example.org"), "{description}");
         assert_eq!(
             state.detail.stack.visible_child_name().as_deref(),
             Some("empty")
@@ -3767,11 +3012,25 @@ mod gtk_tests {
         dismiss(&window);
     }
 
+    /// With no `swarm` configured the tab says to set one, and polls nothing -
+    /// not a roster, not a failure.
+    #[gtk::test]
+    fn with_no_swarm_the_tab_says_to_set_one_and_never_polls() {
+        let (bin, state) = tab(AgentsConfig::default());
+        let window = present(&bin, 900);
+        refresh(&state);
+        assert!(!state.in_flight.get(), "a tab with no swarm dialled");
+        let description = state.detail.empty.description().unwrap_or_default();
+        assert!(description.contains(NO_SWARM), "{description}");
+        assert_eq!(row_titles(&state), vec!["No swarm".to_owned()]);
+        dismiss(&window);
+    }
+
     /// An `Up` hive with an empty roster says so in its own words — not "the
     /// hive is down".
     #[gtk::test]
     fn an_empty_roster_is_not_an_unreachable_hive() {
-        let (bin, state) = build_tab(cfg());
+        let (bin, state) = tab(cfg());
         let window = present(&bin, 900);
         apply(&state, &[]);
         assert_eq!(row_titles(&state), vec!["No agents".to_owned()]);
@@ -3783,7 +3042,7 @@ mod gtk_tests {
     /// seconds for as long as the hive is down.
     #[gtk::test]
     fn a_run_of_failures_rebuilds_the_placeholder_once() {
-        let (bin, state) = build_tab(cfg());
+        let (bin, state) = tab(cfg());
         let window = present(&bin, 900);
         apply_failure(&state);
         let first = state.rows.borrow()[0].clone();
@@ -3820,7 +3079,7 @@ mod gtk_tests {
                 project: Some("beta".to_owned()),
             },
         );
-        let (bin, state) = build_tab(c);
+        let (bin, state) = tab(c);
         let window = present(&bin, 900);
         apply(&state, &["mid", "abe", "zed"]);
         assert_eq!(row_titles(&state), ["zed", "abe", "mid"]);
@@ -3834,7 +3093,7 @@ mod gtk_tests {
     /// never a dead click.
     #[gtk::test]
     fn the_detail_pane_fills_its_rows_and_disables_dead_links() {
-        let (bin, state) = build_tab(cfg());
+        let (bin, state) = tab(cfg());
         let window = present(&bin, 900);
         on_status(
             &state,
@@ -3871,7 +3130,6 @@ mod gtk_tests {
             "no url on the row, so no live link"
         );
         assert_eq!(state.detail.agent_page.subtitle().as_deref(), Some(ABSENT));
-        assert!(!state.detail.config_repo.is_sensitive());
         dismiss(&window);
     }
 
@@ -3879,7 +3137,7 @@ mod gtk_tests {
     /// rather than showing stale rows for an agent the hive no longer reports.
     #[gtk::test]
     fn a_vanished_agent_drops_to_the_status_page() {
-        let (bin, state) = build_tab(cfg());
+        let (bin, state) = tab(cfg());
         let window = present(&bin, 900);
         apply(&state, &["argus", "beta"]);
         let row = state.by_name.borrow()["beta"].row.clone();
@@ -3905,7 +3163,7 @@ mod gtk_tests {
     /// cannot lose state.
     #[gtk::test]
     fn the_split_collapses_below_the_breakpoint_and_not_above_it() {
-        let (bin, state) = build_tab(cfg());
+        let (bin, state) = tab(cfg());
         let wide = present(&bin, 900);
         apply(&state, &["argus"]);
         assert!(!state.split.is_collapsed(), "wide is two panes");
@@ -3940,7 +3198,7 @@ mod gtk_tests {
     /// assertion reds).
     #[gtk::test]
     fn wire_text_is_never_parsed_as_markup() {
-        let (bin, state) = build_tab(cfg());
+        let (bin, state) = tab(cfg());
         let window = present(&bin, 900);
         let hostile = "R&D <b>done</b>";
         on_status(
@@ -3975,7 +3233,6 @@ mod gtk_tests {
             !state.detail.agent_page.uses_markup(),
             "the link rows parse the hive's URL as markup"
         );
-        assert!(!state.detail.config_repo.uses_markup());
         assert_eq!(
             state.detail.agent_page.subtitle().as_deref(),
             Some("https://hive.example/a/argus?tab=turns&full=1"),
@@ -3990,7 +3247,7 @@ mod gtk_tests {
             }),
         );
         pump();
-        let expected = format!("{hostile} (/run/test/host.sock)");
+        let expected = format!("{hostile} (swarm.example.org)");
         assert_eq!(
             state
                 .detail
@@ -4013,15 +3270,13 @@ mod gtk_tests {
     /// **…and none of it is parsed even once on the way in.** A label parses
     /// markup the moment it is handed text, so a row whose builder carried the
     /// hive's string and switched markup off afterwards still logged `Gtk-WARNING
-    /// … from markup` per build — once per poll for the unassigned approvals,
-    /// which are rebuilt every tick (#1564). The child drives every row
-    /// [`wire_text_is_never_parsed_as_markup`] does plus an unassigned
-    /// approval, all with a hostile string, and the parent asserts the child's
-    /// stderr carries no such warning (`crate::markup::gtk_tests` proves the
-    /// capture sees one when it is there).
+    /// … from markup` per build (#1564). The child drives every row
+    /// [`wire_text_is_never_parsed_as_markup`] does, all with a hostile string,
+    /// and the parent asserts the child's stderr carries no such warning
+    /// (`crate::markup::gtk_tests` proves the capture sees one when it is
+    /// there).
     ///
-    /// Falsified by putting the text back on the builder of either the
-    /// unassigned row (`render_unassigned`) or the placeholder row
+    /// Falsified by putting the text back on the builder of the placeholder row
     /// (`set_placeholder`).
     #[gtk::test]
     fn hostile_wire_text_logs_no_markup_warning() {
@@ -4043,7 +3298,7 @@ mod gtk_tests {
         if !crate::markup::test_support::in_child() {
             return;
         }
-        let (bin, state) = build_tab(cfg());
+        let (bin, state) = tab(cfg());
         let window = present(&bin, 900);
         let hostile = "R&D <b>done</b>";
         on_status(
@@ -4060,16 +3315,6 @@ mod gtk_tests {
             }),
         );
         pump();
-        apply_unassigned(
-            &state,
-            Some(Ok(vec![approval(1, hostile, ApprovalStatus::Pending)])),
-        );
-        pump();
-        assert_eq!(
-            unassigned_row_text(&state).len(),
-            1,
-            "the hostile approval must have been built as a row"
-        );
         on_status(
             &state,
             &Err(HiveError::Unreachable {
@@ -4100,7 +3345,7 @@ mod gtk_tests {
     /// `["zed","abe","mid"]` asked for).
     #[gtk::test]
     fn a_reorder_reaches_the_screen_without_rebuilding_a_row() {
-        let (bin, state) = build_tab(cfg());
+        let (bin, state) = tab(cfg());
         let window = present(&bin, 900);
         apply(&state, &["abe", "mid", "zed"]);
         assert_eq!(row_titles(&state), ["abe", "mid", "zed"]);
@@ -4151,7 +3396,7 @@ mod gtk_tests {
     /// assertion — HIGH 3's own case).
     #[gtk::test]
     fn the_probe_decides_which_surface_a_click_opens() {
-        let (bin, state) = build_tab(cfg());
+        let (bin, state) = tab(cfg());
         let window = present(&bin, 900);
         let seen = record(&state, Ok(()));
 
@@ -4222,7 +3467,7 @@ mod gtk_tests {
     /// equality against [`agent_window::on_path`] rather than a bare `false`).
     #[gtk::test]
     fn a_failed_launch_toasts_falls_back_and_reresolves_the_probe() {
-        let (bin, state) = build_tab(cfg());
+        let (bin, state) = tab(cfg());
         let window = present(&bin, 900);
         let seen = record(&state, Err("no such file or directory".to_owned()));
         *state.probe.borrow_mut() = agent_window::Probe::fixed(true);
@@ -4270,7 +3515,7 @@ mod gtk_tests {
     /// Falsified by making `toast` build `adw::Toast::new(text)` unescaped.
     #[gtk::test]
     fn a_failed_launch_toast_shows_the_error_literally() {
-        let (bin, state) = build_tab(cfg());
+        let (bin, state) = tab(cfg());
         let window = present(&bin, 900);
         let hostile = "Tom & <b>Jerry</b>";
         let _seen = record(&state, Err(hostile.to_owned()));
@@ -4360,167 +3605,17 @@ mod gtk_tests {
         n
     }
 
-    // ── the socket, driven through the tab's own poll ───────────────────────
+    // ── the swarm, driven through the tab's own poll ────────────────────────
 
-    /// The `Urls` fetch's whole **runtime** path: a real round trip lands, the
-    /// answer reaches `state.urls`, and the **Config repo** row goes live with
-    /// the hive's own forge URL.
+    /// **The tab reads the swarm's roster**, through the fake `swarmctl`'s
+    /// token, and the pane offers no companion window (it reads `host.sock`).
     ///
-    /// Before #1147's review only `detail_of`'s pure mapping was covered —
-    /// making `refresh_urls` return early immediately passed the entire suite
-    /// (its MEDIUM 4).
-    ///
-    /// Mutation (run, verified red): `return` at the top of `refresh_urls`, or
-    /// drop the `refresh_urls` call from `on_status`, and both assertions red.
+    /// Mutation (run, verified red): take the `state.cfg.swarm` early return
+    /// out of `refresh` for a bad roster path and no roster lands.
     #[gtk::test]
-    fn the_urls_answer_lights_the_config_repo_row() {
-        let forge = "https://forge.example/hive?ref=main&x=1";
-        let hive = scripted(move |_, line| {
-            let answer = if line.contains("urls") {
-                format!("{{\"version\":1,\"ok\":true,\"urls\":{{\"forge\":\"{forge}\"}}}}\n")
-            } else {
-                roster_line(&["argus"])
-            };
-            Some((Duration::ZERO, answer))
-        });
-        let (bin, state) = build_tab(hive.cfg());
-        let window = present(&bin, 900);
-
-        // One roster answer, applied the way a real poll applies it — that is
-        // what issues the `Urls` request.
-        apply(&state, &["argus"]);
-        pump_until(|| state.urls.borrow().is_some(), 10);
-
-        assert!(
-            state.urls.borrow().is_some(),
-            "the Urls answer never landed: {:?}",
-            hive.seen()
-        );
-        assert!(state.detail.config_repo.is_sensitive());
-        assert_eq!(state.detail.config_repo.subtitle().as_deref(), Some(forge));
-
-        // …and it is asked exactly once, however many good polls follow —
-        // including one that answers with no `urls` block at all would be
-        // enough to stop it (#1147 review, LOW 8).
-        let asked = hive.seen().iter().filter(|l| l.contains("urls")).count();
-        apply(&state, &["argus"]);
-        apply(&state, &["argus"]);
-        pump_until(|| false, 1);
-        assert_eq!(
-            hive.seen().iter().filter(|l| l.contains("urls")).count(),
-            asked,
-            "the Urls request is repeated on later polls"
-        );
-        dismiss(&window);
-    }
-
-    /// A hive that answers `Urls` **without a `urls` block** is asked once,
-    /// not once per tick.
-    ///
-    /// The earlier shape cleared the want only inside `Some(urls)`, so
-    /// `ok: true, urls: null` — or any handler that returns an empty block —
-    /// re-dialled for the life of the window, doubling the tab's socket
-    /// traffic with no backoff: the exact thing the gate exists to prevent for
-    /// the down case (#1147 review, LOW 8).
-    ///
-    /// Mutation (run, verified red): put the want back when the answer has no
-    /// block (`if resp.urls.is_none() { state.urls_wanted.set(true) }`) and
-    /// this reds at three requests.
-    #[gtk::test]
-    fn a_hive_with_no_urls_block_is_asked_once() {
-        let hive = scripted(|_, line| {
-            let answer = if line.contains("urls") {
-                "{\"version\":1,\"ok\":true}\n".to_owned()
-            } else {
-                roster_line(&["argus"])
-            };
-            Some((Duration::ZERO, answer))
-        });
-        let (bin, state) = build_tab(hive.cfg());
-        let window = present(&bin, 900);
-
-        let asked = || hive.seen().iter().filter(|l| l.contains("urls")).count();
-        apply(&state, &["argus"]);
-        pump_until(|| asked() >= 1, 10);
-        // …and settle, so the *answer* has been folded in before the next
-        // polls run: a want put back by the answer has to be able to show up.
-        pump_until(|| false, 1);
-        assert_eq!(asked(), 1, "the first good poll asks once");
-
-        apply(&state, &["argus"]);
-        apply(&state, &["argus"]);
-        pump_until(|| asked() > 1, 1);
-        assert_eq!(
-            asked(),
-            1,
-            "a hive with no urls block is re-dialled forever"
-        );
-
-        assert!(
-            !state.detail.config_repo.is_sensitive(),
-            "an absent forge is still a dead row, not a guess"
-        );
-        dismiss(&window);
-    }
-
-    /// A swarm gateway on loopback that answers every `GET` with `roster`.
-    fn swarm_gateway(roster: &'static str) -> String {
-        use std::io::{Read as _, Write as _};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let origin = format!("http://{}", listener.local_addr().expect("addr"));
-        std::thread::spawn(move || {
-            for mut stream in listener.incoming().flatten() {
-                let (mut raw, mut buf) = (Vec::new(), [0u8; 1024]);
-                while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
-                    match stream.read(&mut buf) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => raw.extend_from_slice(&buf[..n]),
-                    }
-                }
-                let _ = stream.write_all(
-                    format!(
-                        "HTTP/1.1 200 X\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{roster}",
-                        roster.len()
-                    )
-                    .as_bytes(),
-                );
-            }
-        });
-        origin
-    }
-
-    /// A `swarmctl` that prints `output` and exits with `code`.
-    fn fake_swarmctl(dir: &std::path::Path, output: &str, code: i32) -> String {
-        use std::os::unix::fs::PermissionsExt as _;
-        let bin = dir.join("swarmctl");
-        std::fs::write(&bin, format!("#!/bin/sh\n{output}\nexit {code}\n")).expect("script");
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-        bin.display().to_string()
-    }
-
-    /// **In swarm mode the tab reads the swarm, and never dials the socket.**
-    /// Its config names a live scripted socket as well as a swarm; the roster
-    /// that lands is the swarm's, the socket sees no request, and the pane
-    /// offers neither the companion window nor a `Urls` fetch.
-    ///
-    /// Mutation (run, verified red): take the `state.cfg.swarm` branch out of
-    /// `refresh` and the socket's roster lands instead.
-    #[gtk::test]
-    fn swarm_mode_reads_the_roster_from_the_swarm_and_never_dials_the_socket() {
-        let socket = scripted(|_, _| Some((Duration::ZERO, roster_line(&["from-socket"]))));
-        let origin = swarm_gateway(
-            r#"[{"name":"iris","hive":"pr1ma","freshness":"fresh","snapshot":{"running":true},"wanted":"up"}]"#,
-        );
-        let dir = tempfile::tempdir().expect("tempdir");
-        let cfg = AgentsConfig {
-            swarm: Some(origin),
-            ..socket.cfg()
-        };
-        let (bin, state) = build_tab(cfg);
-        *state.swarm.env.borrow_mut() = SwarmEnv {
-            bin: fake_swarmctl(dir.path(), "echo token", 0),
-            ca_file: None,
-        };
+    fn swarm_mode_reads_the_roster_from_the_swarm() {
+        let gw = gateway(|_| (Duration::ZERO, swarm_roster(&["iris"])));
+        let (bin, state, _dir) = swarm_tab(&gw);
         let window = present(&bin, 900);
 
         refresh(&state);
@@ -4533,8 +3628,6 @@ mod gtk_tests {
             .map(|a| a.name.as_str().to_owned())
             .collect();
         assert_eq!(names, vec!["iris".to_owned()], "the swarm's roster landed");
-        assert!(socket.seen().is_empty(), "{:?}", socket.seen());
-        assert!(!state.urls_wanted.get(), "the swarm has no Urls verb");
         assert!(
             !state.probe.borrow_mut().available(),
             "the companion window reads host.sock, so it is not offered"
@@ -4543,16 +3636,11 @@ mod gtk_tests {
     }
 
     /// A swarm that cannot be read is a placeholder naming the swarm, not an
-    /// empty roster and not a socket error.
+    /// empty roster.
     #[gtk::test]
     fn an_unreadable_swarm_is_a_placeholder_that_names_it() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let cfg = AgentsConfig {
-            socket: "/run/test/host.sock".to_owned(),
-            swarm: Some("swarm.example.org".to_owned()),
-            ..AgentsConfig::default()
-        };
-        let (bin, state) = build_tab(cfg);
+        let (bin, state) = tab(cfg());
         *state.swarm.env.borrow_mut() = SwarmEnv {
             bin: fake_swarmctl(dir.path(), "echo 'Error: not logged in' >&2", 1),
             ca_file: None,
@@ -4562,10 +3650,9 @@ mod gtk_tests {
         refresh(&state);
         pump_until(|| !matches!(*state.snapshot.borrow(), Hive::Connecting), 10);
         let snapshot = state.snapshot.borrow();
-        let (_, detail) = super::placeholder(&snapshot, super::origin(&state.cfg))
+        let (_, detail) = super::placeholder(&snapshot, state.cfg.swarm.as_deref())
             .expect("an unreadable swarm is not Up");
         assert!(detail.contains("swarm.example.org"), "{detail}");
-        assert!(!detail.contains("host.sock"), "{detail}");
         drop(snapshot);
         dismiss(&window);
     }
@@ -4587,14 +3674,14 @@ mod gtk_tests {
     /// and the request-count assertion reds (three dials, not one).
     #[gtk::test]
     fn a_slow_hive_never_stacks_round_trips() {
-        let hive = scripted(|n, _| {
+        let hive = gateway(|n| {
             if n == 0 {
-                Some((Duration::from_millis(300), roster_line(&["stale"])))
+                (Duration::from_millis(300), swarm_roster(&["stale"]))
             } else {
-                Some((Duration::ZERO, roster_line(&["fresh"])))
+                (Duration::ZERO, swarm_roster(&["fresh"]))
             }
         });
-        let (bin, state) = build_tab(hive.cfg());
+        let (bin, state, _dir) = swarm_tab(&hive);
         let window = present(&bin, 900);
 
         refresh(&state); // issues the slow one
@@ -4602,12 +3689,7 @@ mod gtk_tests {
         refresh(&state); // …and so must this
         pump_until(|| row_titles(&state) == ["stale"], 10);
 
-        assert_eq!(
-            rosters_asked(&hive),
-            1,
-            "a slow hive stacked round trips: {:?}",
-            hive.seen()
-        );
+        assert_eq!(hive.asked(), 1, "a slow hive stacked round trips");
         assert_eq!(row_titles(&state), ["stale"]);
 
         // The slot is released with the answer, so the next tick does dial —
@@ -4615,7 +3697,7 @@ mod gtk_tests {
         refresh(&state);
         pump_until(|| row_titles(&state) == ["fresh"], 10);
         assert_eq!(row_titles(&state), ["fresh"]);
-        assert_eq!(rosters_asked(&hive), 2);
+        assert_eq!(hive.asked(), 2);
         dismiss(&window);
     }
 
@@ -4631,18 +3713,18 @@ mod gtk_tests {
     /// [`start_poll`] and this reds at one request.
     #[gtk::test]
     fn the_poll_keeps_asking_the_hive() {
-        let hive = scripted(|_, _| Some((Duration::ZERO, roster_line(&["argus"]))));
-        let (bin, state) = build_tab(hive.cfg());
+        let hive = gateway(|_| (Duration::ZERO, swarm_roster(&["argus"])));
+        let (bin, state, _dir) = swarm_tab(&hive);
         let window = present(&bin, 900);
 
         let poll = start_poll(&state, Duration::from_millis(20));
-        pump_until(|| rosters_asked(&hive) >= 3, 10);
+        pump_until(|| hive.asked() >= 3, 10);
         poll.remove();
 
         assert!(
-            rosters_asked(&hive) >= 3,
+            hive.asked() >= 3,
             "the timer stopped after {} roster request(s)",
-            rosters_asked(&hive)
+            hive.asked()
         );
         dismiss(&window);
     }
@@ -4670,8 +3752,8 @@ mod gtk_tests {
     /// request count.
     #[gtk::test]
     fn the_poll_parks_while_another_tab_is_showing() {
-        let hive = scripted(|_, _| Some((Duration::ZERO, roster_line(&["argus"]))));
-        let (bin, state) = build_tab(hive.cfg());
+        let hive = gateway(|_| (Duration::ZERO, swarm_roster(&["argus"])));
+        let (bin, state, _dir) = swarm_tab(&hive);
 
         let stack = gtk::Stack::new();
         stack.add_named(&bin, Some("agents"));
@@ -4683,7 +3765,7 @@ mod gtk_tests {
         pump();
 
         let poll = start_poll(&state, Duration::from_millis(20));
-        pump_until(|| rosters_asked(&hive) >= 2, 10);
+        pump_until(|| hive.asked() >= 2, 10);
         assert!(
             state.presentation.on.get(),
             "the visible child of the stack must read as presented"
@@ -4698,24 +3780,22 @@ mod gtk_tests {
         // Let a round trip issued just before the switch land, so the count
         // below is a baseline and not a race.
         pump_for(Duration::from_millis(100));
-        let parked_at = rosters_asked(&hive);
+        let parked_at = hive.asked();
         pump_for(Duration::from_millis(500));
         assert_eq!(
-            rosters_asked(&hive),
+            hive.asked(),
             parked_at,
-            "a parked tab must ask the hive nothing over 25 intervals: {:?}",
-            hive.seen()
+            "a parked tab must ask the swarm nothing over 25 intervals"
         );
 
         // …and coming back reconciles immediately rather than waiting out an
         // interval — the tab's data must not be one cadence stale the moment
         // it is looked at.
         stack.set_visible_child_name("agents");
-        pump_until(|| rosters_asked(&hive) > parked_at, 10);
+        pump_until(|| hive.asked() > parked_at, 10);
         assert!(
-            rosters_asked(&hive) > parked_at,
-            "the tab came back and never re-asked: {:?}",
-            hive.seen()
+            hive.asked() > parked_at,
+            "the tab came back and never re-asked"
         );
         poll.remove();
         dismiss(&window);
@@ -4740,15 +3820,20 @@ mod gtk_tests {
     /// suite drives a hive that ever answers with an error (#1147 review,
     /// MEDIUM/coverage N3).
     ///
-    /// `cfg()`'s socket does not exist, so this drives the real failure path
-    /// — a connection refusal — rather than a scripted one.
+    /// The fake `swarmctl` exits 1, so this drives the real failure path - a
+    /// refused token - rather than a scripted one.
     ///
     /// Mutation (run, verified red): leak the slot on any failed round trip
     /// (`if answer.is_ok() { drop(slot); } else { std::mem::forget(slot); }`)
     /// and the second assertion reds — the tab never polls again.
     #[gtk::test]
     fn a_failed_round_trip_releases_the_slot() {
-        let (bin, state) = build_tab(cfg());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (bin, state) = tab(cfg());
+        *state.swarm.env.borrow_mut() = SwarmEnv {
+            bin: fake_swarmctl(dir.path(), "echo 'Error: not logged in' >&2", 1),
+            ca_file: None,
+        };
         let window = present(&bin, 900);
 
         refresh(&state);
@@ -4776,7 +3861,7 @@ mod gtk_tests {
     /// scroller's right edge and the containment assertion reds.
     #[gtk::test]
     fn the_sidebar_rows_are_allocated_inside_their_scroller() {
-        let (bin, state) = build_tab(cfg());
+        let (bin, state) = tab(cfg());
         let window = present(&bin, 360);
         apply(&state, &["argus", "beta", "gamma"]);
         // An allocation is handed out on a frame-clock tick, not by draining
@@ -4815,122 +3900,12 @@ mod gtk_tests {
         dismiss(&window);
     }
 
-    /// **A full Unassigned queue scrolls; it does not push rows past the
-    /// window, and it does not crush the roster** (#1149 N1, this round's
-    /// review HIGH).
-    ///
-    /// The group used to sit in a plain `Box` under the roster scroller with
-    /// no scroller and no cap of its own, so each ~84 px row came out of the
-    /// roster's height until the roster hit its floor, after which the group's
-    /// own rows were allocated **below the window** with no scrollbar to reach
-    /// them — at the control-center's own default size, from about five rows.
-    /// That is N1's own trigger: one agent renamed out of `agents.toml`
-    /// orphans its whole queue at once.
-    ///
-    /// The existing behaviour test cannot see any of this — it asserts
-    /// `unassigned_group.is_visible()` and reads text back out of
-    /// `state.unassigned_rows`, i.e. its own bookkeeping. #851 is the standing
-    /// lesson: `is_visible()` is orthogonal to being on screen, so this
-    /// asserts the **allocation**, against the window.
-    ///
-    /// Three claims, because "inside the window" alone would pass for a group
-    /// squeezed to nothing or one whose rows are simply unreachable:
-    /// the scrolled container is inside the window, the rows past the cap are
-    /// reachable (`upper > page_size`, i.e. there is something to scroll to
-    /// rather than content quietly lost), and the roster still has room for
-    /// more than one agent row.
-    ///
-    /// Mutation (run, verified red): mount `unassigned_group` straight into
-    /// `sidebar_box` again, with no `ScrolledWindow` — the containment
-    /// assertion reds, and in the sharpest possible way: twelve rows' natural
-    /// height cannot be fitted into the sidebar at all, so GTK leaves the
-    /// group **without a usable allocation in the window**, which is why that
-    /// assertion has to fail loudly on a missing bounds rather than treat it
-    /// as "nothing to check".
-    #[gtk::test]
-    fn a_full_unassigned_queue_scrolls_instead_of_leaving_the_window() {
-        let (bin, state) = build_tab(cfg());
-        // The control-center's own default is 760 × 560; 480 is a window an
-        // operator can genuinely have, and the review's measurements were
-        // taken at it.
-        let window = present_sized(&bin, 760, 480);
-        apply(&state, &["argus", "beta", "gamma"]);
-
-        let queue: Vec<Approval> = (1..=12)
-            .map(|id| approval(id, "", ApprovalStatus::Pending))
-            .collect();
-        apply_unassigned(&state, Some(Ok(queue)));
-        pump_until(
-            || {
-                state
-                    .unassigned_rows
-                    .borrow()
-                    .first()
-                    .is_some_and(|r| r.height() > 0)
-            },
-            5,
-        );
-        assert_eq!(state.unassigned_rows.borrow().len(), 12);
-
-        // The container whose extent is what an operator can actually see.
-        // Falling back to the group itself (rather than unwrapping) is what
-        // makes the mutation above red on the geometry rather than on a
-        // missing widget.
-        let container: gtk::Widget = state
-            .unassigned_group
-            .ancestor(gtk::ScrolledWindow::static_type())
-            .unwrap_or_else(|| state.unassigned_group.clone().upcast());
-        let bounds = container.compute_bounds(&window).unwrap_or_else(|| {
-            panic!(
-                "the Unassigned group has no bounds in the window at all — twelve rows could not \
-                 be allocated inside it (the group measures {} px tall)",
-                container.height()
-            )
-        });
-        // The allocation is in pixels and fits an f32 exactly at any size a
-        // window has; the cast is the only way to compare it with a
-        // `graphene::Rect`.
-        #[allow(clippy::cast_precision_loss)]
-        let window_height = window.height() as f32;
-        assert!(
-            bounds.y() >= -0.5 && bounds.y() + bounds.height() <= window_height + 0.5,
-            "the Unassigned group is allocated past the window: {bounds:?} in a window \
-             {window_height} px tall"
-        );
-
-        let scroller: gtk::ScrolledWindow = container
-            .downcast()
-            .expect("the group must live in a scroller of its own");
-        let adjustment = scroller.vadjustment();
-        assert!(
-            adjustment.upper() > adjustment.page_size() + 0.5,
-            "twelve rows must overflow the cap and be reachable by scrolling, not silently \
-             clipped: upper {} page {}",
-            adjustment.upper(),
-            adjustment.page_size()
-        );
-
-        let row_height = state.by_name.borrow()["argus"].row.height();
-        assert!(row_height > 0, "the roster was never allocated");
-        let roster = state
-            .list
-            .ancestor(gtk::ScrolledWindow::static_type())
-            .expect("the sidebar list lives in a scroller");
-        assert!(
-            roster.height() > row_height * 2,
-            "the Unassigned group crushed the roster: {} px left for {} px rows",
-            roster.height(),
-            row_height
-        );
-        dismiss(&window);
-    }
-
     /// The tab draws no window controls of its own: it is mounted inside the
     /// app window's own header bar, and a second live close/minimise cluster
     /// appearing per tab is what `plugins_tab::tab_header_bar` exists to stop.
     #[gtk::test]
     fn the_tab_draws_no_window_controls() {
-        let (bin, _state) = build_tab(cfg());
+        let (bin, _state) = tab(cfg());
         let window = present(&bin, 900);
         assert!(
             !has_window_controls(bin.upcast_ref::<gtk::Widget>()),

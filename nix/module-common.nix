@@ -1624,8 +1624,8 @@ in
             default = null;
             example = "swarm.example.org";
             description = ''
-              The swarm's domain or https:// URL; empty reads the roster from the host socket.
-              Set, the sidebar's roster comes from the swarm's
+              The swarm's domain or https:// URL the roster comes from; empty shows a hint to set it.
+              The sidebar and the Agents tab have no other source. The roster comes from the swarm's
               `GET /api/agents/status` through its gateway, as your own SSO
               login: run `swarmctl --swarm <domain> login` once, and each poll
               then asks `swarmctl token` for a token, so `swarmctl` has to be
@@ -1635,7 +1635,7 @@ in
               it (the variable `swarmctl` reads too). No `hive-admin` membership is needed, and agents on
               other hives show up too. `null` (the default) sets no `swarm`
               key at all, leaving the overlay or the plugin's built-in default
-              (blank, the host socket) to decide.
+              (blank, no swarm) to decide.
             '';
           };
 

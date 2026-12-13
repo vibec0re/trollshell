@@ -92,9 +92,8 @@ use hytte_plugin::proto::{Dir, Node};
 
 use crate::config::AgentsConfig;
 use crate::model::{
-    APPROVAL_BADGE_CLASS, APPROVAL_BADGE_ICON, Agent, AgentName, ExpandedGroups, Group, Hive,
-    PendingApprovals, Status, UPDATE_BADGE_CLASS, UPDATE_BADGE_ICON, agent_url, group,
-    headers_wanted, model_family,
+    Agent, AgentName, ExpandedGroups, Group, Hive, Status, UPDATE_BADGE_CLASS, UPDATE_BADGE_ICON,
+    agent_url, group, headers_wanted, model_family,
 };
 
 /// The card's root node id.
@@ -183,22 +182,6 @@ pub mod ids {
     /// A distinct id rather than [`OPEN`]/[`ROW`] reused: those two open the
     /// companion window (or its browser fallback), this one never does.
     pub const SELECT: &str = "select:";
-    /// The hive dashboard link on the panel — the one link that names no
-    /// agent, so it is a whole id rather than a prefix. Not `OPEN`-prefixed:
-    /// `strip_prefix("open:")` must never match it by accident.
-    pub const OPEN_DASHBOARD: &str = "open-dashboard";
-    /// The pending-approval badge (#947 P3), carrying the **agent name**.
-    ///
-    /// Not the approval id, for [`OPEN`]'s reason and one more: the id the row
-    /// was rendered with may have been resolved on the dashboard in the seconds
-    /// since, and "raise the oldest approval this agent is *now* waiting on" is
-    /// both what the operator means by clicking a badge and the only phrasing
-    /// that cannot address a resolved request.
-    ///
-    /// Its prefix is deliberately not a prefix of any other id here: nothing
-    /// else starts with `approvals`, and `strip_prefix` is how every arm
-    /// routes.
-    pub const APPROVALS: &str = "approvals:";
 }
 
 /// The most agent rows the card will draw.
@@ -515,8 +498,8 @@ fn detail(key: &str, value: &str) -> Node {
 /// # Why there is no disabled variant
 ///
 /// Every caller reaches this inside an `if let Some(url)` over
-/// [`agent_url`] / [`hive_home`], both of which
-/// already fold an absent **and** an all-whitespace value to `None`. A row
+/// [`agent_url`], which already folds an absent **and** an all-whitespace
+/// value to `None`. A row
 /// with no URL therefore does not render at all — which is the whole of "no
 /// dead button": there is no state in which this draws something clickable
 /// that opens nothing. The pre-#1045 behaviour for that case (no row) is
@@ -672,8 +655,8 @@ fn flag_chips(agent: &Agent) -> Vec<Node> {
 /// has the data for one: [`Status::Starting`] / [`Status::Stopping`], read off
 /// the controller's declaration against the hive's report (#1672). The
 /// button then offers the way back - a stop for a start in flight, a start for
-/// a stop in flight. `host.sock` rows carry no declaration, so there the stale
-/// window stays bounded by the poll and harmless in both directions: `Stop` is
+/// a stop in flight. A row that carries no declaration keeps the stale
+/// window bounded by the poll and harmless in both directions: `Stop` is
 /// `graceful: true` (hyperhive's per-agent quiesce) and a second click on
 /// either verb is idempotent.
 fn lifecycle_affordance(agent: &Agent) -> (&'static str, &'static str, &'static str) {
@@ -715,58 +698,10 @@ fn model_chip(agent: &Agent) -> Option<Node> {
     ))
 }
 
-/// The pending-approval badge (#947 P3), or `None` when this agent is waiting
-/// on nothing.
-///
-/// A **button**, unlike the row's other two badges: those report a state the
-/// operator can only fix elsewhere, this one is the way back into a prompt that
-/// timed out or was dismissed — spec §6.5's "clicking it re-raises". That is
-/// also why it carries a count: the badge has to distinguish "one thing is
-/// waiting" from "four are", since answering only raises the oldest and the
-/// operator needs to know more is queued behind it.
-///
-/// One approval draws the glyph alone; more draw the glyph plus the number,
-/// rather than always drawing a `1` that would read as a version or an index.
-fn approval_badge(name: &str, count: usize) -> Option<Node> {
-    if count == 0 {
-        return None;
-    }
-    let hover = if count == 1 {
-        "1 approval waiting — click to answer it".to_owned()
-    } else {
-        format!("{count} approvals waiting — click to answer the oldest")
-    };
-    let id = format!("{}{name}", ids::APPROVALS);
-    let glyph = icon_titled(APPROVAL_BADGE_ICON, hover.clone(), &[]);
-    Some(if count == 1 {
-        button(id, &["flat", "ts-agent-btn", APPROVAL_BADGE_CLASS], glyph)
-    } else {
-        button(
-            id,
-            &["flat", "ts-agent-btn", APPROVAL_BADGE_CLASS],
-            hrow(
-                2,
-                &[],
-                vec![
-                    glyph,
-                    clipped_titled(
-                        count.to_string(),
-                        // Two digits plus the ellipsis budget: a queue past 99
-                        // is a hive problem, not a layout problem.
-                        3,
-                        hover,
-                        &["caption", "numeric"],
-                    ),
-                ],
-            ),
-        )
-    })
-}
-
 /// One agent as a **pill**: two lines, nothing else (Annika, 2026-09-11 —
 /// see the module doc for her mock and for what each removed thing became).
 ///
-/// Line 1: `[runtime icon] [Name] [Model] … [approvals?] [start|stop]`. Line
+/// Line 1: `[runtime icon] [Name] [Model] … [start|stop]`. Line
 /// 2: the state glyph, the update badge if it is set, and the harness's own
 /// status text in full.
 ///
@@ -778,8 +713,8 @@ fn approval_badge(name: &str, count: usize) -> Option<Node> {
 ///
 /// # Buttons inside a button
 ///
-/// The pill's own controls (start/stop, the approvals badge) are
-/// `Node::Button`s **nested inside** the row button, which is deliberate and
+/// The pill's own controls (start/stop) is a
+/// `Node::Button` **nested inside** the row button, which is deliberate and
 /// which GTK resolves the way it has to: each `GtkButton` claims the click
 /// gesture at its own level, and a claim denies the gesture to every controller
 /// further up the propagation chain — so pressing stop stops the agent and
@@ -795,7 +730,7 @@ fn approval_badge(name: &str, count: usize) -> Option<Node> {
 /// *around* a padded box would double it. One element, one padding — and
 /// `flat` is what keeps it from drawing a frame, leaving only the hover
 /// highlight, which is the affordance the row now wants.
-fn agent_row(agent: &Agent, cfg: &AgentsConfig, approvals: usize) -> Node {
+fn agent_row(agent: &Agent, cfg: &AgentsConfig) -> Node {
     let name = agent.name.as_str();
     let status = agent.status();
     let (lifecycle_id, lifecycle_glyph, lifecycle_hover) = lifecycle_affordance(agent);
@@ -814,10 +749,6 @@ fn agent_row(agent: &Agent, cfg: &AgentsConfig, approvals: usize) -> Node {
     ];
     head.extend(model_chip(agent));
     head.push(Node::Spacer);
-    // First of the right-hand group: an approval is the one thing on this row
-    // that is waiting on *the operator*, so it sits where the eye lands before
-    // the lifecycle controls rather than after them.
-    head.extend(approval_badge(name, approvals));
     head.push(icon_button(
         format!("{lifecycle_id}{name}"),
         lifecycle_glyph,
@@ -892,8 +823,7 @@ const OPEN_ALL_ICON: &str = "view-grid-symbolic";
 ///   removal settled for a control nothing could honour.
 ///
 /// The count goes in the hover rather than in a label: the title row is icon
-/// buttons, and "3" beside a grid glyph would read as a badge (which, on this
-/// card, means a pending approval).
+/// buttons, and "3" beside a grid glyph would read as a badge.
 fn open_all_button(hive: &Hive, window_available: bool) -> Option<Node> {
     if !window_available || !hive.any_wants_terminal() {
         return None;
@@ -937,7 +867,6 @@ pub fn card(
     hive: &Hive,
     cfg: &AgentsConfig,
     expanded: &ExpandedGroups,
-    approvals: &PendingApprovals,
     window_available: bool,
 ) -> Node {
     let mut title_row = vec![
@@ -978,7 +907,7 @@ pub fn card(
         Hive::Up { agents } if agents.is_empty() => {
             vec![notice("system-run-symbolic", "no agents", "dim-label")]
         }
-        Hive::Up { agents } => roster(agents, cfg, expanded, approvals),
+        Hive::Up { agents } => roster(agents, cfg, expanded),
     };
 
     Node::Box {
@@ -1000,12 +929,7 @@ pub fn card(
 /// earlier ask (spec §6.3). A header is one collapsible line above a run of
 /// pills and adds nothing per row; with one project it is suppressed entirely
 /// ([`headers_wanted`]), which is the single-hive case.
-fn roster(
-    agents: &[Agent],
-    cfg: &AgentsConfig,
-    expanded: &ExpandedGroups,
-    approvals: &PendingApprovals,
-) -> Vec<Node> {
+fn roster(agents: &[Agent], cfg: &AgentsConfig, expanded: &ExpandedGroups) -> Vec<Node> {
     let groups = group(agents, cfg);
     let headers = headers_wanted(&groups);
     let mut out = Vec::new();
@@ -1027,11 +951,7 @@ fn roster(
                 skipped += 1;
                 continue;
             }
-            rows.push(agent_row(
-                agent,
-                cfg,
-                approvals.count_for(agent.name.as_str()),
-            ));
+            rows.push(agent_row(agent, cfg));
             drawn += 1;
         }
         if headers {
@@ -1115,7 +1035,7 @@ fn group_node(g: &Group<'_>, open: bool, rows: Vec<Node>) -> Node {
 }
 
 /// Everything the panel needs that the model does not carry: the clock, the
-/// socket in use, when the last poll answered, and the negotiated viewport.
+/// swarm in use, when the last poll answered, and the negotiated viewport.
 #[derive(Clone, Copy, Debug)]
 pub struct PanelContext<'a> {
     /// Unix seconds from the host's clock subscription, `0` before the first
@@ -1123,13 +1043,9 @@ pub struct PanelContext<'a> {
     pub now_unix: i64,
     /// When the last poll answered, in unix seconds.
     pub last_poll_unix: Option<i64>,
-    /// The socket path actually in use, from `agents.toml`.
-    pub socket: &'a str,
-    /// The swarm the roster comes from, when `agents.toml` names one. Then the
-    /// socket is never read, so the panel names the swarm in its place.
+    /// The swarm the roster comes from, when `agents.toml` names one; without
+    /// one the panel says to set it.
     pub swarm: Option<&'a str>,
-    /// The hive's `Urls` answer, when one has landed.
-    pub urls: Option<&'a crate::hive::wire::HiveUrls>,
     /// The panel viewport's cap in pixels, or `0` for unbounded — which is both
     /// "no cap wanted" and "this host predates [`Node::Scrolled`]". The
     /// negotiation happens once, in `plugin.rs`.
@@ -1162,15 +1078,14 @@ pub fn parse_set_at(raw: &str) -> Option<i64> {
         .map(|dt| dt.timestamp())
 }
 
-/// The hive-level section every panel carries: reachability, the socket in
+/// The hive-level section every panel carries: reachability, the swarm in
 /// use, and the last poll's age (spec §6.4).
 fn hive_section(hive: &Hive, ctx: PanelContext<'_>) -> Node {
     let reachability = match hive {
         Hive::Connecting => "connecting…".to_owned(),
         Hive::Unreachable { reason } => format!("unreachable — {reason}"),
         // A swarm refusal can be "could not run swarmctl": nothing was reached.
-        Hive::Error { reason } if ctx.swarm.is_some() => format!("refused — {reason}"),
-        Hive::Error { reason } => format!("reachable, but refused — {reason}"),
+        Hive::Error { reason } => format!("refused — {reason}"),
         Hive::Incompatible(m) => {
             format!(
                 "refused — hive protocol v{}, plugin speaks v{}",
@@ -1184,26 +1099,15 @@ fn hive_section(hive: &Hive, ctx: PanelContext<'_>) -> Node {
         Some(_) => "just now".to_owned(),
         None => "never".to_owned(),
     };
-    // Reachability, not links: the dashboard root lives in the `links` group,
-    // once — an agent's page and the hive overview both used to emit it, which
-    // put two `dashboard` rows on the same panel.
     let rows = vec![
         detail("state", &reachability),
         match ctx.swarm {
             Some(swarm) => detail("swarm", swarm),
-            None => detail("socket", ctx.socket),
+            None => detail("swarm", crate::poll::NO_SWARM),
         },
         detail("last poll", &last_poll),
     ];
     section("hive", list(false, &["ts-agents-panel-list"], rows))
-}
-
-/// The hive's dashboard root, when it has one.
-fn hive_home(ctx: PanelContext<'_>) -> Option<&str> {
-    ctx.urls
-        .and_then(|u| u.home.as_deref())
-        .map(str::trim)
-        .filter(|h| !h.is_empty())
 }
 
 /// One agent as a single line in the panel's full roster.
@@ -1337,9 +1241,7 @@ fn agent_page(agent: &Agent, cfg: &AgentsConfig, _ctx: PanelContext<'_>) -> Vec<
     // The one link that survived the trim. Annika dropped "agent page" from
     // the *card*; this is the surface it moved to, and with the row click
     // going to #950's `WebView` it is the "open it in the browser instead"
-    // fallback rather than the only way to reach the page. The hive-level
-    // `dashboard` link is not here — it belongs to the overview, which is
-    // where `panel` now emits it, once.
+    // fallback rather than the only way to reach the page.
     if let Some(url) = agent_url(agent) {
         out.push(section(
             "links",
@@ -1420,28 +1322,6 @@ pub fn panel(
 
     children.push(hive_section(hive, ctx));
 
-    // The hive's dashboard root, and the **only** place it is emitted since the
-    // agent page was trimmed to the agent's own link (Annika, 2026-09-11). It
-    // is hive-level, so the hive overview is where it belongs; it was already
-    // gated on `shown.is_none()` to stop the two pages rendering it twice, and
-    // that gate is now the whole rule rather than half of it.
-    //
-    // It is a `link_detail`, not a `detail`: this row was left a plain,
-    // unclickable label when #1045 turned the agent page's copy into a button,
-    // which is the same dead-URL complaint one surface over.
-    if shown.is_none()
-        && let Some(home) = hive_home(ctx)
-    {
-        children.push(section(
-            "links",
-            list(
-                false,
-                &["ts-agents-panel-list"],
-                vec![link_detail(ids::OPEN_DASHBOARD, "dashboard", home)],
-            ),
-        ));
-    }
-
     if shown.is_none() {
         let agents = hive.agents();
         if !agents.is_empty() {
@@ -1488,8 +1368,7 @@ mod tests {
     use super::{MAX_ROWS, PANEL_MAX_ROWS, PANEL_VIEWPORT_PX, age, ids, parse_set_at};
     use crate::config::AgentsConfig;
     use crate::hive::wire::AgentStatusRow;
-    use crate::hive::wire::{Approval, ApprovalKind, ApprovalStatus};
-    use crate::model::{Agent, AgentName, ExpandedGroups, Hive, PendingApprovals};
+    use crate::model::{Agent, AgentName, ExpandedGroups, Hive};
     use hytte_plugin::proto::Node;
 
     fn agent(name: &str, row: AgentStatusRow) -> Agent {
@@ -1539,12 +1418,6 @@ mod tests {
         )
     }
 
-    /// An empty approval queue — what every pre-#947-P3 assertion here
-    /// describes, named so a badge appearing in one of them is a visible diff.
-    fn no_approvals() -> PendingApprovals {
-        PendingApprovals::default()
-    }
-
     /// A card on a desktop that **has** the companion window installed — the
     /// normal deployment (nix installs the two together), and the one where
     /// every control the card can draw is drawable. `card_without_window`
@@ -1554,7 +1427,6 @@ mod tests {
             &Hive::Up { agents },
             &AgentsConfig::default(),
             &ExpandedGroups::new(),
-            &no_approvals(),
             true,
         )
     }
@@ -1565,7 +1437,6 @@ mod tests {
             &Hive::Up { agents },
             &AgentsConfig::default(),
             &ExpandedGroups::new(),
-            &no_approvals(),
             false,
         )
     }
@@ -1736,7 +1607,6 @@ mod tests {
             },
             &AgentsConfig::default(),
             &ExpandedGroups::new(),
-            &no_approvals(),
             true,
         );
         assert!(!button_ids(&no_hive).contains(&super::OPEN_ALL_ID.to_owned()));
@@ -2087,7 +1957,7 @@ mod tests {
         };
 
         for tree in [
-            super::card(&hive, &cfg, &ExpandedGroups::new(), &no_approvals(), true),
+            super::card(&hive, &cfg, &ExpandedGroups::new(), true),
             super::panel(&hive, &cfg, None, ctx()),
         ] {
             let name = find_text(&tree, "choom").expect("the label renders");
@@ -2105,7 +1975,6 @@ mod tests {
             },
             &AgentsConfig::default(),
             &ExpandedGroups::new(),
-            &no_approvals(),
             true,
         );
         assert_eq!(
@@ -2272,7 +2141,7 @@ mod tests {
         let surfaces = [
             (
                 "card",
-                super::card(&hive, &cfg, &ExpandedGroups::new(), &no_approvals(), true),
+                super::card(&hive, &cfg, &ExpandedGroups::new(), true),
             ),
             (
                 "panel/agent",
@@ -2367,7 +2236,6 @@ mod tests {
             },
             &cfg,
             &ExpandedGroups::new(),
-            &no_approvals(),
             true,
         );
 
@@ -2388,61 +2256,6 @@ mod tests {
             }
         });
         assert_eq!(expanders, 2, "two projects, two expanders");
-    }
-
-    /// The hive's dashboard root is **hive-level**, so it belongs to the hive
-    /// overview and to nothing else: once there, never on an agent's page.
-    ///
-    /// It used to be emitted from both, which put two `dashboard` rows on one
-    /// panel; the fix was a gate, and the pill round turned the gate into the
-    /// whole rule by trimming the agent page's links to the agent's own.
-    ///
-    /// It is also a **button**, not a label: it was left a plain string when
-    /// #1045 turned the agent page's copy into one, which is the same dead-URL
-    /// complaint one surface over.
-    ///
-    /// Falsification: emit it from `agent_page` as well and the second case
-    /// reds; drop the `shown.is_none()` links branch in `panel` and the first
-    /// does; put `detail` back in place of `link_detail` and the button
-    /// assertion does.
-    #[test]
-    fn the_dashboard_link_is_a_button_on_the_overview_and_nowhere_else() {
-        let urls = crate::hive::wire::HiveUrls {
-            domain: Some("hive.local".to_owned()),
-            home: Some("https://hive.local/".to_owned()),
-            forge: None,
-        };
-        let hive = Hive::Up {
-            agents: vec![running("argus", "idle")],
-        };
-        let cfg = AgentsConfig::default();
-        let with_urls = super::PanelContext {
-            urls: Some(&urls),
-            ..ctx()
-        };
-        let name = AgentName::parse("argus").expect("legal");
-
-        let overview = super::panel(&hive, &cfg, None, with_urls);
-        assert_eq!(
-            texts(&overview)
-                .iter()
-                .filter(|t| *t == "dashboard")
-                .count(),
-            1,
-            "the overview carries it once"
-        );
-        assert!(
-            button_ids(&overview).contains(&super::ids::OPEN_DASHBOARD.to_owned()),
-            "…and it opens: {:?}",
-            button_ids(&overview)
-        );
-
-        let page = super::panel(&hive, &cfg, Some(&name), with_urls);
-        assert_eq!(
-            texts(&page).iter().filter(|t| *t == "dashboard").count(),
-            0,
-            "an agent's page carries the agent's link, not the hive's"
-        );
     }
 
     /// The panel bounds itself, because the plugin drawer child has no scroller
@@ -2503,12 +2316,8 @@ mod tests {
             assert!(prefix.ends_with(':'), "{prefix}");
         }
         // The whole-id buttons are not prefixes and must not look like one, or
-        // `strip_prefix` would match them against an agent name. The dashboard
-        // link is the one that would actually collide: it is the only whole id
-        // that starts with a prefix's own word (`open`), and dropping its dash
-        // for a colon would make `strip_prefix(ids::OPEN)` hand the reducer
-        // `"dashboard"` as an agent name.
-        for id in [super::BACK_ID, super::OVERVIEW_ID, ids::OPEN_DASHBOARD] {
+        // `strip_prefix` would match them against an agent name.
+        for id in [super::BACK_ID, super::OVERVIEW_ID] {
             assert!(!id.contains(':'), "{id}");
             assert!(
                 id.strip_prefix(ids::OPEN).is_none(),
@@ -2532,7 +2341,6 @@ mod tests {
             ids::OPEN,
             ids::ROW,
             ids::SELECT,
-            ids::APPROVALS,
         ];
         for (i, a) in prefixes.iter().enumerate() {
             for (j, b) in prefixes.iter().enumerate() {
@@ -2544,11 +2352,11 @@ mod tests {
         }
     }
 
-    /// In swarm mode `host.sock` is never read, so the panel names the swarm
-    /// instead of the socket, and a refusal does not claim the swarm was reached
-    /// ("could not run swarmctl" reached nothing).
+    /// The panel names the swarm the roster comes from, and a refusal does not
+    /// claim the swarm was reached ("could not run swarmctl" reached nothing).
+    /// With no swarm configured it says to set one.
     #[test]
-    fn the_panel_names_the_swarm_not_the_socket_in_swarm_mode() {
+    fn the_panel_names_the_swarm_or_says_to_set_one() {
         let cfg = AgentsConfig::default();
         let hive = Hive::Error {
             reason: "could not run swarmctl: No such file or directory".to_owned(),
@@ -2559,7 +2367,6 @@ mod tests {
         };
         let swarm = texts(&super::panel(&hive, &cfg, None, swarm_ctx));
         assert!(swarm.iter().any(|t| t == "swarm.example"), "{swarm:?}");
-        assert!(!swarm.iter().any(|t| t.contains("host.sock")), "{swarm:?}");
         assert!(
             swarm
                 .iter()
@@ -2568,16 +2375,10 @@ mod tests {
         );
         assert!(!swarm.iter().any(|t| t.contains("reachable")), "{swarm:?}");
 
-        let socket = texts(&super::panel(&hive, &cfg, None, ctx()));
+        let unset = texts(&super::panel(&hive, &cfg, None, ctx()));
         assert!(
-            socket.iter().any(|t| t == "/run/hive/host.sock"),
-            "{socket:?}"
-        );
-        assert!(
-            socket
-                .iter()
-                .any(|t| t.starts_with("reachable, but refused")),
-            "{socket:?}"
+            unset.iter().any(|t| t == "set `swarm` in `agents.toml`"),
+            "{unset:?}"
         );
     }
 
@@ -2587,9 +2388,7 @@ mod tests {
         super::PanelContext {
             now_unix: 1_788_785_100,
             last_poll_unix: Some(1_788_785_040),
-            socket: "/run/hive/host.sock",
             swarm: None,
-            urls: None,
             viewport_px: PANEL_VIEWPORT_PX,
         }
     }
@@ -2600,104 +2399,6 @@ mod tests {
         max_width_chars: Option<i32>,
         tooltip: Option<String>,
         classes: Vec<String>,
-    }
-
-    // ── #947 P3: the approval badge ──────────────────────────────────────────
-
-    fn approval(id: i64, agent: &str) -> Approval {
-        Approval {
-            id,
-            agent: agent.to_owned(),
-            kind: ApprovalKind::MergeConfigPr,
-            requested_at: "2026-09-12T09:00:00Z".to_owned(),
-            status: ApprovalStatus::Pending,
-            description: None,
-        }
-    }
-
-    fn card_with(agents: Vec<Agent>, queue: Vec<Approval>) -> Node {
-        super::card(
-            &Hive::Up { agents },
-            &AgentsConfig::default(),
-            &ExpandedGroups::new(),
-            &PendingApprovals::new(queue),
-            true,
-        )
-    }
-
-    /// An agent waiting on nothing wears no badge — the property that keeps the
-    /// quiet card exactly what P1 shipped.
-    ///
-    /// Falsification: render the badge unconditionally (drop
-    /// `approval_badge`'s `count == 0` guard) and the id appears here.
-    #[test]
-    fn an_agent_with_no_approvals_has_no_badge() {
-        let tree = card_with(vec![running("argus", "idle")], Vec::new());
-        assert!(
-            !button_ids(&tree)
-                .iter()
-                .any(|id| id.starts_with(ids::APPROVALS)),
-            "{:?}",
-            button_ids(&tree)
-        );
-    }
-
-    /// The badge names its **agent**, sits before the lifecycle button, and
-    /// says how many are waiting — one in the hover, more in the hover *and* a
-    /// visible count.
-    #[test]
-    fn the_badge_counts_and_precedes_the_lifecycle_button() {
-        let one = card_with(vec![running("argus", "idle")], vec![approval(1, "argus")]);
-        let ids = button_ids(&one);
-        let badge = ids
-            .iter()
-            .position(|id| id == "approvals:argus")
-            .expect("a badge");
-        let stop = ids
-            .iter()
-            .position(|id| id == "stop:argus")
-            .expect("the lifecycle button");
-        assert!(badge < stop, "{ids:?}");
-        // One approval draws no number — just the glyph and its hover.
-        assert!(find_text(&one, "1").is_none());
-
-        let many = card_with(
-            vec![running("argus", "idle")],
-            vec![
-                approval(1, "argus"),
-                approval(2, "argus"),
-                approval(3, "argus"),
-            ],
-        );
-        let count = find_text(&many, "3").expect("the count renders");
-        assert_eq!(
-            count.tooltip.as_deref(),
-            Some("3 approvals waiting — click to answer the oldest")
-        );
-    }
-
-    /// A badge counts only its **own** agent's approvals — the bug a
-    /// `queue.len()` would have shipped on a hive where one agent is noisy.
-    ///
-    /// Falsification: make `count_for` ignore the name and the second
-    /// assertion goes red.
-    #[test]
-    fn a_badge_counts_only_its_own_agents_approvals() {
-        let tree = card_with(
-            vec![running("argus", "idle"), running("bosun", "idle")],
-            vec![
-                approval(1, "argus"),
-                approval(2, "argus"),
-                approval(3, "bosun"),
-            ],
-        );
-        let ids = button_ids(&tree);
-        assert!(ids.contains(&"approvals:argus".to_owned()), "{ids:?}");
-        assert!(ids.contains(&"approvals:bosun".to_owned()), "{ids:?}");
-        // argus wears a "2"; bosun wears no number at all (its single approval
-        // draws the glyph alone), so a stray "3" would mean the count leaked.
-        assert!(find_text(&tree, "2").is_some());
-        assert!(find_text(&tree, "3").is_none());
     }
 
     /// Walk every node in `node`, applying `f` to each.

@@ -721,9 +721,8 @@ unit=<the unit above> slice=trollshell-launch.slice` — distinct from the
 Everything here needs a **hive on the laptop** — i.e. #949's
 `services.hyperhive.deploy.singleHostSwarm` deployed — plus the desktop user in
 `services.hyperhive.adminUsers`. Nothing in CI can reach any of it: P1 is
-tested end to end against a fake `host.sock`
-(`crates/hytte-plugin-agents/tests/fake_socket.rs`), which proves the wire and
-the reducer but cannot prove the hive agrees.
+tested against the reducer and render-tree goldens, which prove the model but
+cannot prove the swarm agrees. (The `host.sock` path itself is gone: #1466.)
 
 - [ ] **(#947 P1)** The card is framed and the rows have room. Enable the
       plugin

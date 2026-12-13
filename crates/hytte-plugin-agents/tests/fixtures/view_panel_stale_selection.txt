@@ -148,7 +148,7 @@ Box {
                                         children: [
                                             Label {
                                                 id: None,
-                                                text: "socket",
+                                                text: "swarm",
                                                 classes: [
                                                     "dim-label",
                                                     "caption",
@@ -158,7 +158,7 @@ Box {
                                             Spacer,
                                             Text {
                                                 id: None,
-                                                text: "/run/hive/host.sock",
+                                                text: "swarm.example",
                                                 max_width_chars: Some(
                                                     28,
                                                 ),
@@ -168,7 +168,7 @@ Box {
                                                     "numeric",
                                                 ],
                                                 tooltip: Some(
-                                                    "/run/hive/host.sock",
+                                                    "swarm.example",
                                                 ),
                                             },
                                         ],
@@ -205,79 +205,6 @@ Box {
                                                 tooltip: Some(
                                                     "1m ago",
                                                 ),
-                                            },
-                                        ],
-                                        tooltip: None,
-                                    },
-                                ],
-                            },
-                        ],
-                        tooltip: None,
-                    },
-                    Box {
-                        id: None,
-                        dir: Vertical,
-                        spacing: 4,
-                        scroll: false,
-                        classes: [
-                            "ts-agents-section",
-                        ],
-                        children: [
-                            Label {
-                                id: None,
-                                text: "links",
-                                classes: [
-                                    "heading",
-                                ],
-                                tooltip: None,
-                            },
-                            ListBox {
-                                id: None,
-                                classes: [
-                                    "boxed-list",
-                                    "ts-agents-panel-list",
-                                ],
-                                dense: false,
-                                children: [
-                                    Row {
-                                        id: None,
-                                        classes: [
-                                            "ts-agent-detail",
-                                        ],
-                                        spacing: 6,
-                                        children: [
-                                            Label {
-                                                id: None,
-                                                text: "dashboard",
-                                                classes: [
-                                                    "dim-label",
-                                                    "caption",
-                                                ],
-                                                tooltip: None,
-                                            },
-                                            Spacer,
-                                            Button {
-                                                id: "open-dashboard",
-                                                classes: [
-                                                    "flat",
-                                                    "link",
-                                                    "ts-agent-link",
-                                                ],
-                                                child: Text {
-                                                    id: None,
-                                                    text: "https://hive.local/",
-                                                    max_width_chars: Some(
-                                                        28,
-                                                    ),
-                                                    ellipsize: true,
-                                                    classes: [
-                                                        "caption",
-                                                        "numeric",
-                                                    ],
-                                                    tooltip: Some(
-                                                        "open https://hive.local/",
-                                                    ),
-                                                },
                                             },
                                         ],
                                         tooltip: None,

@@ -1408,7 +1408,7 @@ View {
                                             children: [
                                                 Label {
                                                     id: None,
-                                                    text: "socket",
+                                                    text: "swarm",
                                                     classes: [
                                                         "dim-label",
                                                         "caption",
@@ -1418,7 +1418,7 @@ View {
                                                 Spacer,
                                                 Text {
                                                     id: None,
-                                                    text: "/run/hyperhive/host.sock",
+                                                    text: "set `swarm` in `agents.toml`",
                                                     max_width_chars: Some(
                                                         28,
                                                     ),
@@ -1428,7 +1428,7 @@ View {
                                                         "numeric",
                                                     ],
                                                     tooltip: Some(
-                                                        "/run/hyperhive/host.sock",
+                                                        "set `swarm` in `agents.toml`",
                                                     ),
                                                 },
                                             ],

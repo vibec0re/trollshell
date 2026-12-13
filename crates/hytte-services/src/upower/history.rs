@@ -1074,7 +1074,7 @@ mod tests {
                 &[fetched_live("/bat0", Some(charge), Some(vec![]), 83.0)],
                 w,
             );
-            assert_eq!(history.span, HISTORY_WINDOW, "caption must read 24 h");
+            assert_eq!(history.span, super::HISTORY_WINDOW, "caption must read 24 h");
             assert_eq!(history.batteries[0].charge, vec![83.0; 96]);
             assert_eq!(history.batteries[0].rate, vec![0.0; 96]);
         }
@@ -1102,7 +1102,7 @@ mod tests {
             )],
             w,
         );
-        assert_eq!(seeded.span, HISTORY_WINDOW);
+        assert_eq!(seeded.span, super::HISTORY_WINDOW);
         assert_eq!(seeded.batteries[0].charge, vec![100.0; 96]);
 
         let fresh = assemble(

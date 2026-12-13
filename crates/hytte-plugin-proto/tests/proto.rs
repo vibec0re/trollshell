@@ -2078,7 +2078,10 @@ fn datasource_capabilities_and_provides_are_additive() {
     // A non-provider's `provides` is empty and skipped on the wire → byte-identical
     // to a pre-#509 manifest that never had the field.
     let plain = sample_manifest();
-    assert_eq!(plain.provides, [] as [hytte_plugin_proto::ProvidedDatasource; 0]);
+    assert_eq!(
+        plain.provides,
+        [] as [hytte_plugin_proto::ProvidedDatasource; 0]
+    );
     assert!(
         !contains(&encode_body(&plain), b"provides"),
         "an empty `provides` is skipped on the wire",

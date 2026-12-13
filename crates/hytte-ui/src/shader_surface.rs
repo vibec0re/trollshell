@@ -1304,7 +1304,9 @@ mod imp {
                 // actually happens.
                 let floats: Vec<f32> = state
                     .data
-                    .as_chunks::<4>().0.iter()
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                     .collect();
                 data.upload_f32(gl, &floats);

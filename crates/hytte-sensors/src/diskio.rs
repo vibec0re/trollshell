@@ -230,7 +230,10 @@ mod tests {
     fn parse_short_line_skipped_without_panic() {
         // Fewer than 10 fields (truncated line) must be skipped, not panic.
         let text = "   8       0 sda 50 0 1000";
-        assert_eq!(parse_diskstats(text), [] as [(std::string::String, u64, u64); 0]);
+        assert_eq!(
+            parse_diskstats(text),
+            [] as [(std::string::String, u64, u64); 0]
+        );
     }
 
     #[test]

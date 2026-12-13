@@ -249,7 +249,14 @@ mod tests {
     fn fill_and_lines_paint_expected_pixels() {
         let mut f = Frame::new(5, 5);
         f.fill(BLUE);
-        assert!(f.data().as_chunks::<4>().0.iter().copied().all(|px| px == BLUE));
+        assert!(
+            f.data()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .all(|px| px == BLUE)
+        );
         f.hline(4, 0, 2, RED); // reversed ends still draw
         assert!((0..5).all(|x| f.get(x, 2) == Some(RED)));
         f.vline(1, 3, 1, RED);

@@ -1253,7 +1253,8 @@ mod tests {
             Hive::Unreachable {
                 reason: "x".to_owned()
             }
-            .agents(), []
+            .agents(),
+            []
         );
     }
 }

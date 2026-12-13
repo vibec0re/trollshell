@@ -235,7 +235,11 @@ mod tests {
     fn uncovered_chars_fall_back_to_the_box() {
         let (_, _, data) = pixels("💕");
         assert!(
-            data.as_chunks::<4>().0.iter().copied().any(|px| px == NOTDEF),
+            data.as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .any(|px| px == NOTDEF),
             "the notdef box draws in the dim violet"
         );
     }

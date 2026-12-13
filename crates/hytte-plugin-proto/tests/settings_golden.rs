@@ -445,7 +445,10 @@ fn a_pre_settings_plugin_decodes_to_an_empty_list() {
         mount: Mount::SidebarTop,
     });
     let decoded: Manifest = decode_body(&body).expect("decode");
-    assert_eq!(decoded.settings, [] as [hytte_plugin_proto::manifest::Setting; 0]);
+    assert_eq!(
+        decoded.settings,
+        [] as [hytte_plugin_proto::manifest::Setting; 0]
+    );
 }
 
 #[test]

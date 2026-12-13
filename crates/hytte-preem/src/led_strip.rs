@@ -582,7 +582,13 @@ mod tests {
         fn lit_pixels(level: f32) -> usize {
             let bg = DisplayStyle::Oled.palette().bg;
             let f = LedStrip::new(DisplayStyle::Oled).render(level, 0.0);
-            f.data().as_chunks::<4>().0.iter().copied().filter(|px| *px != bg).count()
+            f.data()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .filter(|px| *px != bg)
+                .count()
         }
         // OLED has no ghost, so background pixels are only the unlit field —
         // lit pixels grow strictly with the level.
@@ -599,7 +605,15 @@ mod tests {
         let with_dot = LedStrip::new(DisplayStyle::Oled).render(0.2, 0.9);
         assert_ne!(no_dot, with_dot, "a floating peak dot changes the render");
         let bg = DisplayStyle::Oled.palette().bg;
-        let lit = |f: &Frame| f.data().as_chunks::<4>().0.iter().copied().filter(|px| *px != bg).count();
+        let lit = |f: &Frame| {
+            f.data()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .filter(|px| *px != bg)
+                .count()
+        };
         assert!(lit(&with_dot) > lit(&no_dot), "the dot lights extra pixels");
     }
 

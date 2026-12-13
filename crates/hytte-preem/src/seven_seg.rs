@@ -490,13 +490,23 @@ mod tests {
             let f = seven_seg(" ", style);
             let bg = style.palette().bg;
             assert!(
-                f.data().as_chunks::<4>().0.iter().copied().any(|px| px != bg),
+                f.data()
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
+                    .any(|px| px != bg),
                 "{style:?} paints ghost segments behind an unlit cell"
             );
         }
         let oled = seven_seg(" ", DisplayStyle::Oled);
         assert!(
-            oled.data().as_chunks::<4>().0.iter().copied().all(|px| px == [0, 0, 0, 0xff]),
+            oled.data()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .all(|px| px == [0, 0, 0, 0xff]),
             "an unlit OLED cell is true black"
         );
     }

@@ -3798,7 +3798,10 @@ mod gtk_tests {
             Some(&widget),
             "1 → 0, in place"
         );
-        assert_eq!(root_graph(&rec).series_for_test(), [] as [std::vec::Vec<f64>; 0]);
+        assert_eq!(
+            root_graph(&rec).series_for_test(),
+            [] as [std::vec::Vec<f64>; 0]
+        );
     }
 
     /// **A warm graph moves at a constant shape** — the same series count and

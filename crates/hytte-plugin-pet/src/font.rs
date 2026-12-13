@@ -201,7 +201,11 @@ mod tests {
         let (_, _, data) = pixels("💕");
         assert!(!data.is_empty());
         assert!(
-            data.as_chunks::<4>().0.iter().copied().any(|px| px == NOTDEF),
+            data.as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .any(|px| px == NOTDEF),
             "the notdef box draws in the dim lilac"
         );
     }

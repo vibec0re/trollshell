@@ -1094,7 +1094,12 @@ async fn w6_wait_cleared(watcher: &Watcher) -> Result<(), String> {
         }
     })
     .await
-    .map_err(|_| format!("{:?}", (watcher.station.get_cloned(), watcher.adapter.get_cloned())))
+    .map_err(|_| {
+        format!(
+            "{:?}",
+            (watcher.station.get_cloned(), watcher.adapter.get_cloned())
+        )
+    })
 }
 
 /// iwd leaves inside the hole that ends a pass, so no pump reads its

@@ -1029,7 +1029,9 @@ mod tests {
         let glow = |levels: &[f32]| -> u64 {
             m.render(levels)
                 .data()
-                .as_chunks::<4>().0.iter()
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .map(|px| u64::from(px[0]) + u64::from(px[1]) + u64::from(px[2]))
                 .sum()
         };

@@ -70,7 +70,10 @@ mod tests {
         assert_eq!(f.data().len(), f.width() * f.height() * 4);
         assert_eq!((f.width(), f.height()), (SCOPE_W, SCOPE_H));
         assert!(f.width() <= 296, "fits the ~296 px sidebar card");
-        assert!(f.data().as_chunks::<4>().0.iter().all(|px| px[3] == 0xff), "opaque");
+        assert!(
+            f.data().as_chunks::<4>().0.iter().all(|px| px[3] == 0xff),
+            "opaque"
+        );
     }
 
     /// A loud band paints a taller bar than silence; extreme inputs never panic.

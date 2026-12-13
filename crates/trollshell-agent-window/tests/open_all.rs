@@ -73,7 +73,10 @@ async fn an_empty_roster_is_an_answer_and_not_a_failure() {
     let hive = FakeHive::script(&[r#"{"version":1,"ok":true,"agent_statuses":[]}"#]);
     let rows = roster_from(hive.path()).await.expect("the fake answers");
     assert_eq!(rows, [] as [hytte_plugin_agents::hive::AgentStatusRow; 0]);
-    assert_eq!(running_agents(&rows), [] as [hytte_plugin_agents::model::AgentName; 0]);
+    assert_eq!(
+        running_agents(&rows),
+        [] as [hytte_plugin_agents::model::AgentName; 0]
+    );
 }
 
 /// A hive that is not there is an error with the operator's own fix in it —

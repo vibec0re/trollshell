@@ -366,6 +366,14 @@ impl Page {
         matches!(self, Self::Media)
     }
 
+    /// Pages that draw `upower`'s battery history (#1662): the Power page's
+    /// charge and discharge graphs, its only consumer. Used to gate the
+    /// history poll, so `UPower`'s `GetHistory` is read only while someone can
+    /// see the graphs.
+    fn uses_battery_history(self) -> bool {
+        matches!(self, Self::Power)
+    }
+
     /// Every drawer page. The single source for reverse lookups
     /// ([`Page::from_stack_name`]); the string mapping still lives only in
     /// [`Page::stack_name`], so a page's token is defined in exactly one place.
@@ -555,9 +563,9 @@ struct TriggerAnchor {
 }
 
 /// Identifies one global "is a matching drawer page visible on any monitor"
-/// gate. Add a variant + arm in [`GateId::matches`] to gate another poller;
-/// [`recompute_gates`] and the three named signal accessors below stay
-/// one-line each.
+/// gate. Add a variant, an arm in [`GateId::matches`] and an entry in
+/// [`GateId::ALL`] to gate another poller; [`recompute_gates`] and the named
+/// signal accessors below stay one-line each.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum GateId {
     /// [`Page::uses_netconn`] (Connections / Network) — gates the netconn
@@ -569,14 +577,21 @@ enum GateId {
     /// [`Page::uses_mpris_position`] (Media) — gates the mpris per-player
     /// `Position` pollers (#228).
     Media,
+    /// [`Page::uses_battery_history`] (Power) — gates `upower`'s history poll
+    /// (#1662).
+    Power,
 }
 
 impl GateId {
+    /// Every gate, for [`recompute_gates`] to set.
+    const ALL: [Self; 4] = [Self::Netconn, Self::Stats, Self::Media, Self::Power];
+
     fn matches(self, page: Page) -> bool {
         match self {
             GateId::Netconn => page.uses_netconn(),
             GateId::Stats => page.uses_app_usage(),
             GateId::Media => page.uses_mpris_position(),
+            GateId::Power => page.uses_battery_history(),
         }
     }
 }
@@ -640,7 +655,7 @@ fn recompute_gates() {
         .filter_map(|c| c.as_ref().and_then(Active::builtin))
         .collect();
     GATES.with(|gates| {
-        for id in [GateId::Netconn, GateId::Stats, GateId::Media] {
+        for id in GateId::ALL {
             gates.set(id, pages.iter().copied().any(|p| id.matches(p)));
         }
     });
@@ -694,6 +709,14 @@ pub fn stats_visible_signal() -> impl Signal<Item = bool> + 'static {
 /// pollers park when that panel is hidden (#228).
 pub fn media_visible_signal() -> impl Signal<Item = bool> + 'static {
     GATES.with(|gates| gates.mutable(GateId::Media)).signal()
+}
+
+/// Signal that emits `true` while the Power drawer page
+/// (`Page::uses_battery_history`) is visible on any monitor. Wired in
+/// `main.rs` to `upower::set_history_active` so `UPower`'s battery history is
+/// read only while its graphs are on screen (#1662).
+pub fn power_visible_signal() -> impl Signal<Item = bool> + 'static {
+    GATES.with(|gates| gates.mutable(GateId::Power)).signal()
 }
 
 fn drawer_page_state(key: &str) -> Mutable<Option<Page>> {
@@ -2498,6 +2521,27 @@ mod tests {
     use std::sync::Arc;
     use std::task::{Context, Poll, Wake, Waker};
 
+    /// The battery-history gate (#1662) opens for the Power page and no other,
+    /// and `recompute_gates` sets it: it is in [`super::GateId::ALL`].
+    ///
+    /// **Falsified** by widening `uses_battery_history` (say, to `PowerMenu`)
+    /// or by dropping `Power` from `GateId::ALL`.
+    #[test]
+    fn the_battery_history_gate_is_the_power_page() {
+        use super::GateId;
+        for page in Page::ALL {
+            assert_eq!(
+                GateId::Power.matches(page),
+                page == Page::Power,
+                "{page:?} and the battery-history gate"
+            );
+        }
+        assert!(
+            GateId::ALL.contains(&GateId::Power),
+            "recompute_gates never sets a gate missing from GateId::ALL"
+        );
+    }
+
     // These are pure-logic guards for the lazy drawer-page registry (#231).
     // The two properties that _cannot_ be regressed silently are covered by the
     // compiler, not a test:
@@ -3527,6 +3571,56 @@ mod gtk_tests {
         // shared by every `#[gtk::test]` in this binary (they all run on one
         // thread) — leaving this key behind would leak into whichever test
         // runs next.
+        PANELS.with(|panels| {
+            panels.borrow_mut().remove(&key);
+        });
+        recompute_gates();
+    }
+
+    /// The battery-history poll's gate (#1662) follows the Power page through
+    /// the drawer's own transitions: opened by a chip click it is on, and a
+    /// swap to another page in the open drawer turns it off again, before any
+    /// retract. Stand-in children under both pages' stack names, as in the
+    /// Workspaces tests above, since the real Power page `.expect()`s the
+    /// `upower` service.
+    ///
+    /// **Falsified** by dropping `GateId::Power` from `GateId::ALL` (the first
+    /// assertion reds) and by widening `uses_battery_history` to every page
+    /// (the second does).
+    #[gtk::test]
+    fn the_power_page_opens_the_battery_history_gate() {
+        let gate = || {
+            super::GATES
+                .with(|gates| gates.mutable(super::GateId::Power))
+                .get()
+        };
+        let monitor = test_monitor();
+        let key = monitor_key(&monitor);
+        let panel = harness_panel(&monitor);
+        for page in [Page::Power, Page::Audio] {
+            panel.stack.add_named(
+                &gtk::Box::new(gtk::Orientation::Vertical, 0),
+                Some(page.stack_name()),
+            );
+        }
+        PANELS.with(|panels| {
+            panels.borrow_mut().insert(key.clone(), panel.clone());
+        });
+        recompute_gates();
+        assert!(!gate(), "no drawer shows the Power page yet");
+
+        let trigger = gtk::Button::new();
+        toggle(&monitor, Page::Power, &trigger);
+        assert_eq!(*panel.current.borrow(), Some(Active::Builtin(Page::Power)));
+        assert!(gate(), "the open Power page reads the battery history");
+
+        toggle(&monitor, Page::Audio, &trigger);
+        assert_eq!(*panel.current.borrow(), Some(Active::Builtin(Page::Audio)));
+        assert!(!gate(), "a page swapped in over Power stops the reads");
+
+        // Shared thread-locals: leave nothing behind (see the test above).
+        *panel.current.borrow_mut() = None;
+        panel.window.set_visible(false);
         PANELS.with(|panels| {
             panels.borrow_mut().remove(&key);
         });

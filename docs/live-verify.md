@@ -163,6 +163,38 @@ range above is a floor, not a ceiling.
      "Battery low" toast with a real percentage.
   3. Plug in, then unplug again while still Low. One fresh toast.
   4. `systemctl restart upower` while Low. No toast.
+- [ ] **(#1662)** Battery history graphs under the Charge row, read from
+      UPower's own `GetHistory`. The PR was built in a container with no
+      UPower and no battery, so none of this has been seen on glass.
+  1. Check UPower has history to draw:
+     `upower -i /org/freedesktop/UPower/devices/battery_BAT0` lists
+     `History (charge):` and `History (rate):` rows (`upower -e` names the
+     battery if it is not `BAT0`).
+  2. Open the Power drawer. Under **Charge** there are two graph rows,
+     **Charge** and **Discharge**, each with the newest value on the right and
+     `min … · max … · last 24 h` under it (`last N h` if UPower has less than a
+     day). The charge line agrees with the `upower -i` rows in shape; the axis
+     is 0–100 %.
+  3. Plugged in, the discharge line sits at 0 W. Unplug and keep the drawer
+     open for two or three minutes: the right end rises to about the
+     `energy-rate` `upower -i` reports.
+  4. Suspend on battery for half an hour or more, then resume and open the
+     drawer. The discharge graph is at 0 W across the suspend, not the rate
+     from before it, and the charge graph draws a slope across it rather than
+     a flat line and a step.
+  5. With the drawer open, `systemctl restart upower`. The two rows disappear
+     for a few seconds at most and come back, and the charge line does not dip
+     to 0 % at the restart.
+  6. The history is read only while the Power page is on screen:
+     `sudo busctl monitor org.freedesktop.UPower | grep GetHistory` shows
+     nothing with the drawer closed or on another page, a burst at once when
+     the Power page opens, then one every minute while it stays open.
+  7. A machine with no battery, or with
+     `programs.trollshell.enableRecommendedServices = false` (no UPower): no
+     graph rows at all, and at most one
+     `upower history: a read failed` warning in the journal.
+  8. Two batteries (a ThinkPad's `BAT0` and `BAT1`): one coloured line per
+     battery in each graph, and the value column reads like `57% / 80%`.
 
 ## Plugin host & protocol
 

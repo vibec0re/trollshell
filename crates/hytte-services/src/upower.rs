@@ -22,6 +22,12 @@
 //! [`on_battery`] tracks a separate property — `OnBattery` on the *manager*
 //! object (`/org/freedesktop/UPower`, `org.freedesktop.UPower`), not the
 //! device — since it's correct even on desktops with no battery (#230).
+//!
+//! [`battery_history`] is each real battery's charge and discharge rate over
+//! the last day, read from `UPower`'s own record with `GetHistory` (#1662).
+//! The display device has none, so it enumerates the batteries instead; it
+//! reads only while [`set_history_active`] says the Power drawer is on screen.
+//! See the `history` module for what the reply looks like.
 
 use crate::notifications::Urgency;
 use futures_signals::map_ref;
@@ -29,6 +35,10 @@ use futures_signals::signal::{Mutable, Signal, SignalExt};
 use hytte_bus::{BusKind, PropState, PropertySignal, property};
 use hytte_reactive::{Service, registry, shared, spawn_supervised};
 use std::time::Duration;
+
+mod history;
+
+pub use history::{BatteryHistory, BatteryTrace, HISTORY_BUCKETS, HISTORY_WINDOW};
 
 const UPOWER_NAME: &str = "org.freedesktop.UPower";
 const DISPLAY_DEVICE_PATH: &str = "/org/freedesktop/UPower/devices/DisplayDevice";
@@ -120,6 +130,13 @@ impl Default for Battery {
 pub struct UpowerHandles {
     pub(crate) battery: Mutable<Battery>,
     pub(crate) on_battery: Mutable<bool>,
+    /// The batteries' history, as the last read while the Power drawer was on
+    /// screen left it. See [`battery_history`].
+    pub(crate) history: Mutable<BatteryHistory>,
+    /// Gate for the history poll: `true` while the Power drawer is on screen.
+    /// Starts `false`, so nothing is read until the drawer first opens, and an
+    /// open reads at once. See [`set_history_active`].
+    pub(crate) history_active: Mutable<bool>,
 }
 
 /// Cross-thread mirror of the `OnBattery` handle, for the background pollers
@@ -141,6 +158,8 @@ impl Default for UpowerHandles {
         Self {
             battery: Mutable::new(Battery::default()),
             on_battery: Mutable::new(false),
+            history: Mutable::new(BatteryHistory::default()),
+            history_active: Mutable::new(false),
         }
     }
 }
@@ -205,8 +224,19 @@ impl Service for UpowerService {
             on_battery: handles.on_battery.clone(),
         });
 
+        spawn_history_poll(handles.history_active.clone(), handles.history.clone());
+
         handles
     }
+}
+
+/// Read the batteries' history while `active`, into `writer` (#1662).
+fn spawn_history_poll(active: Mutable<bool>, writer: Mutable<BatteryHistory>) {
+    spawn_supervised("upower-history", move || {
+        history::poll(active.clone(), writer.clone(), || {
+            hytte_bus::call(BusKind::System, UPOWER_NAME)
+        })
+    });
 }
 
 fn display_device_prop<T>(name: &'static str) -> PropertySignal<T>
@@ -600,6 +630,34 @@ pub fn on_battery() -> impl Signal<Item = bool> {
     })
 }
 
+/// Each real battery's charge (percent) and discharge rate (watts) over the
+/// last [`HISTORY_WINDOW`], from `UPower`'s own record, on one time axis of
+/// 15-minute buckets (#1662). Empty when there is nothing to draw: no battery,
+/// no `UPower`, or no history yet. It is read only while
+/// [`set_history_active`] is on, so while the Power drawer is away it holds
+/// the last read.
+pub fn battery_history() -> impl Signal<Item = BatteryHistory> {
+    registry::with(|r| {
+        r.get::<UpowerHandles>()
+            .expect("upower::service() not registered")
+            .history
+            .signal_cloned()
+    })
+}
+
+/// Gate the history poll: `true` reads `UPower` at once and then every
+/// minute, `false` stops reading. The binary wires the Power drawer's
+/// visibility to this, so the history is read only while someone can see it.
+/// Setting the value it already has wakes nothing.
+pub fn set_history_active(active: bool) {
+    registry::with(|r| {
+        r.get::<UpowerHandles>()
+            .expect("upower::service() not registered")
+            .history_active
+            .set_neq(active);
+    });
+}
+
 /// Best-effort "are we on battery?" snapshot, readable from **any** thread.
 ///
 /// This is the one accessor the battery-aware pollers use to pick their
@@ -744,6 +802,42 @@ mod tests {
             !on_battery_snapshot(),
             "reset must clear the shared bag back to the AC default"
         );
+    }
+
+    /// The history poll's gate starts closed, so nothing reads `UPower`'s
+    /// history until the Power drawer first opens, and follows
+    /// `set_history_active` after that (#1662). The registry is thread-local
+    /// and every libtest test has its own thread, so this one's install is
+    /// its own.
+    ///
+    /// **Falsified** by `history_active: Mutable::new(true)` in the handles'
+    /// `Default`.
+    #[test]
+    fn the_history_gate_starts_closed_and_follows_the_drawer() {
+        use super::{UpowerHandles, set_history_active};
+        use hytte_reactive::Service;
+
+        struct NoUpower;
+        impl Service for NoUpower {
+            type Handles = UpowerHandles;
+            fn start(self, _rt: &tokio::runtime::Handle) -> UpowerHandles {
+                UpowerHandles::default()
+            }
+        }
+        registry::install(Box::new(NoUpower), hytte_reactive::runtime::handle());
+        let gate = || {
+            registry::with(|r| {
+                r.get::<UpowerHandles>()
+                    .expect("installed above")
+                    .history_active
+                    .get()
+            })
+        };
+        assert!(!gate(), "the history is read only once the drawer opens");
+        set_history_active(true);
+        assert!(gate());
+        set_history_active(false);
+        assert!(!gate());
     }
 
     #[test]

@@ -427,9 +427,13 @@ fn graph_row(
         match lines.as_slice() {
             [] => return,
             [one] => {
-                bound_spark.set_samples(&one.samples.iter().copied().collect::<VecDeque<f64>>())
+                let samples: VecDeque<f64> = one.samples.iter().copied().collect();
+                bound_spark.set_samples(&samples);
             }
-            many => bound_multi.set_series(&many.iter().map(|l| l.samples).collect::<Vec<_>>()),
+            many => {
+                let series: Vec<&[f64]> = many.iter().map(|l| l.samples).collect();
+                bound_multi.set_series(&series);
+            }
         }
         bound_spark.widget().set_visible(lines.len() == 1);
         bound_multi.widget().set_visible(lines.len() > 1);

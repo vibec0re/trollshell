@@ -97,18 +97,25 @@ pub enum Status {
     NeedsLogin,
     /// 3. The turn loop is parked by the harness pause marker.
     Paused,
-    /// 4. Not running, and none of the above.
+    /// 4. Declared up and not reported running yet. Only a swarm row gets here
+    ///    ([`AgentStatusRow::wants_running`]).
+    Starting,
+    /// 5. Declared stopped and still reported running. Swarm rows only.
+    Stopping,
+    /// 6. Not running, and none of the above.
     Stopped,
-    /// 5. Running — the harness's own text is the second line.
+    /// 7. Running — the harness's own text is the second line.
     Running,
 }
 
 impl Status {
     /// Every state, in precedence order — the table spec §6.2 pins.
-    pub const ALL: [Status; 5] = [
+    pub const ALL: [Status; 7] = [
         Status::Failed,
         Status::NeedsLogin,
         Status::Paused,
+        Status::Starting,
+        Status::Stopping,
         Status::Stopped,
         Status::Running,
     ];
@@ -122,11 +129,26 @@ impl Status {
             Self::NeedsLogin
         } else if row.paused {
             Self::Paused
+        } else if !row.running && row.wants_running == Some(true) {
+            Self::Starting
+        } else if row.running && row.wants_running == Some(false) {
+            Self::Stopping
         } else if row.running {
             Self::Running
         } else {
             Self::Stopped
         }
+    }
+
+    /// Does the lifecycle button offer `start`, rather than `stop`?
+    ///
+    /// A stopped agent is offered a start. So is one on its way down: the stop
+    /// is already declared, and the one thing left to say is to take it back.
+    /// An agent on its way up is offered the stop for the same reason. The card
+    /// and the companion window both ask here, so they cannot disagree.
+    #[must_use]
+    pub fn offers_start(self) -> bool {
+        matches!(self, Self::Stopped | Self::Stopping)
     }
 
     /// The symbolic icon for the trailing state badge.
@@ -136,6 +158,7 @@ impl Status {
             Self::Failed => "dialog-error-symbolic",
             Self::NeedsLogin => "dialog-password-symbolic",
             Self::Paused => "media-playback-pause-symbolic",
+            Self::Starting | Self::Stopping => "emblem-synchronizing-symbolic",
             Self::Stopped => "media-playback-stop-symbolic",
             Self::Running => "media-playback-start-symbolic",
         }
@@ -150,6 +173,8 @@ impl Status {
             Self::Failed => "failed",
             Self::NeedsLogin => "needs login",
             Self::Paused => "paused",
+            Self::Starting => "starting…",
+            Self::Stopping => "stopping…",
             Self::Stopped => "stopped",
             Self::Running => "running",
         }
@@ -161,7 +186,7 @@ impl Status {
         match self {
             Self::Failed => "error",
             Self::NeedsLogin => "warning",
-            Self::Paused | Self::Stopped => "dim-label",
+            Self::Paused | Self::Stopped | Self::Starting | Self::Stopping => "dim-label",
             Self::Running => "accent",
         }
     }
@@ -893,7 +918,7 @@ mod tests {
     /// red instead of merely different.
     ///
     /// What that does **not** buy is exhaustiveness (#1390 review, LOW 1):
-    /// `ALL` is a hand-written `[Status; 5]` literal and
+    /// `ALL` is a hand-written `[Status; 7]` literal and
     /// [`Status::wants_terminal`]'s `matches!` has a catch-all `false`, so a
     /// sixth variant would not red here on its own. What forces an author's
     /// hand is the exhaustive `match self` in [`Status::icon`]/[`Status::text`]
@@ -965,7 +990,7 @@ mod tests {
         }
     }
 
-    /// The five precedence rows, spelled out one by one against the spec's
+    /// The seven precedence rows, spelled out one by one against the spec's
     /// table — icon, text and class together, so a partial edit cannot pass.
     #[test]
     fn each_precedence_row_matches_the_spec_table() {
@@ -992,6 +1017,20 @@ mod tests {
                 flags(false, false, true, true),
             ),
             (
+                Status::Starting,
+                "emblem-synchronizing-symbolic",
+                "starting…",
+                "dim-label",
+                declared(false, Some(true)),
+            ),
+            (
+                Status::Stopping,
+                "emblem-synchronizing-symbolic",
+                "stopping…",
+                "dim-label",
+                declared(true, Some(false)),
+            ),
+            (
                 Status::Stopped,
                 "media-playback-stop-symbolic",
                 "stopped",
@@ -1013,6 +1052,55 @@ mod tests {
             assert_eq!(want.class(), *class);
         }
         assert_eq!(Status::ALL.len(), table.len(), "ALL must cover the table");
+    }
+
+    /// A flag row as a swarm reports it: `running`, and what was declared.
+    fn declared(running: bool, wants_running: Option<bool>) -> AgentStatusRow {
+        AgentStatusRow {
+            wants_running,
+            ..flags(false, false, false, running)
+        }
+    }
+
+    /// A declaration the report agrees with is no transient state, and neither
+    /// is the absence of one (every `host.sock` row).
+    #[test]
+    fn only_a_declaration_the_report_has_not_caught_up_with_is_transient() {
+        for (running, wants, want) in [
+            (true, Some(true), Status::Running),
+            (false, Some(false), Status::Stopped),
+            (true, None, Status::Running),
+            (false, None, Status::Stopped),
+        ] {
+            assert_eq!(Status::of(&declared(running, wants)), want);
+        }
+    }
+
+    /// The failure and parked rows outrank a declaration: an agent that gave
+    /// up, or is parked, is not "starting".
+    #[test]
+    fn a_declaration_never_hides_a_failure_or_a_pause() {
+        let mut row = declared(false, Some(true));
+        row.paused = true;
+        assert_eq!(Status::of(&row), Status::Paused);
+        row.paused = false;
+        row.failed = true;
+        assert_eq!(Status::of(&row), Status::Failed);
+    }
+
+    /// The lifecycle button offers the way back out of a transient state.
+    #[test]
+    fn the_lifecycle_button_offers_the_way_back_out_of_a_transient_state() {
+        let offered: Vec<(Status, bool)> =
+            Status::ALL.iter().map(|s| (*s, s.offers_start())).collect();
+        assert_eq!(
+            offered
+                .iter()
+                .filter(|(_, start)| *start)
+                .map(|(s, _)| *s)
+                .collect::<Vec<_>>(),
+            vec![Status::Stopping, Status::Stopped],
+        );
     }
 
     /// Precedence 3 beats 4: a paused-and-stopped agent reads "paused", not

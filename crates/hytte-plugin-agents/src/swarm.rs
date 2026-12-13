@@ -638,6 +638,14 @@ impl From<SwarmRow> for AgentStatusRow {
                 .and_then(|s| s.status_set_at)
                 .and_then(|secs| DateTime::<Utc>::from_timestamp(secs, 0))
                 .map(|at| at.to_rfc3339_opts(SecondsFormat::Secs, true)),
+            // Only a fresh report can be behind the declaration: a quiet one
+            // says nothing about now, so a declaration set against it would
+            // read `starting...` for as long as the hive stayed silent.
+            wants_running: match row.wanted.as_deref() {
+                Some("up") if fresh => Some(true),
+                Some("offline") if fresh => Some(false),
+                _ => None,
+            },
             ..AgentStatusRow::default()
         }
     }
@@ -1476,6 +1484,25 @@ mod tests {
         assert!(self::roster(unplaced).expect("a roster").placed.is_empty());
         let parked = br#"[{"name":"z","hive":"h","freshness":"fresh","snapshot":{"running":true},"wanted":"up","paused_usage_limit":{"resets_at":1}}]"#;
         assert!(self::roster(parked).expect("a roster").placed["z"].usage_parked);
+    }
+
+    #[test]
+    fn a_fresh_declaration_is_carried_to_the_row_and_a_quiet_report_carries_none() {
+        let wants = |body: &str| {
+            let rows = rows(body.as_bytes()).expect("a roster");
+            rows[0].wants_running
+        };
+        let row = |freshness: &str, wanted: &str| {
+            format!(
+                r#"[{{"name":"a","hive":"h","freshness":"{freshness}","snapshot":{{"running":false}},"wanted":"{wanted}"}}]"#
+            )
+        };
+        assert_eq!(wants(&row("fresh", "up")), Some(true));
+        assert_eq!(wants(&row("fresh", "offline")), Some(false));
+        assert_eq!(wants(&row("fresh", "paused")), None);
+        assert_eq!(wants(&row("stale", "up")), None, "a quiet report");
+        assert_eq!(wants(&row("never_reported", "up")), None);
+        assert_eq!(wants(&row("unknown", "offline")), None);
     }
 
     #[test]

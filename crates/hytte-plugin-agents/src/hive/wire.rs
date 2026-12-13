@@ -555,6 +555,18 @@ pub struct AgentStatusRow {
     /// for.
     #[serde(default)]
     pub url: Option<String>,
+    /// Whether the controller has declared this agent running (`Some(true)`),
+    /// stopped (`Some(false)`) or has said nothing (`None`).
+    ///
+    /// **Not on the `host.sock` wire** - the hive's own row has no such field,
+    /// so a decode always leaves it `None` (`#[serde(skip)]`) and that mode
+    /// never shows a transient state. Only the swarm roster fills it
+    /// ([`crate::swarm`]), and only from a fresh report: a declaration set
+    /// against a report that went quiet says nothing about now.
+    /// [`crate::model::Status::of`] reads it against `running`: a declaration
+    /// the report has not caught up with is `starting...` or `stopping...`.
+    #[serde(skip)]
+    pub wants_running: Option<bool>,
 }
 
 #[cfg(test)]

@@ -9,7 +9,7 @@
 use hytte_plugin_agents::config::AgentsConfig;
 use hytte_plugin_agents::hive::wire::{Approval, HiveUrls, Request};
 use hytte_plugin_agents::model::{
-    AgentName, PendingApprovals, Status, agent_url, model_family, single_line,
+    AgentName, PendingApprovals, agent_url, model_family, single_line,
 };
 use hytte_plugin_agents::plugin::Shown;
 
@@ -115,7 +115,7 @@ impl Controls {
     /// Derive the buttons from the agent's state.
     ///
     /// `Start` and `Stop` are **mutually exclusive**, keyed on the same
-    /// `Status::Stopped` test the card's lifecycle button uses, so the two
+    /// [`hytte_plugin_agents::model::Status::offers_start`] test the card's lifecycle button uses, so the two
     /// surfaces cannot disagree about which verb an agent is offered.
     #[must_use]
     pub fn of(state: &AgentState) -> Self {
@@ -127,10 +127,10 @@ impl Controls {
                 live: false,
             };
         };
-        let stopped = agent.status() == Status::Stopped;
+        let start = agent.status().offers_start();
         Self {
-            can_start: stopped,
-            can_stop: !stopped,
+            can_start: start,
+            can_stop: !start,
             paused: agent.paused(),
             live: true,
         }
@@ -936,9 +936,9 @@ mod tests {
 
     /// Start and Stop are mutually exclusive, keyed on the same `Stopped` test
     /// the card uses, and neither is live until the hive has answered —
-    /// pinned across **all five** `Status` rows.
+    /// pinned across **all seven** `Status` rows.
     ///
-    /// All five, and not the three the fixtures happened to cover, because of
+    /// All seven, and not the three the fixtures happened to cover, because of
     /// #1130's **M15**: `let stopped = !agent.row.running;` passed the whole
     /// suite. The two predicates agree everywhere the old test looked — the
     /// paused fixture is `running: true`, where both say "not stopped" — and
@@ -948,7 +948,7 @@ mod tests {
     ///
     /// Worth stating because it surprised the reviewer too: a **`Failed`**
     /// agent is offered **Stop**, not Start. That is P1's rule — the card's
-    /// `lifecycle_affordance` keys on the same `Status::Stopped` — so if it is
+    /// `lifecycle_affordance` keys on the same `Status::offers_start` - so if it is
     /// wrong it is wrong in both surfaces, and this test is where the two are
     /// held together.
     ///
@@ -970,8 +970,8 @@ mod tests {
 
         // One row per `Status`, built so `Status::of` collapses to it — the
         // same precedence the card renders (`failed > needs_login > paused >
-        // running > stopped`).
-        let rows: [(Status, AgentStatusRow); 5] = [
+        // starting > stopping > running > stopped`).
+        let rows: [(Status, AgentStatusRow); 7] = [
             (
                 Status::Failed,
                 AgentStatusRow {
@@ -992,6 +992,21 @@ mod tests {
                 Status::Paused,
                 AgentStatusRow {
                     paused: true,
+                    ..running()
+                },
+            ),
+            (
+                Status::Starting,
+                AgentStatusRow {
+                    running: false,
+                    wants_running: Some(true),
+                    ..running()
+                },
+            ),
+            (
+                Status::Stopping,
+                AgentStatusRow {
+                    wants_running: Some(false),
                     ..running()
                 },
             ),
@@ -1021,12 +1036,12 @@ mod tests {
             assert!(c.live, "{expected:?}: the hive has answered");
             assert_eq!(
                 c.can_start,
-                expected == Status::Stopped,
-                "{expected:?}: Start is offered exactly when the agent is stopped"
+                matches!(expected, Status::Stopped | Status::Stopping),
+                "{expected:?}: Start is offered when the agent is stopped, or on its way down"
             );
             assert_eq!(
                 c.can_stop,
-                expected != Status::Stopped,
+                !matches!(expected, Status::Stopped | Status::Stopping),
                 "{expected:?}: Stop is offered exactly when it is not"
             );
             assert!(

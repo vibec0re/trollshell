@@ -85,6 +85,12 @@ impl Sparkline {
         &self.inner
     }
 
+    /// How many samples the ring keeps: the `capacity` it was built with.
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
     /// Push one sample. Drops the oldest if at capacity. Queues a redraw.
     pub fn push(&self, sample: f64) {
         {

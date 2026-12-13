@@ -490,6 +490,16 @@ fn main() -> hytte::ui::Result<()> {
                 },
             ));
 
+            // Read UPower's battery history only while the Power drawer, whose
+            // charge and discharge graphs are its one consumer, is on screen
+            // (#1662). Same shape as the gates above; an open reads at once.
+            glib::MainContext::default().spawn_local(modal::power_visible_signal().for_each(
+                |visible| {
+                    upower::set_history_active(visible);
+                    std::future::ready(())
+                },
+            ));
+
             // Gate mpris's per-player 250ms `Position` pollers on the union of
             // its consumers (#228, widened by #840). Same global-signal /
             // single-subscription shape as the netconn/app_usage gates above,

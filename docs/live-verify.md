@@ -163,6 +163,50 @@ range above is a floor, not a ceiling.
      "Battery low" toast with a real percentage.
   3. Plug in, then unplug again while still Low. One fresh toast.
   4. `systemctl restart upower` while Low. No toast.
+- [ ] **(#1662)** Battery history graphs under the Charge row, read from
+      UPower's own `GetHistory`. The PR was built in a container with no
+      UPower and no battery, so none of this has been seen on glass.
+  1. Check UPower has history to draw:
+     `upower -i /org/freedesktop/UPower/devices/battery_BAT0` lists
+     `History (charge):` and `History (rate):` rows (`upower -e` names the
+     battery if it is not `BAT0`).
+  2. Open the Power drawer. Under **Charge** there are two graph rows,
+     **Charge** and **Discharge**, each with the newest value on the right and
+     `min … · max … · last 24 h` under it (`last N h` if UPower has less than a
+     day). The charge line agrees with the `upower -i` rows in shape; the axis
+     is 0–100 %.
+  3. Plugged in, the discharge line sits at 0 W. Unplug and keep the drawer
+     open: within a minute the **value on the right** of Discharge reads
+     about the `energy-rate` `upower -i` reports (it is the newest rate
+     reading). The line itself climbs to that over the next quarter of an
+     hour, since each point is a 15-minute mean.
+  4. Suspend on battery for half an hour or more, then resume and open the
+     drawer. The discharge graph is at 0 W across the suspend, not the rate
+     from before it, and the charge graph draws a slope across it rather than
+     a flat line and a step.
+  5. With the drawer open, `systemctl restart upower`. The two rows stay up
+     (showing the last read) and update within a few seconds of UPower being
+     back, and the charge line does not dip to 0 % at the restart.
+  6. Docked: leave the laptop plugged in and full (or held at a charge
+     threshold) for more than a day, without a reboot, then open the drawer.
+     The Charge graph is a flat line across the whole window with
+     `last 24 h`, not hidden and not `last N h`, and the Discharge graph reads
+     0 W across it. Unplug, wait an hour, and open it again: still
+     `last 24 h`, flat until the unplug and falling after it.
+  7. The history is read only while the Power page is on screen:
+     `sudo busctl monitor org.freedesktop.UPower | grep GetHistory` shows
+     nothing with the drawer closed or on another page, a burst at once when
+     the Power page opens, then one every minute while it stays open. With
+     UPower stopped (`systemctl stop upower`) and the Power page open,
+     `systemctl status upower` stays inactive: the poll does not start it.
+  8. A machine with no battery, or with
+     `programs.trollshell.enableRecommendedServices = false` (no UPower): no
+     graph rows at all, and at most one
+     `upower history: a read failed` warning in the journal.
+  9. Two batteries (a ThinkPad's `BAT0` and `BAT1`): one coloured line per
+     battery in each graph, and the value column reads like `57% / 80%`.
+     There is no legend; the battery with the shorter history is held flat
+     back to the other's start.
 
 ## Plugin host & protocol
 

@@ -193,6 +193,12 @@ range above is a floor, not a ceiling.
      `last 24 h`, not hidden and not `last N h`, and the Discharge graph reads
      0 W across it. Unplug, wait an hour, and open it again: still
      `last 24 h`, flat until the unplug and falling after it.
+     A battery that has not moved a whole percent in more than a week has no
+     charge row in UPower's log to seed from (`upower -i` shows no
+     `History (charge):` rows, or none from the last 7 days): its Charge graph
+     is still a flat line at the battery's current percentage across
+     `last 24 h` (#1667), not hidden. A battery that is new to UPower, with
+     charge rows only from the last few hours, still reads `last N h`.
   7. The history is read only while the Power page is on screen:
      `sudo busctl monitor org.freedesktop.UPower | grep GetHistory` shows
      nothing with the drawer closed or on another page, a burst at once when

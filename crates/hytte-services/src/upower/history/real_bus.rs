@@ -200,6 +200,8 @@ struct FakeDevice {
     /// history it has not got.
     charge: Option<Vec<HistoryRow>>,
     rate: Option<Vec<HistoryRow>>,
+    /// The live `Percentage` property.
+    percentage: f64,
     asked: Asked,
     leave: Leave,
 }
@@ -219,6 +221,11 @@ impl FakeDevice {
     #[zbus(property)]
     fn has_history(&self) -> bool {
         self.has_history
+    }
+
+    #[zbus(property)]
+    fn percentage(&self) -> f64 {
+        self.percentage
     }
 
     async fn get_history(
@@ -310,6 +317,7 @@ async fn fake_upower(
         has_history,
         charge,
         rate,
+        percentage: 42.0,
         asked: asked.clone(),
         leave: if path == BAT0 {
             leave.clone()
@@ -689,4 +697,62 @@ async fn the_poll_never_starts_a_stopped_upower() {
         cadences.iter().all(|&failed| failed),
         "a failed pass takes the retry cadence: {cadences:?}"
     );
+}
+
+/// A battery that has not moved a percent in over the 7 days `UPower` answers
+/// from (#1667 item 1): its charge reply is empty, but its `Percentage` is 83.
+/// The pass reads that with the `GetAll` it already makes, and the graph is a
+/// flat 83 across the whole day, captioned as a whole day.
+///
+/// **Falsified** by dropping the live fallback in `assemble` (no battery is
+/// published).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_week_old_plateau_draws_the_live_percentage_over_a_real_bus() {
+    let (bus, _) = broker(false).await;
+    let asked: Asked = Arc::default();
+    let path = |p: &str| OwnedObjectPath::try_from(p).expect("an object path");
+    let upower = Builder::address(bus.address.as_str())
+        .expect("parse ephemeral bus address")
+        .name(UPOWER_NAME)
+        .expect("a well-known name")
+        .serve_at(
+            MANAGER_PATH,
+            FakeManager {
+                devices: vec![path(BAT0)],
+            },
+        )
+        .expect("stage the manager")
+        .serve_at(
+            BAT0,
+            FakeDevice {
+                path: BAT0,
+                kind: KIND_BATTERY,
+                power_supply: true,
+                has_history: true,
+                charge: Some(vec![]),
+                rate: Some(vec![]),
+                percentage: 83.0,
+                asked: asked.clone(),
+                leave: Leave::default(),
+            },
+        )
+        .expect("stage BAT0")
+        .build()
+        .await
+        .expect("the scripted upower connects");
+
+    let shared = shell(&bus).await;
+    let writer = Mutable::new(BatteryHistory::default());
+    let task = tokio::spawn(poll_with(
+        Mutable::new(true),
+        writer.clone(),
+        move || hytte_bus::call_with(&shared, UPOWER_NAME),
+        |_| FAST,
+    ));
+    let history = wait_for(&writer, "the plateau", |h| h.batteries.len() == 1).await;
+    assert_eq!(history.span, Duration::from_hours(24));
+    assert_eq!(history.batteries[0].charge, vec![83.0; 96]);
+
+    task.abort();
+    drop(upower);
 }

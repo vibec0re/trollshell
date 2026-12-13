@@ -48,7 +48,12 @@
 //!   ([`resample`]). A charge row older than the log is still in `UPower`'s
 //!   memory until it restarts (it culls only when it saves,
 //!   `src/up-history.c:448`); the request does not reach it, so a battery that
-//!   has not moved a percent in over a week draws nothing until it does.
+//!   has not moved a percent in over a week has no seed row. Its charge is
+//!   still known: the pass already read the live `Percentage` with `GetAll`,
+//!   and a reply with no charge reading at all seeds the start from that
+//!   ([`seed_from_live`]), so it draws at worst a flat line. A seed row still
+//!   wins, and a reply with readings inside the window but none before it is
+//!   a short history, which the live value does not touch.
 //! - **Every daemon start appends a marker** to every series: state unknown,
 //!   value 0 (`src/up-history.c:709`). It is not a reading. It ends the one
 //!   before it and is otherwise skipped, or every `systemctl restart upower`
@@ -420,6 +425,34 @@ pub(crate) struct Fetched {
     pub(crate) path: String,
     pub(crate) charge: Option<Vec<HistoryRow>>,
     pub(crate) rate: Option<Vec<HistoryRow>>,
+    /// The battery's live `Percentage`, from the pass's `GetAll`: what the
+    /// charge falls back on when its reply has no row to seed the window's
+    /// start from (see [`seed_from_live`]). `None` when the property is
+    /// missing or not a number.
+    pub(crate) live_charge: Option<f64>,
+}
+
+/// The charge rows to lay over `window`: `rows` as `UPower` sent them, plus,
+/// when `rows` holds no reading at all (an empty reply, or nothing but
+/// markers), one reading of the battery's live `Percentage` at the window's
+/// start.
+///
+/// Only then. A seed row at or before the start wins over the live value, and
+/// so does any reading inside the window with nothing older: that is a short
+/// history (a fresh install), which starts the graph where it starts and
+/// reads `last N h`. What is left is a battery that has not moved a whole
+/// percent for longer than the log `UPower` answers from; its charge is known,
+/// so it draws at worst a flat line at the value it has now.
+fn seed_from_live(rows: &[HistoryRow], live: Option<f64>, window: Window) -> Vec<HistoryRow> {
+    let mut rows = rows.to_vec();
+    let has_reading = rows
+        .iter()
+        .any(|&(_, value, state)| Kind::Charge.reading(value, state).is_some());
+    if let Some(live) = live.filter(|live| live.is_finite() && !has_reading) {
+        // The state only has to be a known one for the row to read.
+        rows.push((window.bucket_start(0), live, STATE_DISCHARGING));
+    }
+    rows
 }
 
 /// The newest row of `rows` that is a reading, as `kind` reads it.
@@ -449,7 +482,13 @@ pub(crate) fn assemble(fetched: &[Fetched], window: Window) -> BatteryHistory {
         .iter()
         .map(|f| Laid {
             path: f.path.as_str(),
-            charge: lay(&f.charge, Kind::Charge),
+            charge: f.charge.as_deref().map(|rows| {
+                resample(
+                    &seed_from_live(rows, f.live_charge, window),
+                    Kind::Charge,
+                    window,
+                )
+            }),
             rate: lay(&f.rate, Kind::Rate),
             rate_now: f
                 .rate
@@ -637,6 +676,7 @@ where
             path: path.to_owned(),
             charge,
             rate,
+            live_charge: property::<f64>(&props, "Percentage"),
         });
     }
     Some(out)
@@ -999,7 +1039,83 @@ mod tests {
             path: path.to_owned(),
             charge,
             rate,
+            live_charge: None,
         }
+    }
+
+    /// `fetched` with the battery's live `Percentage`.
+    fn fetched_live(
+        path: &str,
+        charge: Option<Vec<HistoryRow>>,
+        rate: Option<Vec<HistoryRow>>,
+        live: f64,
+    ) -> Fetched {
+        Fetched {
+            live_charge: Some(live),
+            ..fetched(path, charge, rate)
+        }
+    }
+
+    /// A battery that has not moved a percent in more than the 7 days UPower
+    /// answers from has no charge row to seed from, but its live `Percentage`
+    /// is known: a flat line across the whole day, and the caption does not
+    /// claim a short history.
+    ///
+    /// **Falsified** by deleting the live fallback (the graph is hidden).
+    #[test]
+    fn a_week_old_plateau_draws_flat_at_the_live_percentage() {
+        let w = Window::ending(1_000_000);
+        for charge in [
+            vec![],
+            // Nothing but a daemon-start marker.
+            vec![(900_000, 0.0, UNKNOWN)],
+        ] {
+            let history = assemble(
+                &[fetched_live("/bat0", Some(charge), Some(vec![]), 83.0)],
+                w,
+            );
+            assert_eq!(history.span, HISTORY_WINDOW, "caption must read 24 h");
+            assert_eq!(history.batteries[0].charge, vec![83.0; 96]);
+            assert_eq!(history.batteries[0].rate, vec![0.0; 96]);
+        }
+        // A refused charge reply is not a reply with no row.
+        let refused = assemble(&[fetched_live("/bat0", None, None, 83.0)], w);
+        assert_eq!(refused, BatteryHistory::default());
+    }
+
+    /// A seed row, however old, still beats the live value, and so do readings
+    /// inside the window with nothing older (a short history, whose graph
+    /// starts at its first row and says so).
+    ///
+    /// **Falsified** by letting the live value override the seed row (the
+    /// first bucket reads 83).
+    #[test]
+    fn the_live_percentage_never_replaces_a_row() {
+        let now = 1_000_000;
+        let w = Window::ending(now);
+        let seeded = assemble(
+            &[fetched_live(
+                "/bat0",
+                Some(vec![(now - 30 * 3_600, 100.0, FULL)]),
+                None,
+                83.0,
+            )],
+            w,
+        );
+        assert_eq!(seeded.span, HISTORY_WINDOW);
+        assert_eq!(seeded.batteries[0].charge, vec![100.0; 96]);
+
+        let fresh = assemble(
+            &[fetched_live(
+                "/bat0",
+                Some(vec![(now - 3_600, 60.0, DISCHARGING)]),
+                None,
+                83.0,
+            )],
+            w,
+        );
+        assert_eq!(fresh.span, Duration::from_hours(1), "a short history");
+        assert_eq!(fresh.batteries[0].charge, vec![60.0; 4]);
     }
 
     /// Every series starts at the first bucket any battery covers, so two

@@ -29,9 +29,7 @@ use hytte_plugin::{Input, Plugin, cmd_channel};
 use hytte_plugin_agents::Agents;
 use hytte_plugin_agents::config::{AgentsConfig, AgentsFile};
 use hytte_plugin_agents::hive::client::HiveError;
-use hytte_plugin_agents::hive::wire::{
-    AgentStatusRow, Response, VersionMismatch,
-};
+use hytte_plugin_agents::hive::wire::{AgentStatusRow, Response, VersionMismatch};
 use hytte_plugin_agents::poll::Msg;
 use std::path::{Path, PathBuf};
 

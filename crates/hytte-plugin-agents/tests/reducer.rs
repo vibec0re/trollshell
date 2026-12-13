@@ -28,9 +28,7 @@ fn model() -> (Agents, CmdReceiver<Cmd>) {
     (Agents::with_cmds(tx), rx)
 }
 
-/// Decode a `tests/fixtures/*.json` line into the roster it carries — the
-/// same bytes `fake_socket.rs` puts through the real client, so the reducer
-/// and the wire tests cannot drift apart.
+/// Decode a `tests/fixtures/*.json` line into the roster it carries.
 fn roster(fixture: &str) -> Vec<AgentStatusRow> {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures")

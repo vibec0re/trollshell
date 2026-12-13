@@ -6,9 +6,7 @@
 
 use std::collections::BTreeMap;
 
-use hytte_plugin::proto::{
-    Capability, Effect, EventKind, Manifest, Mount, Node, Page, StateKey,
-};
+use hytte_plugin::proto::{Capability, Effect, EventKind, Manifest, Mount, Node, Page, StateKey};
 use hytte_plugin::tokio_stream::wrappers::UnboundedReceiverStream;
 use hytte_plugin::{CmdReceiver, CmdSender, Input, MsgStream, Plugin, View};
 use tokio::sync::mpsc;
@@ -16,9 +14,7 @@ use tokio::sync::mpsc;
 use crate::config::AgentsConfig;
 use crate::hive::wire::{Approval, ApprovalKind, Request, Scope};
 use crate::hive::{AgentStatusRow, HiveError};
-use crate::model::{
-    Agent, AgentName, ExpandedGroups, Hive, Status, agent_url, single_line,
-};
+use crate::model::{Agent, AgentName, ExpandedGroups, Hive, Status, agent_url, single_line};
 use crate::poll::{Cmd, Msg, poll_task};
 use crate::view::{self, PanelContext, ids};
 use crate::window;

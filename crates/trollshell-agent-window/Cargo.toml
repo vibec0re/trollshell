@@ -94,7 +94,7 @@ tracing-subscriber = { workspace = true, default-features = true, features = [
 # answer — the daemon's own dispatch, in ten lines.
 serde_json.workspace = true
 # The scripted `host.sock`: a real `UnixListener` in a `TempDir` answering from
-# a recorded queue, the shape `hytte-plugin-agents/tests/fake_socket.rs` uses.
+# a recorded queue.
 tempfile.workspace = true
 # `test-util` for `#[tokio::test(start_paused = true)]`, so a test that asserts
 # a poll cadence is instant instead of sleeping for it.

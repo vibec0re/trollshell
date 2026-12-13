@@ -127,7 +127,10 @@ async fn the_poll_parks_while_the_sidebar_is_closed_and_wakes_on_open() {
         tokio::time::advance(Duration::from_secs(1)).await;
         settle().await;
     }
-    assert!(polls_in(&mut msg_rx) > 0, "the cadence must resume while visible");
+    assert!(
+        polls_in(&mut msg_rx) > 0,
+        "the cadence must resume while visible"
+    );
 
     // And closing parks it again.
     tx.send(Cmd::SetVisible(false)).expect("the lane is open");

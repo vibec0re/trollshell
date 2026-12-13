@@ -498,8 +498,8 @@ fn detail(key: &str, value: &str) -> Node {
 /// # Why there is no disabled variant
 ///
 /// Every caller reaches this inside an `if let Some(url)` over
-/// [`agent_url`] / [`hive_home`], both of which
-/// already fold an absent **and** an all-whitespace value to `None`. A row
+/// [`agent_url`], which already folds an absent **and** an all-whitespace
+/// value to `None`. A row
 /// with no URL therefore does not render at all — which is the whole of "no
 /// dead button": there is no state in which this draws something clickable
 /// that opens nothing. The pre-#1045 behaviour for that case (no row) is
@@ -929,11 +929,7 @@ pub fn card(
 /// earlier ask (spec §6.3). A header is one collapsible line above a run of
 /// pills and adds nothing per row; with one project it is suppressed entirely
 /// ([`headers_wanted`]), which is the single-hive case.
-fn roster(
-    agents: &[Agent],
-    cfg: &AgentsConfig,
-    expanded: &ExpandedGroups,
-) -> Vec<Node> {
+fn roster(agents: &[Agent], cfg: &AgentsConfig, expanded: &ExpandedGroups) -> Vec<Node> {
     let groups = group(agents, cfg);
     let headers = headers_wanted(&groups);
     let mut out = Vec::new();

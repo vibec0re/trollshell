@@ -1,13 +1,13 @@
 //! `hytte-plugin-agents` — hyperhive agents as trollshell sidebar rows
-//! (issue #947, phases P1 and P3; spec
+//! (issue #947, phase P1; spec
 //! `docs/superpowers/specs/2026-09-07-agentic-desktop-design.md`).
 //!
 //! One **pill** per hyperhive agent, two lines and nothing else —
 //! `[icon] [Name] [Model]` with `[start|stop]` on the right, over the
 //! harness's own status line — grouped by multi-repo project, plus a drawer
 //! page carrying the same pill for one agent, its flags, its link, and the
-//! hive overview with the full roster. The hive is the backend; trollshell is
-//! a client, and the hive stays the single source of truth for agent state
+//! hive overview with the full roster. The swarm is the backend; trollshell is
+//! a client, and the swarm stays the single source of truth for agent state
 //! (the system-daemon-as-state-store rule,
 //! `docs/superpowers/specs/2026-04-24-hytte-trollshell-design.md:95`).
 //!
@@ -53,7 +53,7 @@
 //! # What it links, and what it does not
 //!
 //! An out-of-process [`hytte_plugin`] widget in the `hytte-plugin-infobroker`
-//! shape (spec §5.1): the hive client starts from
+//! shape (spec §5.1): the poll task starts from
 //! [`Plugin::sources`](hytte_plugin::Plugin::sources) and dies with the
 //! session. It links **no hyperhive crate** — this workspace has no git
 //! dependencies (#757) and hyperhive publishes no client crate yet (#948), so
@@ -61,12 +61,14 @@
 //! no `hytte-ui`, no GTK. It adds **no shell-side surface at all**: no
 //! `Control` D-Bus method, no service, no module.
 //!
-//! # Scope: one hive, never a swarm
+//! # Scope: the swarm's roster
 //!
-//! The plugin talks to the local hive's `host.sock` and to nothing else.
-//! Forge, matrix, NATS and the swarm controller are swarm-level concerns it
-//! never touches; agent create and destroy are out entirely (spec §3, §5.6).
-//! `hivectl` appears nowhere in the status or control loop.
+//! The roster comes from the swarm `agents.toml` names ([`swarm`]), as the
+//! operator's own SSO login. The `host.sock` poll is gone (#1466): with `swarm`
+//! blank the card and the panel say to set it. Forge, matrix and NATS are
+//! swarm-level concerns it never touches; agent create and destroy are out
+//! entirely (spec §3, §5.6). [`hive`] stays because the companion window links
+//! its client and wire types.
 //!
 //! # What P1 is, and what it is not
 //!
@@ -86,45 +88,17 @@
 //!   until then.
 //! - **triggers** (§6.6) and the **control-center Agents tab** (§10).
 //!
-//! # Approvals (spec §6.5) — phase P3, and the one thing here that writes
+//! # Approvals
 //!
-//! The hive's approval queue is polled on the same tick as the roster
-//! ([`poll`]), and a newly-queued approval raises the shell's **consent
-//! prompt** through
-//! [`Effect::RequestConsent`](hytte_plugin::proto::Effect::RequestConsent) with
-//! the two-button card
-//! ([`ConsentChoices::Approval`](hytte_plugin::proto::ConsentChoices::Approval)):
-//! Approve / Deny, because "This session" and "Always" are not answers to a
-//! one-shot config merge. The human's answer goes back as exactly one
-//! `Approve { id }` or `Deny { id }` — §6.5's deliberately lossy rule, where
-//! **every** affirmative is a single approve and **no standing grant is ever
-//! persisted**, which this plugin achieves by having nowhere to persist one.
-//!
-//! Three rules are worth stating here because they are what make a modal that
-//! merges a config change acceptable at all:
-//!
-//! 1. **It prompts once.** An approval raises one card and then waits, until
-//!    it leaves the queue or the operator asks again. A hive with one
-//!    unanswered approval does not raise a modal every two seconds.
-//! 2. **Silence decides nothing.** A card nobody answers — the 60 s timeout,
-//!    `Esc`, no output to draw on — sends the hive *nothing*. The approval
-//!    stays exactly as it was, the row keeps a badge counting what it is
-//!    waiting on, and clicking the badge re-raises the oldest. Deny is only
-//!    ever a click.
-//! 3. **The queue is the truth.** A decision for an approval that left
-//!    `Pending` in the meantime is dropped with a debug line, never re-applied.
-//!
-//! This is why [`Capability::Consent`](hytte_plugin::proto::Capability::Consent)
-//! was withheld through P1 and P2: the row had to be trustworthy first
-//! (spec §13).
+//! There are none. The swarm has no approval queue, so the P3 consent prompts and
+//! badges went with `host.sock` (#1466); `Capability::Consent` is no longer
+//! declared.
 //!
 //! # Testing without a hive
 //!
-//! Everything here is testable against a **fake `host.sock`** — a real
-//! `UnixListener` in a tempdir speaking the recorded JSON lines under
-//! `tests/fixtures/` — which is what makes P1 buildable, testable and
-//! reviewable before a hive exists on the laptop. Only *live-verify* needs
-//! one (#949).
+//! The reducer, the render-tree goldens and the poll task run with no hive at
+//! all: the poll task is driven with no `swarm` (one refusal per poll, no I/O) or
+//! against a loopback gateway and a fake `swarmctl`.
 
 pub mod config;
 pub mod hive;

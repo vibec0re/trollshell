@@ -169,8 +169,8 @@ fn build_window(app: &adw::Application) {
         "dialog-password-symbolic",
     );
     // The Agents tab (#947 P4, spec §10): the hyperhive roster, read-only,
-    // polled straight off `host.sock` through the same client and model the
-    // sidebar plugin and the companion window share. Last in the switcher on
+    // polled off the swarm's API through the same client and model the
+    // sidebar plugin shares. Last in the switcher on
     // purpose — it is the only tab that talks to something other than the
     // shell, and it is the newest.
     let (agents_page, agents_poll) = agents_tab::build_page();

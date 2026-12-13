@@ -412,6 +412,7 @@ impl Agents {
             now_unix: self.now_unix,
             last_poll_unix: self.last_poll_unix,
             socket: &self.cfg.socket,
+            swarm: self.cfg.swarm.as_deref(),
             urls: self.urls.as_ref(),
             viewport_px: if hytte_plugin::nodes::host_speaks_scrolled() {
                 view::PANEL_VIEWPORT_PX
@@ -426,7 +427,7 @@ impl Agents {
         // #1306: the render's copy of the probe's answer. Cheap after the
         // first call (the probe caches), and this is the `&mut self` path that
         // always precedes a card with a roster on it.
-        self.window_available = self.window.available();
+        self.window_available = self.window_usable();
         if result.is_err() {
             // No roster, so no queue either — the same call `on_roster` makes
             // for a queue that arrives while the hive is down. Keeping the last
@@ -968,13 +969,20 @@ impl Agents {
     /// no correlation table beyond the shared [`Agents::take_effect_id`]
     /// counter.
     fn open_window(&mut self, name: &AgentName, tab: window::Tab) -> Option<Vec<Effect>> {
-        if !self.window.available() || self.hive.agent(name).is_none() {
+        if !self.window_usable() || self.hive.agent(name).is_none() {
             return None;
         }
         Some(vec![Effect::launch(
             self.take_effect_id(),
             window::argv(name.as_str(), tab),
         )])
+    }
+
+    /// Whether the companion window can be launched: installed, and the roster
+    /// comes from `host.sock`. The window reads `host.sock` and the hive's URLs
+    /// itself, so in swarm mode it would open on nothing.
+    fn window_usable(&mut self) -> bool {
+        self.cfg.swarm.is_none() && self.window.available()
     }
 
     fn open_agent_page(&mut self, name: &AgentName) -> Vec<Effect> {
@@ -1018,7 +1026,7 @@ impl Agents {
     /// (`view::open_all_button`), so reaching here with one of them false means
     /// the roster moved, and there is nothing to say about that.
     fn open_all_windows(&mut self) -> Vec<Effect> {
-        if !self.window.available() || !self.hive.any_wants_terminal() {
+        if !self.window_usable() || !self.hive.any_wants_terminal() {
             return Vec::new();
         }
         vec![Effect::launch(

@@ -24,8 +24,11 @@ use std::time::{Duration, SystemTime};
 use hytte_config::test_support::{Captured, capture};
 use hytte_plugin::cmd_channel;
 use hytte_plugin_agents::config::AgentsConfig;
+use hytte_plugin_agents::hive::HiveError;
 use hytte_plugin_agents::hive::wire::Request;
-use hytte_plugin_agents::poll::{Cmd, ConfigSource, Msg, poll_task_with};
+use hytte_plugin_agents::poll::{
+    Cmd, ConfigSource, Msg, SwarmEnv, poll_task_with, poll_task_with_swarm,
+};
 use tokio::sync::mpsc;
 
 mod fake;
@@ -758,5 +761,204 @@ async fn a_refused_pending_reaches_the_reducer() {
         Msg::Pending(Err(e)) => assert!(e.to_string().contains("ghost"), "{e}"),
         other => panic!("expected a refused queue, got {other:?}"),
     }
+    task.abort();
+}
+
+/// `swarm` set must route the poll to the swarm and refuse a write, never dial
+/// `host.sock`. The two lines that do it (the `poll_once` branch and the `Send`
+/// guard) are only reached through the task, so the seam tests of
+/// `swarm::fetch_status` do not cover them.
+///
+/// It runs on a normal runtime, not `start_paused`: the poll does a real
+/// `spawn_blocking` and a real child process. With no usable `swarmctl` (absent,
+/// or present and refusing a plain-http origin) the seed poll is a `Refused`
+/// either way, never the fake hive's roster.
+#[tokio::test]
+async fn swarm_mode_never_dials_host_sock_and_refuses_writes() {
+    let hive = FakeHive::serve(replies(&[(
+        "agent_status",
+        &fixture("agent_status_grouped.json"),
+    )]));
+    let cfg = AgentsConfig {
+        socket: hive.path().display().to_string(),
+        swarm: Some("http://127.0.0.1:1".to_owned()),
+        poll_seconds: 3600,
+        ..AgentsConfig::default()
+    };
+    let (tx, rx) = cmd_channel();
+    let (msg_tx, mut msg_rx) = mpsc::unbounded_channel();
+    let task = tokio::spawn(poll_task_with(
+        rx,
+        msg_tx,
+        cfg,
+        ConfigSource::over(Vec::new()),
+    ));
+
+    assert!(matches!(
+        recv_soon(&mut msg_rx, "the seed config").await,
+        Msg::Config(_)
+    ));
+    match recv_soon(&mut msg_rx, "the seed poll").await {
+        Msg::Status(Err(HiveError::Refused { .. })) => {}
+        other => panic!("the seed poll must go to the swarm, got {other:?}"),
+    }
+    tx.send(Cmd::Send(Request::SetPaused {
+        name: "iris".to_owned(),
+        paused: true,
+    }))
+    .expect("the lane is open");
+    match recv_soon(&mut msg_rx, "the refusal").await {
+        Msg::WriteRefused { reason, .. } => {
+            assert!(reason.contains("not wired up"), "{reason}");
+        }
+        other => panic!("expected the swarm-mode refusal, got {other:?}"),
+    }
+    assert!(
+        hive.seen().is_empty(),
+        "swarm mode dialled host.sock: {:?}",
+        hive.seen()
+    );
+    task.abort();
+}
+
+/// A gateway on loopback that answers every request 401, and how many it got.
+fn gateway_that_refuses_every_token() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::io::{Read as _, Write as _};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let origin = format!("http://{}", listener.local_addr().expect("addr"));
+    let count = std::sync::Arc::new(AtomicUsize::new(0));
+    let seen = std::sync::Arc::clone(&count);
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let (mut head, mut buf) = (Vec::new(), [0u8; 1024]);
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => head.extend_from_slice(&buf[..n]),
+                }
+            }
+            seen.fetch_add(1, Ordering::SeqCst);
+            let _ = stream
+                .write_all(b"HTTP/1.1 401 X\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+        }
+    });
+    (origin, count)
+}
+
+/// A stand-in `swarmctl`: logs its arguments, hands out `a`, then `b` for every
+/// ask after the first or a `--refresh`.
+fn fake_swarmctl(dir: &Path) -> (String, PathBuf) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let calls = dir.join("calls");
+    let seen = dir.join("seen");
+    let bin = dir.join("swarmctl");
+    std::fs::write(
+        &bin,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> {calls}\ncase \"$*\" in *--refresh*) echo b;; *)\n  if [ -f {seen} ]; then echo b; else touch {seen}; echo a; fi;; esac\n",
+            calls = calls.display(),
+            seen = seen.display()
+        ),
+    )
+    .expect("script");
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    (bin.display().to_string(), calls)
+}
+
+/// A gateway that refuses a freshly minted token costs one refresh, not one per
+/// poll: the task carries the refused token from one poll to the next.
+///
+/// Falsification: build a fresh `RefusedToken` per poll in `poll_once` and the
+/// second poll asks the gateway and swarmctl again.
+#[tokio::test]
+async fn a_login_the_gateway_refuses_is_not_refreshed_every_poll() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (bin, calls) = fake_swarmctl(dir.path());
+    let (origin, requests) = gateway_that_refuses_every_token();
+    let cfg = AgentsConfig {
+        swarm: Some(origin.clone()),
+        poll_seconds: 3600,
+        ..AgentsConfig::default()
+    };
+    let (tx, rx) = cmd_channel();
+    let (msg_tx, mut msg_rx) = mpsc::unbounded_channel();
+    let task = tokio::spawn(poll_task_with_swarm(
+        rx,
+        msg_tx,
+        cfg,
+        ConfigSource::over(Vec::new()),
+        SwarmEnv { bin, ca_file: None },
+    ));
+
+    assert!(matches!(
+        recv_soon(&mut msg_rx, "the seed config").await,
+        Msg::Config(_)
+    ));
+    for tick in ["the seed poll", "the second poll"] {
+        if tick == "the second poll" {
+            // The sidebar opens: the task polls again.
+            tx.send(Cmd::SetVisible(true)).expect("the lane is open");
+        }
+        match recv_soon(&mut msg_rx, tick).await {
+            Msg::Status(Err(HiveError::Refused { reason })) => {
+                assert!(reason.contains("swarmctl login"), "{tick}: {reason}");
+            }
+            other => panic!("{tick}: expected the login refusal, got {other:?}"),
+        }
+    }
+    task.abort();
+
+    let asked = std::fs::read_to_string(&calls).expect("swarmctl was run");
+    let want = format!("--swarm {origin} token");
+    assert_eq!(
+        asked.lines().collect::<Vec<_>>(),
+        [want.as_str(), &format!("{want} --refresh"), want.as_str()],
+        "two polls: ask, refresh, then ask again and stop"
+    );
+    assert_eq!(
+        requests.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "the second poll does not ask the gateway again"
+    );
+}
+
+/// The swarm's CA reaches the fetch: an unusable file is a refusal that names
+/// it, before `swarmctl` is run at all.
+///
+/// Falsification: have `poll_once` drop `SwarmEnv::ca_file` and the poll runs
+/// the fake `swarmctl` and fails on the unreachable gateway instead.
+#[tokio::test]
+async fn the_swarm_ca_from_the_environment_reaches_the_poll() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (bin, calls) = fake_swarmctl(dir.path());
+    let cfg = AgentsConfig {
+        swarm: Some("https://127.0.0.1:1".to_owned()),
+        poll_seconds: 3600,
+        ..AgentsConfig::default()
+    };
+    let (_tx, rx) = cmd_channel();
+    let (msg_tx, mut msg_rx) = mpsc::unbounded_channel();
+    let task = tokio::spawn(poll_task_with_swarm(
+        rx,
+        msg_tx,
+        cfg,
+        ConfigSource::over(Vec::new()),
+        SwarmEnv {
+            bin,
+            ca_file: Some("/nonexistent/swarm-ca.pem".to_owned()),
+        },
+    ));
+    assert!(matches!(
+        recv_soon(&mut msg_rx, "the seed config").await,
+        Msg::Config(_)
+    ));
+    match recv_soon(&mut msg_rx, "the seed poll").await {
+        Msg::Status(Err(HiveError::Refused { reason })) => {
+            assert!(reason.contains("SWARMCTL_CA_FILE"), "{reason}");
+        }
+        other => panic!("expected the CA refusal, got {other:?}"),
+    }
+    assert!(!calls.exists(), "swarmctl ran for a swarm we cannot verify");
     task.abort();
 }

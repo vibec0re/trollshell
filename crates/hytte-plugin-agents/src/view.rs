@@ -1114,6 +1114,9 @@ pub struct PanelContext<'a> {
     pub last_poll_unix: Option<i64>,
     /// The socket path actually in use, from `agents.toml`.
     pub socket: &'a str,
+    /// The swarm the roster comes from, when `agents.toml` names one. Then the
+    /// socket is never read, so the panel names the swarm in its place.
+    pub swarm: Option<&'a str>,
     /// The hive's `Urls` answer, when one has landed.
     pub urls: Option<&'a crate::hive::wire::HiveUrls>,
     /// The panel viewport's cap in pixels, or `0` for unbounded — which is both
@@ -1154,6 +1157,8 @@ fn hive_section(hive: &Hive, ctx: PanelContext<'_>) -> Node {
     let reachability = match hive {
         Hive::Connecting => "connecting…".to_owned(),
         Hive::Unreachable { reason } => format!("unreachable — {reason}"),
+        // A swarm refusal can be "could not run swarmctl": nothing was reached.
+        Hive::Error { reason } if ctx.swarm.is_some() => format!("refused — {reason}"),
         Hive::Error { reason } => format!("reachable, but refused — {reason}"),
         Hive::Incompatible(m) => {
             format!(
@@ -1173,7 +1178,10 @@ fn hive_section(hive: &Hive, ctx: PanelContext<'_>) -> Node {
     // put two `dashboard` rows on the same panel.
     let rows = vec![
         detail("state", &reachability),
-        detail("socket", ctx.socket),
+        match ctx.swarm {
+            Some(swarm) => detail("swarm", swarm),
+            None => detail("socket", ctx.socket),
+        },
         detail("last poll", &last_poll),
     ];
     section("hive", list(false, &["ts-agents-panel-list"], rows))
@@ -2489,6 +2497,43 @@ mod tests {
         }
     }
 
+    /// In swarm mode `host.sock` is never read, so the panel names the swarm
+    /// instead of the socket, and a refusal does not claim the swarm was reached
+    /// ("could not run swarmctl" reached nothing).
+    #[test]
+    fn the_panel_names_the_swarm_not_the_socket_in_swarm_mode() {
+        let cfg = AgentsConfig::default();
+        let hive = Hive::Error {
+            reason: "could not run swarmctl: No such file or directory".to_owned(),
+        };
+        let swarm_ctx = super::PanelContext {
+            swarm: Some("swarm.example"),
+            ..ctx()
+        };
+        let swarm = texts(&super::panel(&hive, &cfg, None, swarm_ctx));
+        assert!(swarm.iter().any(|t| t == "swarm.example"), "{swarm:?}");
+        assert!(!swarm.iter().any(|t| t.contains("host.sock")), "{swarm:?}");
+        assert!(
+            swarm
+                .iter()
+                .any(|t| t.starts_with("refused — could not run swarmctl")),
+            "{swarm:?}"
+        );
+        assert!(!swarm.iter().any(|t| t.contains("reachable")), "{swarm:?}");
+
+        let socket = texts(&super::panel(&hive, &cfg, None, ctx()));
+        assert!(
+            socket.iter().any(|t| t == "/run/hive/host.sock"),
+            "{socket:?}"
+        );
+        assert!(
+            socket
+                .iter()
+                .any(|t| t.starts_with("reachable, but refused")),
+            "{socket:?}"
+        );
+    }
+
     // ── tree walkers ─────────────────────────────────────────────────────────
 
     fn ctx() -> super::PanelContext<'static> {
@@ -2496,6 +2541,7 @@ mod tests {
             now_unix: 1_788_785_100,
             last_poll_unix: Some(1_788_785_040),
             socket: "/run/hive/host.sock",
+            swarm: None,
             urls: None,
             viewport_px: PANEL_VIEWPORT_PX,
         }

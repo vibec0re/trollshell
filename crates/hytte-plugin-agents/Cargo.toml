@@ -52,6 +52,11 @@ tokio = { workspace = true, default-features = false, features = [
 # `status_set_at` is RFC 3339 UTC on the wire; parsed at render time into the
 # panel's age label.
 chrono.workspace = true
+# The swarm's roster over HTTPS (`swarm.rs`): the same blocking `ureq` +
+# `spawn_blocking` idiom as the weather/departures/caw plugins, with `rustls`
+# for the gateway's TLS. Already resolved for those, so no new `Cargo.lock`
+# entry.
+ureq = { workspace = true, features = ["rustls"] }
 tracing.workspace = true
 # One subscriber in `main`, so `hytte-config`'s unknown-key warnings and this
 # crate's own diagnostics actually reach the journal instead of being dropped
@@ -62,6 +67,12 @@ tracing-subscriber = { workspace = true, default-features = true, features = [
 ] }
 
 [dev-dependencies]
+# The loopback TLS gateway in `swarm.rs`'s tests, which checks that the agent
+# really trusts the CA it parsed. Already in `Cargo.lock` through `ureq`.
+rustls = { version = "0.23", default-features = false, features = [
+  "ring",
+  "std",
+] }
 # The fake `host.sock`: a real `UnixListener` in a `TempDir`, speaking the
 # recorded JSON lines under `tests/fixtures/`.
 tempfile.workspace = true

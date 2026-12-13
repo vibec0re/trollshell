@@ -9,12 +9,16 @@
 //! walks `power_devices` only), so a filter that let the display device
 //! through would be asked here. Its `GetHistory` answers newest first and
 //! refuses a device without history with upower's own message
-//! (`src/up-device.c:657-662`).
+//! (`src/up-device.c:657-662`). It can also give up its name half way through
+//! a pass ([`Leave`]), the way a `systemctl restart upower` lands between two
+//! of the poll's calls.
 //!
 //! Nothing here reaches the host's buses: the poll's calls go through a
 //! `SharedConnection` built on this test's broker. The broker is a session-type
 //! config (no policy beyond "allow"), so the scripted daemon can own
-//! `org.freedesktop.UPower` without root.
+//! `org.freedesktop.UPower` without root. One broker can also D-Bus-activate
+//! `org.freedesktop.UPower`, counting every start ([`broker`]), which is what
+//! the system bus does with a call to a stopped `UPower` (#1652).
 //!
 //! Run with:
 //!
@@ -22,12 +26,13 @@
 //! cargo test -p hytte-services --features system-tests --lib upower::history::real_bus
 //! ```
 
-use super::{BatteryHistory, FETCH_TIMESPAN, HISTORY_RESOLUTION, HistoryRow, poll_with};
+use super::{BatteryHistory, HistoryRow, poll_with};
 use crate::upower::{DISPLAY_DEVICE_PATH, MANAGER_PATH, UPOWER_NAME};
 use futures_signals::signal::Mutable;
 use hytte_bus::test_support::{self, SharedConnection};
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
@@ -80,10 +85,31 @@ impl Drop for BusGuard {
 /// Spawn a fresh `dbus-daemon` and return a guard that kills it on drop.
 /// Replicates `hytte-bus/tests/common/mod.rs::ephemeral_bus` (a crate's
 /// test-only module cannot be imported across crates).
-async fn ephemeral_bus() -> BusGuard {
+///
+/// With `activatable`, the broker also has an activation file for
+/// `org.freedesktop.UPower` whose `Exec` appends a line to the returned file
+/// and exits 1: the bus counts every start, and the name stays unowned
+/// (`bluetooth::devices::real_bus`'s shape, #1651).
+async fn broker(activatable: bool) -> (BusGuard, PathBuf) {
     let tmp = TempDir::new().expect("create tempdir for dbus-daemon");
     let socket: PathBuf = tmp.path().join("bus");
     let address = format!("unix:path={}", socket.display());
+    let activations = tmp.path().join("activations");
+    let servicedir = if activatable {
+        let services = tmp.path().join("services");
+        std::fs::create_dir(&services).expect("create the service directory");
+        std::fs::write(
+            services.join(format!("{UPOWER_NAME}.service")),
+            format!(
+                "[D-BUS Service]\nName={UPOWER_NAME}\nExec=/bin/sh -c \"echo activated >> {}; exit 1\"\n",
+                activations.display()
+            ),
+        )
+        .expect("write the activation file");
+        format!("<servicedir>{}</servicedir>", services.display())
+    } else {
+        String::new()
+    };
     let config = tmp.path().join("session.conf");
     std::fs::write(
         &config,
@@ -95,6 +121,7 @@ async fn ephemeral_bus() -> BusGuard {
   <type>session</type>
   <listen>{address}</listen>
   <auth>EXTERNAL</auth>
+  {servicedir}
   <policy context="default">
     <allow send_destination="*" eavesdrop="true"/>
     <allow eavesdrop="true"/>
@@ -122,11 +149,24 @@ async fn ephemeral_bus() -> BusGuard {
         .expect("dbus-daemon read address")
         .expect("dbus-daemon closed stdout");
     assert!(printed.contains("unix:path="), "{printed}");
-    BusGuard {
-        child: Some(child),
-        _tmp: tmp,
-        address,
-    }
+    (
+        BusGuard {
+            child: Some(child),
+            _tmp: tmp,
+            address,
+        },
+        activations,
+    )
+}
+
+/// The shell's side of `bus`: a production-shaped connection, as the poll's
+/// `SharedConnection`.
+async fn shell(bus: &BusGuard) -> SharedConnection {
+    SharedConnection::for_test_system(
+        test_support::connect(&bus.address)
+            .await
+            .expect("the shell's connection"),
+    )
 }
 
 // ── A scripted UPower ──────────────────────────────────────────────────────
@@ -134,6 +174,11 @@ async fn ephemeral_bus() -> BusGuard {
 /// Every `GetHistory` the scripted daemon answered or refused:
 /// `(path, type, timespan, resolution)`.
 type Asked = Arc<Mutex<Vec<(String, String, u32, u32)>>>;
+
+/// Set to make the scripted daemon give up `org.freedesktop.UPower` when it is
+/// next asked BAT0's charge history, before it answers: a daemon that exits
+/// between two of a pass's calls. It clears itself.
+type Leave = Arc<AtomicBool>;
 
 struct FakeManager {
     devices: Vec<OwnedObjectPath>,
@@ -156,6 +201,7 @@ struct FakeDevice {
     charge: Option<Vec<HistoryRow>>,
     rate: Option<Vec<HistoryRow>>,
     asked: Asked,
+    leave: Leave,
 }
 
 #[zbus::interface(name = "org.freedesktop.UPower.Device")]
@@ -175,24 +221,30 @@ impl FakeDevice {
         self.has_history
     }
 
-    fn get_history(
+    async fn get_history(
         &self,
-        kind: &str,
+        kind: String,
         timespan: u32,
         resolution: u32,
+        #[zbus(connection)] conn: &zbus::Connection,
     ) -> zbus::fdo::Result<Vec<HistoryRow>> {
         self.asked.lock().expect("asked").push((
             self.path.to_owned(),
-            kind.to_owned(),
+            kind.clone(),
             timespan,
             resolution,
         ));
+        if kind == "charge" && self.leave.swap(false, Ordering::SeqCst) {
+            conn.release_name(UPOWER_NAME)
+                .await
+                .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
+        }
         if !self.has_history {
             return Err(zbus::fdo::Error::Failed(
                 "device does not support getting history".to_owned(),
             ));
         }
-        let rows = match kind {
+        let rows = match kind.as_str() {
             "charge" => self.charge.clone(),
             "rate" => self.rate.clone(),
             _ => None,
@@ -224,10 +276,17 @@ fn rows(hours: u32, value: f64, state: u32, marker_at: Option<u32>) -> Vec<Histo
     out
 }
 
+/// What the scripted laptop holds: BAT0's charge `charge` %, and a restart
+/// marker in it with `marker`.
+struct Laptop {
+    charge: f64,
+    marker: bool,
+}
+
 /// Own `org.freedesktop.UPower` on `bus` with the laptop this test is about:
 /// two batteries (BAT1's rate refused), the display device, the AC adapter
-/// and a mouse. `marker` puts a restart marker into BAT0's charge.
-async fn fake_upower(bus: &BusGuard, asked: &Asked, marker: bool) -> zbus::Connection {
+/// and a mouse.
+async fn fake_upower(bus: &BusGuard, asked: &Asked, leave: &Leave, laptop: &Laptop) -> zbus::Connection {
     let path = |p: &str| OwnedObjectPath::try_from(p).expect("an object path");
     let manager = FakeManager {
         devices: vec![
@@ -238,6 +297,7 @@ async fn fake_upower(bus: &BusGuard, asked: &Asked, marker: bool) -> zbus::Conne
             path(BAT1),
         ],
     };
+    // Only BAT0 can leave; the others hold a flag nobody sets.
     let device = |path, kind, power_supply, has_history, charge, rate| FakeDevice {
         path,
         kind,
@@ -246,8 +306,13 @@ async fn fake_upower(bus: &BusGuard, asked: &Asked, marker: bool) -> zbus::Conne
         charge,
         rate,
         asked: asked.clone(),
+        leave: if path == BAT0 {
+            leave.clone()
+        } else {
+            Leave::default()
+        },
     };
-    let marker_at = marker.then_some(1_000);
+    let marker_at = laptop.marker.then_some(1_000);
     let history = || Some(rows(3, 57.0, DISCHARGING, None));
     Builder::address(bus.address.as_str())
         .expect("parse ephemeral bus address")
@@ -274,7 +339,7 @@ async fn fake_upower(bus: &BusGuard, asked: &Asked, marker: bool) -> zbus::Conne
                 KIND_BATTERY,
                 true,
                 true,
-                Some(rows(3, 57.0, DISCHARGING, marker_at)),
+                Some(rows(3, laptop.charge, DISCHARGING, marker_at)),
                 Some(rows(3, 8.5, DISCHARGING, None)),
             ),
         )
@@ -323,55 +388,35 @@ async fn wait_for(
     }
 }
 
-/// The poll, end to end over a real bus:
-///
-/// 1. With the gate closed it asks `UPower` nothing.
-/// 2. Opened, it reads at once: both batteries, in enumeration order; the
-///    charge in percent and the rate in watts exactly as the rows carry them
-///    (57.0 and 8.5, literals, not this crate's constants); BAT1's refused rate
-///    empty while its charge draws; one time axis.
-/// 3. It asked `GetHistory` of the two batteries only — never the display
-///    device, the AC adapter or the mouse — with `("charge"|"rate", 91 895,
-///    1 000)`, literally.
-/// 4. `UPower` going away hides the graphs; a restarted `UPower`, whose
-///    history now carries a restart marker, brings them back with no dip to
-///    0 %.
-///
-/// **Falsified** by dropping the `DisplayDevice` path and `HasHistory` checks
-/// in `is_history_battery` (the display device is asked), by starting the
-/// gate open (step 1 sees calls), and by publishing the last history instead
-/// of the empty one after a failed enumeration (step 4 never hides).
-#[tokio::test(flavor = "multi_thread")]
-async fn the_poll_reads_the_batteries_history_over_a_real_bus() {
-    let bus = ephemeral_bus().await;
-    let asked: Asked = Arc::default();
-    let upower = fake_upower(&bus, &asked, false).await;
+/// Every flag the poll asked its cadence with, in order: `true` after a pass
+/// `UPower` did not finish.
+type Cadences = Arc<Mutex<Vec<bool>>>;
 
-    let shared = SharedConnection::for_test_system(
-        test_support::connect(&bus.address)
-            .await
-            .expect("the shell's connection"),
-    );
-    let active = Mutable::new(false);
-    let writer = Mutable::new(BatteryHistory::default());
-    let task = tokio::spawn(poll_with(
-        active.clone(),
-        writer.clone(),
-        move || hytte_bus::call_with(&shared, UPOWER_NAME),
-        |_| FAST,
-    ));
+/// A cadence that records what it is asked and always answers [`FAST`].
+fn recording(log: &Cadences) -> impl Fn(bool) -> Duration + use<> {
+    let log = log.clone();
+    move |failed| {
+        log.lock().expect("cadences").push(failed);
+        FAST
+    }
+}
 
-    // 1. Closed: nothing asked, over many cadences' worth of time.
-    tokio::time::sleep(FAST * 10).await;
-    assert!(
-        asked.lock().expect("asked").is_empty(),
-        "the closed gate read upower"
-    );
-    assert_eq!(writer.get_cloned(), BatteryHistory::default());
+/// Wait until the poll has asked its cadence with `true` after the first
+/// `from` entries: a pass after that point failed.
+async fn wait_for_a_failed_pass(log: &Cadences, from: usize) {
+    let deadline = Instant::now() + BUDGET;
+    while !log.lock().expect("cadences").iter().skip(from).any(|&failed| failed) {
+        assert!(Instant::now() < deadline, "no pass failed");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
 
-    // 2. Open: the batteries' history.
-    active.set(true);
-    let history = wait_for(&writer, "the batteries", |h| h.batteries.len() == 2).await;
+/// [`fake_upower`]'s laptop as the poll should publish it: both batteries, in
+/// enumeration order; the charge in percent and the rate in watts exactly as
+/// the rows carry them (57.0 and 8.5, literals, not this crate's constants);
+/// BAT1's refused rate empty while its charge draws; one time axis; the draw
+/// now from the newest rate row.
+fn assert_is_the_scripted_laptop(history: &BatteryHistory) {
     let paths: Vec<&str> = history.batteries.iter().map(|b| b.path.as_str()).collect();
     assert_eq!(paths, [BAT0, BAT1]);
     let (bat0, bat1) = (&history.batteries[0], &history.batteries[1]);
@@ -383,6 +428,7 @@ async fn the_poll_reads_the_batteries_history_over_a_real_bus() {
     assert_eq!(bat0.charge, vec![57.0; len]);
     assert_eq!(bat0.rate.len(), len);
     assert_eq!(bat0.rate.last(), Some(&8.5));
+    assert_eq!(bat0.rate_now, Some(8.5));
     assert!(
         bat0.rate.iter().all(|&r| r > 0.0 && r <= 8.5),
         "{:?}",
@@ -398,40 +444,235 @@ async fn the_poll_reads_the_batteries_history_over_a_real_bus() {
         "BAT1's refused rate is hidden: {:?}",
         bat1.rate
     );
+    assert_eq!(bat1.rate_now, None);
     let span = history.span.as_secs();
     assert!((3 * 3_600..=3 * 3_600 + 900).contains(&span), "{span}");
+}
+
+/// `GetHistory` was asked of the two batteries only, never the display
+/// device, the AC adapter or the mouse, with `("charge", 636 632, 10 000)`
+/// (seven days, raw) and `("rate", 91 895, 1 000)`, literally.
+fn assert_asked_only_the_batteries(asked: &Asked) {
+    let asked = asked.lock().expect("asked");
+    assert!(!asked.is_empty());
+    for (path, kind, timespan, resolution) in asked.iter() {
+        assert!(path == BAT0 || path == BAT1, "asked {path} for its history");
+        let want = match kind.as_str() {
+            "charge" => (636_632, 10_000),
+            "rate" => (91_895, 1_000),
+            other => panic!("asked for {other}"),
+        };
+        assert_eq!((*timespan, *resolution), want, "{kind}");
+    }
+}
+
+/// The poll, end to end over a real bus:
+///
+/// 1. With the gate closed it asks `UPower` nothing.
+/// 2. Opened, it reads at once: both batteries, in enumeration order; the
+///    charge in percent and the rate in watts exactly as the rows carry them
+///    (57.0 and 8.5, literals, not this crate's constants); BAT1's refused rate
+///    empty while its charge draws; one time axis; the draw now from the
+///    newest rate row.
+/// 3. It asked `GetHistory` of the two batteries only — never the display
+///    device, the AC adapter or the mouse — with `("charge", 636 632,
+///    10 000)` (seven days, raw) and `("rate", 91 895, 1 000)`, literally.
+/// 4. `UPower` going away fails the pass: the cadence goes quick and the last
+///    history stays up. A restarted `UPower`, whose history now carries a
+///    restart marker and reads 56 %, replaces it, with no dip to 0 %.
+///
+/// **Falsified** by dropping the `DisplayDevice` path and `HasHistory` checks
+/// in `is_history_battery` (the display device is asked), by starting the
+/// gate open (step 1 sees calls), by publishing the empty history after a
+/// failed pass (step 4's history is gone), and by never setting the
+/// failed-pass flag (step 4 waits for a quick cadence that never comes).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_poll_reads_the_batteries_history_over_a_real_bus() {
+    let (bus, _) = broker(false).await;
+    let asked: Asked = Arc::default();
+    let leave: Leave = Arc::default();
+    let upower = fake_upower(
+        &bus,
+        &asked,
+        &leave,
+        &Laptop {
+            charge: 57.0,
+            marker: false,
+        },
+    )
+    .await;
+
+    let shared = shell(&bus).await;
+    let active = Mutable::new(false);
+    let writer = Mutable::new(BatteryHistory::default());
+    let cadences: Cadences = Arc::default();
+    let task = tokio::spawn(poll_with(
+        active.clone(),
+        writer.clone(),
+        move || hytte_bus::call_with(&shared, UPOWER_NAME),
+        recording(&cadences),
+    ));
+
+    // 1. Closed: nothing asked, over many cadences' worth of time.
+    tokio::time::sleep(FAST * 10).await;
+    assert!(
+        asked.lock().expect("asked").is_empty(),
+        "the closed gate read upower"
+    );
+    assert_eq!(writer.get_cloned(), BatteryHistory::default());
+
+    // 2. Open: the batteries' history.
+    active.set(true);
+    let history = wait_for(&writer, "the batteries", |h| h.batteries.len() == 2).await;
+    assert_is_the_scripted_laptop(&history);
 
     // 3. What was asked.
-    {
-        let asked = asked.lock().expect("asked");
-        assert!(!asked.is_empty());
-        for (path, kind, timespan, resolution) in asked.iter() {
-            assert!(path == BAT0 || path == BAT1, "asked {path} for its history");
-            assert!(kind == "charge" || kind == "rate", "{kind}");
-            assert_eq!((*timespan, *resolution), (91_895, 1_000));
-        }
-        assert_eq!((FETCH_TIMESPAN, HISTORY_RESOLUTION), (91_895, 1_000));
-    }
+    assert_asked_only_the_batteries(&asked);
 
-    // 4. UPower goes away, and comes back with a restart marker in BAT0.
+    // 4. UPower goes away: the pass fails, and the last history stays up.
+    let before = cadences.lock().expect("cadences").len();
     upower
         .release_name(UPOWER_NAME)
         .await
         .expect("release org.freedesktop.UPower");
-    wait_for(&writer, "the graphs to hide", |h| h.batteries.is_empty()).await;
+    wait_for_a_failed_pass(&cadences, before).await;
+    let kept = writer.get_cloned();
+    assert_eq!(kept.batteries.len(), 2, "the graphs went away: {kept:?}");
+    assert_eq!(kept.batteries[0].charge, vec![57.0; kept.batteries[0].charge.len()]);
+
+    // …and comes back, with a restart marker in BAT0 and a new charge.
     drop(upower);
-    let restarted = fake_upower(&bus, &asked, true).await;
-    let back = wait_for(&writer, "the graphs to come back", |h| {
-        h.batteries.len() == 2
+    let restarted = fake_upower(
+        &bus,
+        &asked,
+        &leave,
+        &Laptop {
+            charge: 56.0,
+            marker: true,
+        },
+    )
+    .await;
+    let back = wait_for(&writer, "the restarted upower's history", |h| {
+        h.batteries.len() == 2 && h.batteries[0].charge.first() == Some(&56.0)
     })
     .await;
     let charge = &back.batteries[0].charge;
     assert_eq!(
         *charge,
-        vec![57.0; charge.len()],
+        vec![56.0; charge.len()],
         "the restart marker is not a reading"
     );
 
     task.abort();
     drop(restarted);
+}
+
+/// A `UPower` that exits between two of a pass's calls (review of #1666,
+/// finding 7): the pass is not published, so the good history read before
+/// stays up instead of half a pass replacing it, and the next pass comes on
+/// the quick cadence.
+///
+/// The scripted daemon answers `EnumerateDevices` and every `GetAll`, then
+/// gives up its name while answering BAT0's charge: BAT0's rate and BAT1 then
+/// meet `NameHasNoOwner`.
+///
+/// **Falsified** by reading `NameHasNoOwner` as a refusal: the history becomes
+/// BAT0's charge alone, with no rate and no BAT1.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_upower_that_leaves_mid_pass_publishes_nothing() {
+    let (bus, _) = broker(false).await;
+    let asked: Asked = Arc::default();
+    let leave: Leave = Arc::default();
+    let upower = fake_upower(
+        &bus,
+        &asked,
+        &leave,
+        &Laptop {
+            charge: 57.0,
+            marker: false,
+        },
+    )
+    .await;
+    let shared = shell(&bus).await;
+    let writer = Mutable::new(BatteryHistory::default());
+    let cadences: Cadences = Arc::default();
+    let task = tokio::spawn(poll_with(
+        Mutable::new(true),
+        writer.clone(),
+        move || hytte_bus::call_with(&shared, UPOWER_NAME),
+        recording(&cadences),
+    ));
+    wait_for(&writer, "a good history", |h| h.batteries.len() == 2).await;
+
+    let (before, asked_before) = (
+        cadences.lock().expect("cadences").len(),
+        asked.lock().expect("asked").len(),
+    );
+    leave.store(true, Ordering::SeqCst);
+    wait_for_a_failed_pass(&cadences, before).await;
+    // Let a few more passes fail too: none may publish.
+    let more = cadences.lock().expect("cadences").len() + 3;
+    let deadline = Instant::now() + BUDGET;
+    while cadences.lock().expect("cadences").len() < more {
+        assert!(Instant::now() < deadline, "the poll stopped");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let asked_after: Vec<(String, String)> = asked.lock().expect("asked")[asked_before..]
+        .iter()
+        .map(|(path, kind, _, _)| (path.clone(), kind.clone()))
+        .collect();
+    // The pass that was in flight may have finished first; the last thing
+    // asked is the charge the daemon left while answering.
+    assert_eq!(
+        asked_after.last(),
+        Some(&(BAT0.to_owned(), "charge".to_owned())),
+        "the daemon left mid-pass, while answering BAT0's charge"
+    );
+    let kept = writer.get_cloned();
+    assert_eq!(
+        kept.batteries.len(),
+        2,
+        "half a pass was published: {kept:?}"
+    );
+    assert!(
+        !kept.batteries[0].rate.is_empty(),
+        "half a pass was published: {kept:?}"
+    );
+
+    task.abort();
+    drop(upower);
+}
+
+/// With the Power page open and `UPower` stopped, the poll retries on the
+/// quick cadence and never D-Bus-activates `UPower` (#1652): every call
+/// carries `NO_AUTO_START`. Review of #1666, findings 3 and 4.
+///
+/// **Falsified** by dropping `.no_auto_start()` from `EnumerateDevices`
+/// (activations > 0), and by never setting the failed-pass flag (the
+/// cadence is asked with `false`).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_poll_never_starts_a_stopped_upower() {
+    let (bus, activations) = broker(true).await;
+    let shared = shell(&bus).await;
+    let cadences: Cadences = Arc::default();
+    let task = tokio::spawn(poll_with(
+        Mutable::new(true),
+        Mutable::new(BatteryHistory::default()),
+        move || hytte_bus::call_with(&shared, UPOWER_NAME),
+        recording(&cadences),
+    ));
+    let deadline = Instant::now() + BUDGET;
+    while cadences.lock().expect("cadences").len() < 5 {
+        assert!(Instant::now() < deadline, "the poll never cycled");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    task.abort();
+    let starts = std::fs::read_to_string(&activations).map_or(0, |s| s.lines().count());
+    assert_eq!(starts, 0, "the poll D-Bus-activated a stopped UPower");
+    let cadences = cadences.lock().expect("cadences");
+    assert!(
+        cadences.iter().all(|&failed| failed),
+        "a failed pass takes the retry cadence: {cadences:?}"
+    );
 }

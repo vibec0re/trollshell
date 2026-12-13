@@ -19,20 +19,36 @@
 //!   device (`src/up-device.c:657`), so [`fetch`] walks `EnumerateDevices`
 //!   and keeps the devices [`is_history_battery`] admits: `Type` battery,
 //!   `PowerSupply`, `HasHistory`, and never the display device's path.
-//! - **A row is written only when the value changes** (`src/up-history.c:773`
-//!   for the charge, `:804` for the rate), and only while the state is known
-//!   (`:771`, and `up_device_history_filter` at `src/up-device.c:187`). The
-//!   series is irregular in time, so [`resample`] reads it as a step function
-//!   (a reading stands until the next row) and averages that over fixed time
-//!   buckets. It cannot go into a sparkline as evenly spaced samples.
-//! - **A reading does not stand for ever.** `UPower` re-reads a battery every
-//!   30 or 120 seconds (`UP_DAEMON_SHORT_TIMEOUT`/`LONG_TIMEOUT`,
-//!   `src/up-constants.h:32-33`), and a discharging battery's rate and charge
-//!   move on nearly every read. A row followed by nothing for [`MAX_HOLD`]
-//!   means `UPower` was not reading (the machine slept or was off), not that
-//!   the value stood still, so a reading covers at most that long. Without the
-//!   bound, a laptop suspended overnight on battery would draw the last rate
-//!   before the suspend across the whole night.
+//! - **A row is written only when the value changes**, whatever the state
+//!   does (`src/up-history.c:773` for the charge, `:804` for the rate), and
+//!   only while the state is known (`:771`, and `up_device_history_filter` at
+//!   `src/up-device.c:187`). On Linux the charge is the kernel's integer
+//!   `capacity` (`src/linux/up-device-supply-battery.c:530`), so charge rows
+//!   come in 1 % steps. The series is irregular in time, so [`resample`] reads
+//!   it as a step function (a reading stands until the next row) and averages
+//!   that over fixed time buckets. It cannot go into a sparkline as evenly
+//!   spaced samples.
+//! - **The hold is for discharge.** `UPower` re-reads a battery every 30
+//!   seconds (`UP_DAEMON_SHORT_TIMEOUT`), every 5 while a rate estimate needs
+//!   another read (`UP_DAEMON_ESTIMATE_TIMEOUT`), and every second for 5
+//!   seconds after the AC adapter changes (`src/up-device-battery.c:195-226`).
+//!   A discharging battery's rate moves on nearly every read, so a discharging
+//!   reading followed by nothing for [`MAX_HOLD`] means `UPower` was not
+//!   reading: the machine slept or was off. A reading covers at most that long,
+//!   or a laptop suspended overnight on battery would draw its last rate across
+//!   the whole night. A gap does **not** mean that for a battery that sits at
+//!   one value (full on AC, or held at a charge threshold): it writes no row at
+//!   all for as long as it stays there, while `UPower` keeps reading it. Inside
+//!   the window that costs nothing: the rate reads 0 W on a plateau and asleep
+//!   alike, and the charge draws a straight line across the gap, which is right
+//!   for a suspend and within one 1 % step of right for a plateau. At the
+//!   window's left edge it would lose the day, so the charge is read over the
+//!   whole log `UPower` keeps ([`CHARGE_TIMESPAN`]) and the newest charge
+//!   reading at or before the window's start seeds the start whatever its age
+//!   ([`resample`]). A charge row older than the log is still in `UPower`'s
+//!   memory until it restarts (it culls only when it saves,
+//!   `src/up-history.c:448`); the request does not reach it, so a battery that
+//!   has not moved a percent in over a week draws nothing until it does.
 //! - **Every daemon start appends a marker** to every series: state unknown,
 //!   value 0 (`src/up-history.c:709`). It is not a reading. It ends the one
 //!   before it and is otherwise skipped, or every `systemctl restart upower`
@@ -40,13 +56,14 @@
 //! - **The reply is newest first**: `up_history_copy_array_timespan` walks the
 //!   log backwards (`src/up-history.c:225`). [`resample`] sorts by time.
 //! - **The timespan is cut to 95 %** (`timespan *= 0.95f`,
-//!   `src/up-history.c:224`), so [`FETCH_TIMESPAN`] asks for a little more
-//!   than it needs.
+//!   `src/up-history.c:224`), so [`RATE_TIMESPAN`] and [`CHARGE_TIMESPAN`] ask
+//!   for a little more than they need.
 //! - **A resolution is a cap, not a sample rate.** A reply shorter than
-//!   `resolution` is the raw log; a longer one is averaged into that many time
-//!   slices, split wherever the state changes (`up_history_array_limit_resolution`,
-//!   `src/up-history.c:114`); `0` answers nothing (`:132`).
-//!   [`HISTORY_RESOLUTION`] only bounds the reply, far finer than a bucket.
+//!   `resolution` is the raw log; a longer one is averaged into about that many
+//!   time slices, split wherever the state changes
+//!   (`up_history_array_limit_resolution`, `src/up-history.c:114`); `0`
+//!   answers nothing (`:132`). [`RATE_RESOLUTION`] only bounds the reply, far
+//!   finer than a bucket; [`CHARGE_RESOLUTION`] keeps the charge log raw.
 //!
 //! # The discharge rate
 //!
@@ -55,7 +72,19 @@
 //! battery was discharging; every other known state is 0 W, and so is time
 //! nothing was recorded in. The charge graph draws a line across a gap
 //! instead, since a battery's charge moves from one reading to the next however
-//! long the machine was off.
+//! long the machine was off. A bucket is a 15-minute mean, so for "now" the
+//! value column reads [`BatteryTrace::rate_now`], the newest rate row, instead
+//! of the last bucket.
+//!
+//! # A pass `UPower` did not finish
+//!
+//! A pass makes `3 + 2 × batteries` calls, and a `systemctl restart upower`
+//! can land between any two. A call that meets no owner on the name, a lost
+//! connection or its own deadline ([`upower_did_not_answer`]) fails the whole
+//! pass: nothing is published, so the last good history stays up, and the
+//! next pass comes after [`HISTORY_RETRY`] instead of [`HISTORY_POLL`]. An
+//! error `UPower` *answered* (a device without history, a battery unplugged
+//! mid-pass) costs only that series or that device.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -90,28 +119,42 @@ const _: () = assert!(
         && WINDOW_SECS == 86_400
 );
 
-/// The longest a reading stands without a row after it. See the module docs:
-/// past this, `UPower` was not reading.
+/// The longest a reading stands without a row after it, except the charge
+/// reading that seeds the window's start. See the module docs: past this, a
+/// discharging battery's `UPower` was not reading.
 const MAX_HOLD: u32 = 15 * 60;
 
-/// `GetHistory`'s `timespan`: the window plus one [`MAX_HOLD`], so the reading
-/// standing at the window's left edge is in the reply, and over the 95 %
-/// `UPower` cuts every timespan to (`src/up-history.c:224`):
+/// `GetHistory`'s `timespan` for the rate: the window plus one [`MAX_HOLD`],
+/// so the reading standing at the window's left edge is in the reply, and over
+/// the 95 % `UPower` cuts every timespan to (`src/up-history.c:224`):
 /// `(86 400 + 900) / 0.95 = 91 894.7`.
-const FETCH_TIMESPAN: u32 = 91_895;
+const RATE_TIMESPAN: u32 = 91_895;
 
-/// `GetHistory`'s `resolution`: a bound on the reply's length (see the module
-/// docs). A battery read every 30 seconds writes at most ~3 000 rows in
-/// [`FETCH_TIMESPAN`]; past 1 000 `UPower` averages them into slices of about
-/// a minute and a half, ten to a bucket.
-const HISTORY_RESOLUTION: u32 = 1_000;
+/// `GetHistory`'s `timespan` for the charge: the whole log `UPower` keeps
+/// (`UP_HISTORY_DEFAULT_MAX_DATA_AGE`, seven days, `src/up-history.c:39`), so
+/// the newest charge row at or before the window's start is in the reply
+/// however long ago the charge last moved. Over the 95 % cut:
+/// `604 800 / 0.95 = 636 631.6`.
+const CHARGE_TIMESPAN: u32 = 636_632;
+
+/// `GetHistory`'s `resolution` for the rate: a bound on the reply's length
+/// (see the module docs). A battery read every 30 seconds writes at most
+/// ~3 000 rows in [`RATE_TIMESPAN`]; past 1 000 `UPower` averages them into
+/// slices of about a minute and a half, ten to a bucket.
+const RATE_RESOLUTION: u32 = 1_000;
+
+/// `GetHistory`'s `resolution` for the charge: high enough that the reply is
+/// the raw log. Charge rows come in 1 % steps, at most a few hundred a day, so
+/// [`CHARGE_TIMESPAN`] holds a few thousand at the very most.
+const CHARGE_RESOLUTION: u32 = 10_000;
 
 /// How often the open Power drawer re-reads the history. `UPower` writes a row
-/// at most every 30 seconds and a bucket is 15 minutes.
+/// at most every 30 seconds on a steady battery, and a bucket is 15 minutes.
 const HISTORY_POLL: Duration = Duration::from_mins(1);
 
-/// How soon to try again after `EnumerateDevices` failed: a `systemctl restart
-/// upower` is back in about a second, and the graphs are hidden until then.
+/// How soon to try again after a pass `UPower` did not finish: a `systemctl
+/// restart upower` is back in about a second, and until then the graphs show
+/// the last history read.
 const HISTORY_RETRY: Duration = Duration::from_secs(5);
 
 /// Each call's deadline. These are reads for a drawer someone is looking at.
@@ -154,8 +197,15 @@ pub struct BatteryTrace {
     /// history for this battery.
     pub charge: Vec<f64>,
     /// Discharge rate in watts, oldest first, `0.0` wherever the battery was
-    /// not discharging. Empty when `UPower` answered no rate history.
+    /// not discharging or nothing was recorded. Empty when `UPower` refused
+    /// the rate history.
     pub rate: Vec<f64>,
+    /// The battery's discharge rate now, in watts: the newest rate row's value
+    /// when it was recorded discharging, else `0.0`. `None` when `UPower` sent
+    /// no rate row. A bucket of [`Self::rate`] is a 15-minute mean, which
+    /// reads a fraction of the draw for a quarter of an hour after an unplug
+    /// or a resume; this is what to show as the current draw.
+    pub rate_now: Option<f64>,
 }
 
 /// Which `GetHistory` series.
@@ -172,6 +222,21 @@ impl Kind {
             Self::Charge => "charge",
             Self::Rate => "rate",
         }
+    }
+
+    /// `GetHistory`'s `timespan` and `resolution` for this series.
+    fn request(self) -> (u32, u32) {
+        match self {
+            Self::Charge => (CHARGE_TIMESPAN, CHARGE_RESOLUTION),
+            Self::Rate => (RATE_TIMESPAN, RATE_RESOLUTION),
+        }
+    }
+
+    /// Whether the newest reading at or before the window's start stands
+    /// across the first bucket whatever its age (the charge: a plateau writes
+    /// no rows, see the module docs).
+    fn seeds_the_start(self) -> bool {
+        matches!(self, Self::Charge)
     }
 
     /// What a row reads: its value, or `None` for a row that is not a reading
@@ -238,17 +303,42 @@ impl Coverage {
 /// next row, for at most [`MAX_HOLD`], and the part of that inside each bucket
 /// is added to the bucket. Rows in any order; a row outside the window counts
 /// for the part of its hold inside it.
+///
+/// For the charge, the newest reading at or before the window's start stands
+/// across the first bucket (or until the row after it) whatever its age: a
+/// battery that sat at one value wrote no row since, so that reading is what
+/// the battery read at the start, and [`fill_gaps`] draws on from it.
+///
+/// A window that would start before the epoch (a clock within a day of 1970:
+/// a board with no RTC, before NTP) covers nothing.
 pub(crate) fn resample(rows: &[HistoryRow], kind: Kind, window: Window) -> Vec<Coverage> {
+    let mut out = vec![Coverage::default(); window.buckets];
+    let span = u32::try_from(window.buckets)
+        .ok()
+        .and_then(|n| n.checked_mul(window.bucket));
+    if span.is_none_or(|span| window.end < span) {
+        return out;
+    }
     let mut rows = rows.to_vec();
     rows.sort_by_key(|row| row.0);
-    let mut out = vec![Coverage::default(); window.buckets];
     let start = window.bucket_start(0);
+    let seed = kind
+        .seeds_the_start()
+        .then(|| {
+            rows.iter()
+                .rposition(|&(time, value, state)| time <= start && kind.reading(value, state).is_some())
+        })
+        .flatten();
     for (i, &(time, value, state)) in rows.iter().enumerate() {
         let Some(reading) = kind.reading(value, state) else {
             continue;
         };
         let next = rows.get(i + 1).map_or(u32::MAX, |row| row.0);
-        let until = next.min(time.saturating_add(MAX_HOLD)).min(window.end);
+        let mut until = next.min(time.saturating_add(MAX_HOLD)).min(window.end);
+        if seed == Some(i) {
+            let first_bucket = start.saturating_add(window.bucket);
+            until = until.max(next.min(first_bucket).min(window.end));
+        }
         let from = time.max(start);
         if until <= from {
             continue;
@@ -268,20 +358,21 @@ pub(crate) fn resample(rows: &[HistoryRow], kind: Kind, window: Window) -> Vec<C
     out
 }
 
-/// The drawn series for `coverage`, or empty when no bucket was covered.
+/// The drawn series for `coverage`.
 ///
 /// The charge is each covered bucket's mean, with a straight line across a gap
-/// and the nearest reading past either end. The rate is each bucket's mean
-/// over the whole bucket, uncovered seconds counting as no discharge.
+/// and the nearest reading past either end; with no bucket covered there is no
+/// charge to draw, and it is empty. The rate is each bucket's mean over the
+/// whole bucket, uncovered seconds counting as no discharge, so a rate history
+/// `UPower` answered with nothing in the window (a battery docked all day)
+/// draws 0 W.
 pub(crate) fn finish(kind: Kind, coverage: &[Coverage], bucket: u32) -> Vec<f64> {
-    if !coverage.iter().any(|c| c.covered()) {
-        return Vec::new();
-    }
     match kind {
         Kind::Rate => coverage
             .iter()
             .map(|c| c.integral / f64::from(bucket))
             .collect(),
+        Kind::Charge if !coverage.iter().any(|c| c.covered()) => Vec::new(),
         Kind::Charge => fill_gaps(
             &coverage
                 .iter()
@@ -330,6 +421,14 @@ pub(crate) struct Fetched {
     pub(crate) rate: Option<Vec<HistoryRow>>,
 }
 
+/// The newest row of `rows` that is a reading, as `kind` reads it.
+fn newest_reading(rows: &[HistoryRow], kind: Kind) -> Option<f64> {
+    rows.iter()
+        .filter_map(|&(time, value, state)| kind.reading(value, state).map(|r| (time, r)))
+        .max_by_key(|&(time, _)| time)
+        .map(|(_, reading)| reading)
+}
+
 /// Put every battery's series on `window`, trimmed so they all start at the
 /// first bucket any of them covers. Nothing to draw (no battery covers two
 /// buckets) is the empty history.
@@ -339,6 +438,7 @@ pub(crate) fn assemble(fetched: &[Fetched], window: Window) -> BatteryHistory {
         path: &'a str,
         charge: Option<Vec<Coverage>>,
         rate: Option<Vec<Coverage>>,
+        rate_now: Option<f64>,
     }
 
     let lay = |rows: &Option<Vec<HistoryRow>>, kind| {
@@ -350,6 +450,10 @@ pub(crate) fn assemble(fetched: &[Fetched], window: Window) -> BatteryHistory {
             path: f.path.as_str(),
             charge: lay(&f.charge, Kind::Charge),
             rate: lay(&f.rate, Kind::Rate),
+            rate_now: f
+                .rate
+                .as_deref()
+                .and_then(|rows| newest_reading(rows, Kind::Rate)),
         })
         .collect();
     let first = laid
@@ -369,6 +473,7 @@ pub(crate) fn assemble(fetched: &[Fetched], window: Window) -> BatteryHistory {
             path: l.path.to_owned(),
             charge: draw(l.charge, Kind::Charge),
             rate: draw(l.rate, Kind::Rate),
+            rate_now: l.rate_now,
         })
         .filter(|trace| !trace.charge.is_empty() || !trace.rate.is_empty())
         .collect();
@@ -409,7 +514,7 @@ pub(crate) struct Streaks(HashSet<String>);
 impl Streaks {
     fn failed(&mut self, what: &str, error: &BusError) {
         if self.0.insert(what.to_owned()) {
-            tracing::warn!(what, %error, "upower history: a read failed; its graph is hidden until it answers");
+            tracing::warn!(what, %error, "upower history: a read failed");
         } else {
             tracing::debug!(what, %error, "upower history: a read is still failing");
         }
@@ -422,14 +527,65 @@ impl Streaks {
     }
 }
 
+/// Whether `error` says `UPower` did not answer the call at all, rather than
+/// answering with an error: nothing owns its name (it stopped, or is between
+/// the two halves of a restart), it left without replying (`NoReply`, what the
+/// bus answers for a daemon that exits mid-call), the connection dropped, or
+/// the call ran out of its own deadline. See the module docs: such an error
+/// fails the whole pass.
+fn upower_did_not_answer(error: &BusError) -> bool {
+    error.is_transient()
+        || error.is_timeout()
+        || matches!(
+            error,
+            BusError::Permanent { dbus_name: Some(name), .. }
+                if matches!(
+                    name.as_str(),
+                    "org.freedesktop.DBus.Error.NameHasNoOwner"
+                        | "org.freedesktop.DBus.Error.ServiceUnknown"
+                        | "org.freedesktop.DBus.Error.NoReply"
+                )
+        )
+}
+
+/// How one call of a pass went.
+enum Read<T> {
+    /// `UPower` answered.
+    Answered(T),
+    /// `UPower` answered with an error: that device or series is left out.
+    Refused,
+    /// `UPower` did not answer ([`upower_did_not_answer`]): the pass fails.
+    NoAnswer,
+}
+
+/// Sort one call's `result` into a [`Read`], reporting a failure through
+/// `streaks` under `what`.
+fn read<T>(result: Result<T, BusError>, what: &str, streaks: &mut Streaks) -> Read<T> {
+    match result {
+        Ok(answer) => {
+            streaks.answered(what);
+            Read::Answered(answer)
+        }
+        Err(error) => {
+            streaks.failed(what, &error);
+            if upower_did_not_answer(&error) {
+                Read::NoAnswer
+            } else {
+                Read::Refused
+            }
+        }
+    }
+}
+
 /// One pass over `UPower`: enumerate, keep the history batteries, and read
 /// both series of each. `call` is the builder every call starts from (the
 /// system bus in production, a test's bus in a test).
 ///
-/// `None` when `EnumerateDevices` failed (no `UPower`, or one restarting). A
-/// device whose properties cannot be read is skipped; a series whose
-/// `GetHistory` fails is `None`. Each call is awaited before the next is
-/// built, so no call is ever held unpolled behind another (#1657).
+/// `None` when the pass failed: `EnumerateDevices` failed, or any call met a
+/// `UPower` that did not answer (see the module docs). A device whose
+/// properties `UPower` refused is skipped; a series whose `GetHistory` it
+/// refused is `None`. Each call is awaited before the next is built, so no
+/// call is ever held unpolled behind another (#1657).
 pub(crate) async fn fetch<C>(call: &C, streaks: &mut Streaks) -> Option<Vec<Fetched>>
 where
     C: Fn() -> CallBuilder<()>,
@@ -444,20 +600,12 @@ where
         .no_auto_start()
         .send::<Vec<OwnedObjectPath>>()
         .await;
-    let paths = match paths {
-        Ok(paths) => {
-            streaks.answered(ENUMERATE);
-            paths
-        }
-        Err(error) => {
-            streaks.failed(ENUMERATE, &error);
-            return None;
-        }
+    let Read::Answered(paths) = read(paths, ENUMERATE, streaks) else {
+        return None;
     };
     let mut out = Vec::new();
     for path in &paths {
         let path = path.as_str();
-        let what = format!("{path} properties");
         let props = call()
             .at_path(path)
             .iface("org.freedesktop.DBus.Properties")
@@ -467,21 +615,23 @@ where
             .no_auto_start()
             .send::<HashMap<String, OwnedValue>>()
             .await;
-        let props = match props {
-            Ok(props) => {
-                streaks.answered(&what);
-                props
-            }
-            Err(error) => {
-                streaks.failed(&what, &error);
-                continue;
-            }
+        let props = match read(props, &format!("{path} properties"), streaks) {
+            Read::Answered(props) => props,
+            Read::Refused => continue,
+            Read::NoAnswer => return None,
         };
         if !is_history_battery(path, &props) {
             continue;
         }
-        let charge = history(call, path, Kind::Charge, streaks).await;
-        let rate = history(call, path, Kind::Rate, streaks).await;
+        let mut series = [None, None];
+        for (slot, kind) in series.iter_mut().zip([Kind::Charge, Kind::Rate]) {
+            *slot = match history(call, path, kind, streaks).await {
+                Read::Answered(rows) => Some(rows),
+                Read::Refused => None,
+                Read::NoAnswer => return None,
+            };
+        }
+        let [charge, rate] = series;
         out.push(Fetched {
             path: path.to_owned(),
             charge,
@@ -492,41 +642,27 @@ where
 }
 
 /// One `GetHistory` call, its failure reported through `streaks`.
-async fn history<C>(
-    call: &C,
-    path: &str,
-    kind: Kind,
-    streaks: &mut Streaks,
-) -> Option<Vec<HistoryRow>>
+async fn history<C>(call: &C, path: &str, kind: Kind, streaks: &mut Streaks) -> Read<Vec<HistoryRow>>
 where
     C: Fn() -> CallBuilder<()>,
 {
-    let what = format!("{path} GetHistory({})", kind.wire());
+    let (timespan, resolution) = kind.request();
     let rows = call()
         .at_path(path)
         .iface(DEVICE_IFACE)
         .method("GetHistory")
-        .args((kind.wire(), FETCH_TIMESPAN, HISTORY_RESOLUTION))
+        .args((kind.wire(), timespan, resolution))
         .timeout(CALL_TIMEOUT)
         .no_auto_start()
         .send::<Vec<HistoryRow>>()
         .await;
-    match rows {
-        Ok(rows) => {
-            streaks.answered(&what);
-            Some(rows)
-        }
-        Err(error) => {
-            streaks.failed(&what, &error);
-            None
-        }
-    }
+    read(rows, &format!("{path} GetHistory({})", kind.wire()), streaks)
 }
 
-/// The poll cadence: [`HISTORY_RETRY`] right after `UPower` could not be
-/// enumerated, [`HISTORY_POLL`] otherwise.
-fn cadence(enumerate_failed: bool) -> Duration {
-    if enumerate_failed {
+/// The poll cadence: [`HISTORY_RETRY`] right after a pass `UPower` did not
+/// finish, [`HISTORY_POLL`] otherwise.
+fn cadence(pass_failed: bool) -> Duration {
+    if pass_failed {
         HISTORY_RETRY
     } else {
         HISTORY_POLL
@@ -542,8 +678,11 @@ fn unix_now() -> u32 {
 
 /// The history poll: while `active` (the Power drawer is on screen), read
 /// `UPower` at once and then every [`HISTORY_POLL`], and publish what it
-/// answers to `writer`; while not, read nothing. A failed enumeration
-/// publishes the empty history, which hides the graphs.
+/// answers to `writer`; while not, read nothing. A failed pass publishes
+/// nothing and tries again after [`HISTORY_RETRY`], so the graphs keep the last
+/// history read, the way the Charge row keeps `UPower`'s last values while it
+/// is gone. With no history ever read, `writer` stays empty and the graphs
+/// stay hidden.
 pub(crate) async fn poll<C>(active: Mutable<bool>, writer: Mutable<BatteryHistory>, call: C)
 where
     C: Fn() -> CallBuilder<()> + Clone + Send + Sync + 'static,
@@ -566,24 +705,24 @@ async fn poll_with<C, K>(
     // `FnMut() -> Fut` sampler needs (see `app_usage::poll_loop`). The streak
     // set is moved into each pass and back, so no lock is held across an await.
     let streaks = Arc::new(Mutex::new(Streaks::default()));
-    let enumerate_failed = Arc::new(AtomicBool::new(false));
-    let failed = enumerate_failed.clone();
+    let pass_failed = Arc::new(AtomicBool::new(false));
+    let failed = pass_failed.clone();
     gated_poll(
         active,
         move || cadence(failed.load(Ordering::Relaxed)),
         writer,
         move || {
-            let (call, streaks, enumerate_failed) =
-                (call.clone(), streaks.clone(), enumerate_failed.clone());
+            let (call, streaks, pass_failed) =
+                (call.clone(), streaks.clone(), pass_failed.clone());
             async move {
                 let mut own =
                     std::mem::take(&mut *streaks.lock().unwrap_or_else(PoisonError::into_inner));
                 let fetched = fetch(&call, &mut own).await;
                 *streaks.lock().unwrap_or_else(PoisonError::into_inner) = own;
-                enumerate_failed.store(fetched.is_none(), Ordering::Relaxed);
-                Some(fetched.map_or_else(BatteryHistory::default, |fetched| {
-                    assemble(&fetched, Window::ending(unix_now()))
-                }))
+                pass_failed.store(fetched.is_none(), Ordering::Relaxed);
+                // `None` leaves `writer` as it is: `gated_poll` publishes only
+                // a `Some`.
+                fetched.map(|fetched| assemble(&fetched, Window::ending(unix_now())))
             }
         },
     )
@@ -593,10 +732,11 @@ async fn poll_with<C, K>(
 #[cfg(test)]
 mod tests {
     use super::{
-        BatteryHistory, BatteryTrace, Coverage, FETCH_TIMESPAN, Fetched, HISTORY_POLL,
-        HISTORY_RETRY, HistoryRow, Kind, MAX_HOLD, Window, assemble, cadence, fill_gaps, finish,
-        is_history_battery, resample,
+        BatteryHistory, BatteryTrace, CHARGE_TIMESPAN, Coverage, Fetched, HISTORY_POLL,
+        HISTORY_RETRY, HistoryRow, Kind, MAX_HOLD, RATE_TIMESPAN, Window, assemble, cadence,
+        fill_gaps, finish, is_history_battery, resample, upower_did_not_answer,
     };
+    use hytte_bus::BusError;
     use std::collections::HashMap;
     use std::time::Duration;
     use zbus::zvariant::OwnedValue;
@@ -780,8 +920,10 @@ mod tests {
 
     // ── Drawing a series ─────────────────────────────────────────────────────
 
-    /// The charge draws a straight line across a gap and holds past either end;
-    /// the rate counts uncovered time as no discharge.
+    /// The charge draws a straight line across a gap and holds past either end,
+    /// and with nothing covered there is no charge to draw; the rate counts
+    /// uncovered time as no discharge, so an answered rate history with nothing
+    /// in the window draws 0 W.
     #[test]
     fn gaps_fill_by_kind() {
         assert_eq!(
@@ -794,6 +936,7 @@ mod tests {
         };
         let none = Coverage::default();
         assert_eq!(finish(Kind::Rate, &[half, none], 100), vec![4.0, 0.0]);
+        assert_eq!(finish(Kind::Rate, &[none, none], 100), vec![0.0, 0.0]);
         assert_eq!(finish(Kind::Charge, &[none, none], 100), Vec::<f64>::new());
     }
 
@@ -873,11 +1016,13 @@ mod tests {
                     path: "/bat0".to_owned(),
                     charge: vec![50.0; 4],
                     rate: vec![4.0; 4],
+                    rate_now: Some(4.0),
                 },
                 BatteryTrace {
                     path: "/bat1".to_owned(),
                     charge: vec![90.0; 4],
                     rate: vec![0.0; 4],
+                    rate_now: Some(0.0),
                 },
             ]
         );
@@ -918,25 +1063,212 @@ mod tests {
     }
 
     /// `GetHistory` keeps rows newer than 95 % of the timespan
-    /// (`src/up-history.c:224`). What is left must still reach one hold behind
-    /// the window, or the reading standing at its left edge is not in the
-    /// reply.
+    /// (`src/up-history.c:224`). What is left must still reach, for the rate,
+    /// one hold behind the window, or the reading standing at its left edge is
+    /// not in the reply; and for the charge, the seven days `UPower` keeps
+    /// (`UP_HISTORY_DEFAULT_MAX_DATA_AGE`, `src/up-history.c:39`).
     #[test]
-    fn the_fetch_timespan_survives_upowers_cut() {
-        let kept = f64::from(FETCH_TIMESPAN) * 0.95;
-        assert!(kept >= f64::from(86_400 + MAX_HOLD), "{kept}");
-        assert!(
-            kept < f64::from(86_400 + MAX_HOLD) + 1.0,
-            "no more than it needs: {kept}"
-        );
+    fn the_fetch_timespans_survive_upowers_cut() {
+        for (timespan, needed) in [(RATE_TIMESPAN, 86_400 + MAX_HOLD), (CHARGE_TIMESPAN, 604_800)] {
+            let kept = f64::from(timespan) * 0.95;
+            assert!(kept >= f64::from(needed), "{timespan}: {kept}");
+            assert!(kept < f64::from(needed) + 1.0, "no more than it needs: {kept}");
+        }
+        assert_eq!(Kind::Rate.request(), (91_895, 1_000));
+        assert_eq!(Kind::Charge.request(), (636_632, 10_000));
     }
 
-    /// Slow while `UPower` answers, quick right after it did not.
+    /// Slow while `UPower` answers, quick right after a pass it did not finish.
     #[test]
-    fn the_cadence_retries_soon_after_a_failed_enumeration() {
+    fn the_cadence_retries_soon_after_a_failed_pass() {
         assert_eq!(cadence(false), HISTORY_POLL);
         assert_eq!(cadence(true), HISTORY_RETRY);
         assert!(HISTORY_RETRY < HISTORY_POLL);
+    }
+
+    /// The errors that fail a pass are the ones where `UPower` did not answer:
+    /// no owner on its name, a daemon that left without replying, a lost
+    /// connection, the call's own deadline. An error `UPower` answered costs
+    /// only that series.
+    ///
+    /// **Falsified** by reading every error as no answer (a device without
+    /// history then fails every pass), or none (a restart between two calls
+    /// publishes half a pass).
+    #[test]
+    fn only_a_upower_that_did_not_answer_fails_the_pass() {
+        let named = |name: &str| BusError::Permanent {
+            reason: "x".to_owned(),
+            dbus_name: Some(name.to_owned()),
+        };
+        for name in [
+            "org.freedesktop.DBus.Error.NameHasNoOwner",
+            "org.freedesktop.DBus.Error.ServiceUnknown",
+            "org.freedesktop.DBus.Error.NoReply",
+        ] {
+            assert!(upower_did_not_answer(&named(name)), "{name}");
+        }
+        assert!(upower_did_not_answer(&BusError::Timeout {
+            reason: "call timeout".to_owned()
+        }));
+        assert!(upower_did_not_answer(&BusError::Transient {
+            source: zbus::Error::InputOutput(std::sync::Arc::new(std::io::Error::other("gone"))),
+        }));
+        for name in [
+            "org.freedesktop.UPower.GeneralError",
+            "org.freedesktop.DBus.Error.Failed",
+            "org.freedesktop.DBus.Error.UnknownObject",
+        ] {
+            assert!(!upower_did_not_answer(&named(name)), "{name}");
+        }
+    }
+
+    // ── Review #1666: a battery that sat at one value ──────────────────────
+
+    /// A battery that sits full on AC writes no row while it stays full: a row
+    /// is written only when the value changes (`src/up-history.c:773`, `:804`)
+    /// and Linux reads the integer sysfs `capacity`
+    /// (`src/linux/up-device-supply-battery.c:530`). Charged to 100 % 30 h
+    /// ago and unplugged an hour ago, the day is known: 100 % until the unplug.
+    /// The 100 % row carries `CHARGING`, not `FULL`: the row is written when
+    /// the value reaches 100, and the later flip to fully-charged changes no
+    /// value, so it writes no charge row.
+    ///
+    /// **Falsified** by dropping the charge's seed (the span is the last hour).
+    #[test]
+    fn a_battery_that_sat_full_draws_the_whole_day() {
+        let now = 1_000_000;
+        let w = Window::ending(now);
+        let charge: Vec<HistoryRow> = vec![
+            (now - 30 * 3_600, 100.0, CHARGING),
+            (now - 3_600, 99.0, DISCHARGING),
+            (now - 1_800, 98.0, DISCHARGING),
+        ];
+        let history = assemble(&[fetched("/bat0", Some(charge), Some(vec![]))], w);
+        assert_eq!(
+            history.span,
+            Duration::from_hours(24),
+            "UPower knows the whole day; the graph says {:?}",
+            history.span
+        );
+        assert_eq!(history.batteries[0].charge.first(), Some(&100.0));
+    }
+
+    /// The same battery, still plugged in: one row, 30 h old. The graph must
+    /// not vanish while the charge is known to be 100 %, and the discharge
+    /// reads 0 W all day.
+    #[test]
+    fn a_battery_full_for_more_than_a_day_still_draws() {
+        let now = 1_000_000;
+        let w = Window::ending(now);
+        let history = assemble(
+            &[fetched(
+                "/bat0",
+                Some(vec![(now - 30 * 3_600, 100.0, FULL)]),
+                Some(vec![(now - 30 * 3_600, 0.0, FULL)]),
+            )],
+            w,
+        );
+        assert!(!history.batteries.is_empty(), "the graphs are hidden");
+        assert_eq!(history.batteries[0].charge, vec![100.0; 96]);
+        assert_eq!(history.batteries[0].rate, vec![0.0; 96]);
+        assert_eq!(history.batteries[0].rate_now, Some(0.0));
+    }
+
+    /// Only the charge is seeded, and only by the newest reading at or before
+    /// the start: an older one, a marker, or a rate leaves the start alone, and
+    /// a row inside the first bucket ends the seed there.
+    #[test]
+    fn the_seed_is_the_newest_charge_reading_before_the_start() {
+        // `window()` starts at 1 000, so a reading at 50 is past its hold
+        // (50 + 900 = 950) before the window opens.
+        let rows: Vec<HistoryRow> = vec![(10, 10.0, DISCHARGING), (50, 40.0, DISCHARGING)];
+        let laid = resample(&rows, Kind::Charge, window());
+        assert_eq!(seconds(&laid), vec![100.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(means(&laid)[0], Some(40.0), "the newest reading seeds");
+        assert_eq!(
+            seconds(&resample(&rows, Kind::Rate, window())),
+            vec![0.0; 6],
+            "the rate keeps its hold"
+        );
+
+        let marker_last: Vec<HistoryRow> = vec![(50, 40.0, DISCHARGING), (60, 0.0, UNKNOWN)];
+        let laid = resample(&marker_last, Kind::Charge, window());
+        assert_eq!(
+            seconds(&laid).first(),
+            Some(&0.0),
+            "a marker after the reading ends it, as it does inside the window"
+        );
+
+        let next_inside: Vec<HistoryRow> = vec![(50, 40.0, DISCHARGING), (1_030, 39.0, DISCHARGING)];
+        let laid = resample(&next_inside, Kind::Charge, window());
+        assert_eq!(seconds(&laid).first(), Some(&100.0));
+        assert_eq!(means(&laid)[0], Some((30.0 * 40.0 + 70.0 * 39.0) / 100.0));
+    }
+
+    // ── Review #1666: the model from its other side ──────────────────────────
+
+    /// A rate recorded in any state but discharging is no discharge, not only
+    /// a charging one: a full battery whose firmware reports a non-zero
+    /// `power_now` on AC reads 0 W.
+    #[test]
+    fn only_discharging_counts_as_discharge() {
+        for state in [1, 3, 4, 5, 6] {
+            assert_eq!(Kind::Rate.reading(12.0, state), Some(0.0), "state {state}");
+        }
+    }
+
+    /// A battery whose charge history `UPower` refused still draws its
+    /// discharge: the trim reads every series, not only the charge.
+    #[test]
+    fn a_battery_with_only_rate_history_still_draws_its_discharge() {
+        let only_rate = fetched("/bat0", None, Some(vec![(1_000, 8.0, DISCHARGING)]));
+        let history = assemble(&[only_rate], window());
+        assert_eq!(history.batteries.len(), 1, "{history:?}");
+        assert_eq!(history.batteries[0].rate, vec![8.0; 6]);
+        assert!(history.batteries[0].charge.is_empty());
+    }
+
+    /// The draw now is the newest rate row, read as discharge, not the last
+    /// bucket's 15-minute mean: two minutes after an unplug at 8 W the bucket
+    /// reads 8 × 120 / 900 W, and `rate_now` reads 8 W.
+    ///
+    /// **Falsified** by taking the oldest row, or the row's raw value whatever
+    /// its state.
+    #[test]
+    fn the_draw_now_is_the_newest_rate_row() {
+        let now = 1_000_000;
+        let rate: Vec<HistoryRow> = vec![
+            (now - 120, 8.0, DISCHARGING),
+            (now - 3_000, 25.0, CHARGING),
+            (now - 2_000, 0.0, UNKNOWN),
+        ];
+        let history = assemble(&[fetched("/bat0", None, Some(rate))], Window::ending(now));
+        let bat0 = &history.batteries[0];
+        assert_eq!(bat0.rate_now, Some(8.0));
+        assert!(bat0.rate.last().is_some_and(|&r| r < 2.0), "{:?}", bat0.rate.last());
+
+        // Rows 1 000 s back, so they cover two buckets and there is a line.
+        let charging = fetched("/bat0", None, Some(vec![(now - 1_000, 25.0, CHARGING)]));
+        let history = assemble(&[charging], Window::ending(now));
+        assert_eq!(history.batteries[0].rate_now, Some(0.0), "charging is no draw");
+
+        let refused = fetched("/bat0", Some(vec![(now - 1_000, 50.0, CHARGING)]), None);
+        let history = assemble(&[refused], Window::ending(now));
+        assert_eq!(history.batteries[0].rate_now, None);
+    }
+
+    /// A clock within a day of the epoch (a board with no RTC before NTP) must
+    /// not underflow the bucket arithmetic: the window would start before 1970,
+    /// so nothing is drawn.
+    ///
+    /// **Falsified** by dropping the early return: `attempt to subtract with
+    /// overflow`.
+    #[test]
+    fn a_clock_near_the_epoch_does_not_underflow() {
+        let w = Window::ending(1_000);
+        let laid = resample(&[(950, 50.0, DISCHARGING)], Kind::Charge, w);
+        assert!(laid.iter().all(|c| c.seconds <= 900.0), "{laid:?}");
+        assert_eq!(laid.len(), 96);
     }
 
     // ── Which devices ────────────────────────────────────────────────────────

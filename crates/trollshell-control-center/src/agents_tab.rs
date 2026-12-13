@@ -1,6 +1,7 @@
 //! The **Agents** tab (#947 phase P4, spec
 //! `docs/superpowers/specs/2026-09-07-agentic-desktop-design.md` §10) — the
-//! hyperhive roster, read-only, polled straight off `host.sock`.
+//! hyperhive roster, read-only, polled straight off `host.sock` - or, with
+//! `agents.toml`'s `swarm` set, off the swarm's API (see [`swarm_answer`]).
 //!
 //! # What it is
 //!
@@ -141,6 +142,8 @@ use hytte_plugin_agents::model::{
     Agent, AgentName, Hive, PendingApprovals, Status, agent_url, group,
 };
 use hytte_plugin_agents::plugin::detail_line;
+use hytte_plugin_agents::poll::SwarmEnv;
+use hytte_plugin_agents::swarm::{self, RefusedToken, Swarmctl};
 use hytte_plugin_agents::view::{age, parse_set_at};
 use hytte_plugin_agents::window as agent_window;
 
@@ -475,6 +478,12 @@ pub(crate) fn placeholder(hive: &Hive, socket: &str) -> Option<(String, String)>
     Some((title, detail))
 }
 
+/// Where this tab's roster comes from, for the words that name it: the swarm
+/// in swarm mode, the socket path otherwise.
+fn origin(cfg: &AgentsConfig) -> &str {
+    cfg.swarm.as_deref().unwrap_or(&cfg.socket)
+}
+
 /// Whether the sidebar already holds exactly these agents.
 ///
 /// Set equality, order-insensitive, for the reason `plugins_tab`'s twin is:
@@ -654,6 +663,8 @@ struct AgentsState {
     /// that keeps a slow hive from stacking connections, and so keeps a stale
     /// answer from landing after a newer one. See [`AgentsState::claim`].
     in_flight: Rc<Cell<bool>>,
+    /// What a swarm-mode poll runs and remembers (`agents.toml`'s `swarm`).
+    swarm: Rc<SwarmPoll>,
     /// How a click reaches the outside world, injected for the tests. An
     /// `Rc<RefCell<…>>` rather than a plain field because the handlers hold a
     /// `WeakAgentsState` cloned at connect time, so a test that swaps the
@@ -753,6 +764,7 @@ struct WeakAgentsState {
     urls_wanted: Rc<Cell<bool>>,
     probe: Rc<RefCell<agent_window::Probe>>,
     in_flight: Rc<Cell<bool>>,
+    swarm: Rc<SwarmPoll>,
     actions: Rc<RefCell<Actions>>,
     unassigned_group: glib::WeakRef<adw::PreferencesGroup>,
     unassigned_rows: Rc<RefCell<Vec<adw::ActionRow>>>,
@@ -829,6 +841,7 @@ impl AgentsState {
             urls_wanted: self.urls_wanted.clone(),
             probe: self.probe.clone(),
             in_flight: self.in_flight.clone(),
+            swarm: self.swarm.clone(),
             actions: self.actions.clone(),
             unassigned_group: self.unassigned_group.downgrade(),
             presentation: self.presentation.clone(),
@@ -882,6 +895,7 @@ impl WeakAgentsState {
             urls_wanted: self.urls_wanted.clone(),
             probe: self.probe.clone(),
             in_flight: self.in_flight.clone(),
+            swarm: self.swarm.clone(),
             actions: self.actions.clone(),
             unassigned_group: self.unassigned_group.upgrade()?,
             presentation: self.presentation.clone(),
@@ -1116,6 +1130,7 @@ fn build_tab(cfg: AgentsConfig) -> (adw::BreakpointBin, AgentsState) {
     breakpoint.add_setter(&split, "collapsed", Some(&true.to_value()));
     bin.add_breakpoint(breakpoint);
 
+    let swarm_mode = cfg.swarm.is_some();
     let state = AgentsState {
         split,
         list,
@@ -1130,9 +1145,16 @@ fn build_tab(cfg: AgentsConfig) -> (adw::BreakpointBin, AgentsState) {
         parked: Rc::new(RefCell::new(None)),
         view: Rc::new(Cell::new(AgentsView::Uninit)),
         selecting: Rc::new(Cell::new(false)),
-        urls_wanted: Rc::new(Cell::new(true)),
-        probe: Rc::new(RefCell::new(agent_window::Probe::path())),
+        // The swarm has no `Urls` verb, and the companion window reads
+        // `host.sock`, so neither is offered in swarm mode.
+        urls_wanted: Rc::new(Cell::new(!swarm_mode)),
+        probe: Rc::new(RefCell::new(if swarm_mode {
+            agent_window::Probe::fixed(false)
+        } else {
+            agent_window::Probe::path()
+        })),
         in_flight: Rc::new(Cell::new(false)),
+        swarm: Rc::new(SwarmPoll::from_env()),
         actions: Rc::new(RefCell::new(Actions::default())),
         unassigned_group,
         unassigned_rows: Rc::new(RefCell::new(Vec::new())),
@@ -1738,6 +1760,50 @@ fn name_for_row(state: &AgentsState, row: &gtk::ListBoxRow) -> Option<String> {
 
 // ── The poll ─────────────────────────────────────────────────────────────────
 
+/// What a swarm-mode poll runs and remembers between ticks: the program that
+/// prints the token, the CA to trust, and the token the gateway refused even
+/// fresh (the plugin's own latch, so a login the gateway refuses is not
+/// refreshed every tick).
+struct SwarmPoll {
+    env: RefCell<SwarmEnv>,
+    refused: RefusedToken,
+}
+
+impl SwarmPoll {
+    fn from_env() -> Self {
+        Self {
+            env: RefCell::new(SwarmEnv::from_env()),
+            refused: RefusedToken::default(),
+        }
+    }
+}
+
+/// One swarm roster, answered the way a `host.sock` `AgentStatus` is, so
+/// [`on_status`] folds both the same.
+///
+/// `swarmctl` and the HTTPS call block, so they run off the runtime's workers.
+async fn swarm_answer(
+    swarm: String,
+    env: SwarmEnv,
+    refused: RefusedToken,
+) -> Result<Response, HiveError> {
+    tokio::task::spawn_blocking(move || {
+        let tokens = Swarmctl::new(env.bin.clone(), swarm.clone());
+        swarm::fetch_status(&swarm, &tokens, env.ca_file.as_deref(), &refused).map(|roster| {
+            Response {
+                agent_statuses: Some(roster.rows),
+                ..Response::default()
+            }
+        })
+    })
+    .await
+    .unwrap_or_else(|e| {
+        Err(HiveError::Protocol {
+            reason: format!("the roster fetch stopped unexpectedly: {e}"),
+        })
+    })
+}
+
 /// One tick: ask for the roster — **unless the last ask is still
 /// outstanding**, in which case this tick is skipped.
 ///
@@ -1755,6 +1821,25 @@ fn refresh(state: &AgentsState) {
         tracing::debug!("an AgentStatus round trip is still in flight — skipping this tick");
         return;
     };
+    if let Some(swarm) = state.cfg.swarm.clone() {
+        let (env, refused) = (
+            state.swarm.env.borrow().clone(),
+            state.swarm.refused.clone(),
+        );
+        let weak = state.downgrade();
+        spawn_on_runtime(
+            async move { swarm_answer(swarm, env, refused).await },
+            move |answer| {
+                drop(slot);
+                if let Some(state) = weak.upgrade() {
+                    on_status(&state, &answer);
+                    // The swarm carries no approval queue.
+                    apply_unassigned(&state, None);
+                }
+            },
+        );
+        return;
+    }
     let socket = PathBuf::from(&state.cfg.socket);
     let weak = state.downgrade();
     spawn_on_runtime(
@@ -2079,7 +2164,7 @@ fn on_screen_order(state: &AgentsState) -> Vec<String> {
 /// its own wording because "the hive has none" and "we could not ask" are
 /// different sentences.
 fn up_rows(state: &AgentsState, snapshot: &Hive) -> Option<Vec<RowModel>> {
-    if let Some((title, detail)) = placeholder(snapshot, &state.cfg.socket) {
+    if let Some((title, detail)) = placeholder(snapshot, origin(&state.cfg)) {
         set_placeholder(state, &title, &detail);
         return None;
     }
@@ -2088,7 +2173,15 @@ fn up_rows(state: &AgentsState, snapshot: &Hive) -> Option<Vec<RowModel>> {
         set_placeholder(
             state,
             "No agents",
-            &format!("the hive at {} manages none", state.cfg.socket),
+            &format!(
+                "the {} at {} manages none",
+                if state.cfg.swarm.is_some() {
+                    "swarm"
+                } else {
+                    "hive"
+                },
+                origin(&state.cfg)
+            ),
         );
         return None;
     }
@@ -3175,6 +3268,8 @@ mod gtk_tests {
     use hytte_plugin_agents::hive::wire::{
         AgentStatusRow, Approval, ApprovalStatus, HOST_SOCK_VERSION, Response,
     };
+    use hytte_plugin_agents::model::Hive;
+    use hytte_plugin_agents::poll::SwarmEnv;
     use hytte_plugin_agents::window as agent_window;
 
     /// Run the GTK main loop until it has nothing left to dispatch, so a
@@ -4365,6 +4460,113 @@ mod gtk_tests {
             !state.detail.config_repo.is_sensitive(),
             "an absent forge is still a dead row, not a guess"
         );
+        dismiss(&window);
+    }
+
+    /// A swarm gateway on loopback that answers every `GET` with `roster`.
+    fn swarm_gateway(roster: &'static str) -> String {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let origin = format!("http://{}", listener.local_addr().expect("addr"));
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let (mut raw, mut buf) = (Vec::new(), [0u8; 1024]);
+                while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => raw.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 200 X\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{roster}",
+                        roster.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        origin
+    }
+
+    /// A `swarmctl` that prints `output` and exits with `code`.
+    fn fake_swarmctl(dir: &std::path::Path, output: &str, code: i32) -> String {
+        use std::os::unix::fs::PermissionsExt as _;
+        let bin = dir.join("swarmctl");
+        std::fs::write(&bin, format!("#!/bin/sh\n{output}\nexit {code}\n")).expect("script");
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        bin.display().to_string()
+    }
+
+    /// **In swarm mode the tab reads the swarm, and never dials the socket.**
+    /// Its config names a live scripted socket as well as a swarm; the roster
+    /// that lands is the swarm's, the socket sees no request, and the pane
+    /// offers neither the companion window nor a `Urls` fetch.
+    ///
+    /// Mutation (run, verified red): take the `state.cfg.swarm` branch out of
+    /// `refresh` and the socket's roster lands instead.
+    #[gtk::test]
+    fn swarm_mode_reads_the_roster_from_the_swarm_and_never_dials_the_socket() {
+        let socket = scripted(|_, _| Some((Duration::ZERO, roster_line(&["from-socket"]))));
+        let origin = swarm_gateway(
+            r#"[{"name":"iris","hive":"pr1ma","freshness":"fresh","snapshot":{"running":true},"wanted":"up"}]"#,
+        );
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = AgentsConfig {
+            swarm: Some(origin),
+            ..socket.cfg()
+        };
+        let (bin, state) = build_tab(cfg);
+        *state.swarm.env.borrow_mut() = SwarmEnv {
+            bin: fake_swarmctl(dir.path(), "echo token", 0),
+            ca_file: None,
+        };
+        let window = present(&bin, 900);
+
+        refresh(&state);
+        pump_until(|| state.snapshot.borrow().agents().len() == 1, 10);
+        let names: Vec<String> = state
+            .snapshot
+            .borrow()
+            .agents()
+            .iter()
+            .map(|a| a.name.as_str().to_owned())
+            .collect();
+        assert_eq!(names, vec!["iris".to_owned()], "the swarm's roster landed");
+        assert!(socket.seen().is_empty(), "{:?}", socket.seen());
+        assert!(!state.urls_wanted.get(), "the swarm has no Urls verb");
+        assert!(
+            !state.probe.borrow_mut().available(),
+            "the companion window reads host.sock, so it is not offered"
+        );
+        dismiss(&window);
+    }
+
+    /// A swarm that cannot be read is a placeholder naming the swarm, not an
+    /// empty roster and not a socket error.
+    #[gtk::test]
+    fn an_unreadable_swarm_is_a_placeholder_that_names_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = AgentsConfig {
+            socket: "/run/test/host.sock".to_owned(),
+            swarm: Some("swarm.example.org".to_owned()),
+            ..AgentsConfig::default()
+        };
+        let (bin, state) = build_tab(cfg);
+        *state.swarm.env.borrow_mut() = SwarmEnv {
+            bin: fake_swarmctl(dir.path(), "echo 'Error: not logged in' >&2", 1),
+            ca_file: None,
+        };
+        let window = present(&bin, 900);
+
+        refresh(&state);
+        pump_until(|| !matches!(*state.snapshot.borrow(), Hive::Connecting), 10);
+        let snapshot = state.snapshot.borrow();
+        let (_, detail) = super::placeholder(&snapshot, super::origin(&state.cfg))
+            .expect("an unreadable swarm is not Up");
+        assert!(detail.contains("swarm.example.org"), "{detail}");
+        assert!(!detail.contains("host.sock"), "{detail}");
+        drop(snapshot);
         dismiss(&window);
     }
 

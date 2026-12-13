@@ -1288,7 +1288,7 @@ pub(super) fn slot_visible_mutable() -> Mutable<bool> {
 /// Test seam: set what [`slot_visible_mutable`] reads, as [`publish_visibility`]
 /// would, without a registered `PluginHandles`. Lets `modal`'s gate tests
 /// drive the sidebar arm of the mpris gate (#1667 item 4).
-#[cfg(test)]
+#[cfg(all(test, feature = "system-tests"))]
 pub(crate) fn set_slot_visible_for_test(visible: bool) {
     slot_visible_mutable().set(visible);
 }

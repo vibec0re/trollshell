@@ -1056,7 +1056,7 @@ mod tests {
         }
     }
 
-    /// A battery that has not moved a percent in more than the 7 days UPower
+    /// A battery that has not moved a percent in more than the 7 days `UPower`
     /// answers from has no charge row to seed from, but its live `Percentage`
     /// is known: a flat line across the whole day, and the caption does not
     /// claim a short history.
@@ -1074,7 +1074,11 @@ mod tests {
                 &[fetched_live("/bat0", Some(charge), Some(vec![]), 83.0)],
                 w,
             );
-            assert_eq!(history.span, super::HISTORY_WINDOW, "caption must read 24 h");
+            assert_eq!(
+                history.span,
+                super::HISTORY_WINDOW,
+                "caption must read 24 h"
+            );
             assert_eq!(history.batteries[0].charge, vec![83.0; 96]);
             assert_eq!(history.batteries[0].rate, vec![0.0; 96]);
         }

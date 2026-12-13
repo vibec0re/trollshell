@@ -101,11 +101,10 @@ impl Swarmctl {
         }
         let scratch = || tempfile::tempfile().map_err(|e| format!("no scratch file: {e}"));
         let (mut stdout, mut stderr) = (scratch()?, scratch()?);
-        let mut child = cmd
-            .stdin(Stdio::null())
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::from(stdout.try_clone().map_err(|e| e.to_string())?))
-            .stderr(Stdio::from(stderr.try_clone().map_err(|e| e.to_string())?))
-            .spawn()
+            .stderr(Stdio::from(stderr.try_clone().map_err(|e| e.to_string())?));
+        let mut child = spawn_retrying_busy(&mut cmd)
             .map_err(|e| format!("could not run {}: {e}", self.bin))?;
         let started = Instant::now();
         let status = loop {
@@ -127,6 +126,24 @@ impl Swarmctl {
             }
         };
         Ok((status, kept(&mut stdout), kept(&mut stderr)))
+    }
+}
+
+/// Spawn `cmd`, trying again a few times while the kernel says the program is
+/// busy (`ETXTBSY`): it refuses to execute a file that something still has open
+/// for writing, and another thread's `fork` can briefly hold a copy of a
+/// descriptor this process just closed. Go's `os/exec` retries the same way. A
+/// real `swarmctl` is never being written, so this costs nothing there.
+fn spawn_retrying_busy(cmd: &mut Command) -> std::io::Result<std::process::Child> {
+    let mut tries = 0;
+    loop {
+        match cmd.spawn() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 5 => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            result => return result,
+        }
     }
 }
 
@@ -827,14 +844,35 @@ mod tests {
 
     /// A stand-in `swarmctl`: a script that records its arguments.
     ///
-    /// Each script gets its own file name: executing a path another test just
-    /// wrote can fail with `ETXTBSY` while a sibling thread still has it open.
+    /// A script another test thread's `fork` still holds a write descriptor of
+    /// cannot be executed (`ETXTBSY`), whatever its name; [`Swarmctl`] retries
+    /// that spawn, so a test needs nothing here.
     fn fake_swarmctl(dir: &std::path::Path, name: &str, body: &str) -> String {
         use std::os::unix::fs::PermissionsExt as _;
         let path = dir.join(name);
         std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("script");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
         path.display().to_string()
+    }
+
+    /// A script something still has open for writing cannot be executed
+    /// (`ETXTBSY`); the spawn is tried again until the writer lets go.
+    #[test]
+    fn a_swarmctl_that_is_briefly_open_for_writing_is_run_after_a_retry() {
+        use std::io::Write as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("busy");
+        let mut writer = std::fs::File::create(&path).expect("create");
+        writer.write_all(b"#!/bin/sh\necho tok\n").expect("script");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(writer);
+        });
+        let source = Swarmctl::new(path.display().to_string(), "s");
+        assert_eq!(source.token(false).as_deref(), Ok("tok"));
+        release.join().expect("writer released");
     }
 
     #[test]

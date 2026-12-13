@@ -281,12 +281,23 @@ impl Graph {
     }
 
     /// One line per battery that has this series; none hides the graph.
-    fn lines(self, history: &BatteryHistory) -> Vec<&[f64]> {
+    fn lines(self, history: &BatteryHistory) -> Vec<Line<'_>> {
         history
             .batteries
             .iter()
-            .map(|trace| self.series(trace))
-            .filter(|series| !series.is_empty())
+            .filter_map(|trace| {
+                let samples = self.series(trace);
+                let newest = *samples.last()?;
+                let now = match self {
+                    // The last bucket is the last quarter hour's mean, and the
+                    // charge moves 1 % in about that long at the very least.
+                    Self::Charge => newest,
+                    // A 15-minute mean reads a fraction of the draw for a
+                    // quarter of an hour after an unplug: use the newest row.
+                    Self::Discharge => trace.rate_now.unwrap_or(newest),
+                };
+                Some(Line { samples, now })
+            })
             .collect()
     }
 
@@ -305,19 +316,27 @@ impl Graph {
     }
 }
 
-/// The value column and the line under a graph: each battery's newest value
+/// One battery's line in a graph.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Line<'a> {
+    /// The buckets drawn, oldest first.
+    samples: &'a [f64],
+    /// The value column's reading: the newest bucket for the charge, the
+    /// newest rate row (`BatteryTrace::rate_now`) for the discharge.
+    now: f64,
+}
+
+/// The value column and the line under a graph: each battery's reading now
 /// (one per line, `57% / 80%` for two batteries), then the lowest and highest
-/// value drawn and how far back the graph reaches, as the Stats page's Disk
-/// I/O row does over its own window. Both empty with no lines.
-fn history_text(graph: Graph, lines: &[&[f64]], span: Duration) -> (String, String) {
-    let current: Vec<String> = lines
-        .iter()
-        .filter_map(|line| line.last())
-        .map(|&v| graph.format(v))
-        .collect();
+/// value shown and how far back the graph reaches, as the Stats page's Disk
+/// I/O row does over its own window. The range covers the readings in the
+/// value column too, so it never reads below the value beside it. Both empty
+/// with no lines.
+fn history_text(graph: Graph, lines: &[Line<'_>], span: Duration) -> (String, String) {
+    let current: Vec<String> = lines.iter().map(|line| graph.format(line.now)).collect();
     let (min, max) = lines
         .iter()
-        .flat_map(|line| line.iter().copied())
+        .flat_map(|line| line.samples.iter().copied().chain([line.now]))
         .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
             (lo.min(v), hi.max(v))
         });
@@ -356,6 +375,23 @@ fn history_row_from(
     graph: Graph,
     history: impl hytte::futures_signals::signal::Signal<Item = BatteryHistory> + 'static,
 ) -> gtk::ListBoxRow {
+    graph_row(graph, history).row
+}
+
+/// [`history_row_from`]'s row with its two graphs, which a display test reads
+/// back (their ring capacity: a day is [`upower::HISTORY_BUCKETS`] samples).
+struct GraphRow {
+    row: gtk::ListBoxRow,
+    #[cfg_attr(not(all(test, feature = "system-tests")), allow(dead_code))]
+    spark: hytte::ui::Sparkline,
+    #[cfg_attr(not(all(test, feature = "system-tests")), allow(dead_code))]
+    multi: MultiSparkline,
+}
+
+fn graph_row(
+    graph: Graph,
+    history: impl hytte::futures_signals::signal::Signal<Item = BatteryHistory> + 'static,
+) -> GraphRow {
     let outer = gtk::Box::new(gtk::Orientation::Vertical, 2);
     outer.set_hexpand(true);
 
@@ -384,22 +420,25 @@ fn history_row_from(
     row.set_child(Some(&outer));
     row.set_visible(false);
 
+    let (bound_spark, bound_multi) = (spark.clone(), multi.clone());
     bind(history, &row, move |row, history| {
         let lines = graph.lines(&history);
         row.set_visible(!lines.is_empty());
         match lines.as_slice() {
             [] => return,
-            [one] => spark.set_samples(&one.iter().copied().collect::<VecDeque<f64>>()),
-            many => multi.set_series(many),
+            [one] => {
+                bound_spark.set_samples(&one.samples.iter().copied().collect::<VecDeque<f64>>())
+            }
+            many => bound_multi.set_series(&many.iter().map(|l| l.samples).collect::<Vec<_>>()),
         }
-        spark.widget().set_visible(lines.len() == 1);
-        multi.widget().set_visible(lines.len() > 1);
+        bound_spark.widget().set_visible(lines.len() == 1);
+        bound_multi.widget().set_visible(lines.len() > 1);
         let (current, text) = history_text(graph, &lines, history.span);
         value.set_text(&current);
         detail.set_text(&text);
     });
 
-    row
+    GraphRow { row, spark, multi }
 }
 
 fn describe_battery(b: &Battery) -> String {
@@ -430,42 +469,72 @@ mod history_text_tests {
 
     use hytte::services::upower::{BatteryHistory, BatteryTrace};
 
-    use super::{Graph, history_text, reach};
+    use super::{Graph, Line, history_text, reach};
 
-    fn trace(path: &str, charge: Vec<f64>, rate: Vec<f64>) -> BatteryTrace {
+    fn trace(path: &str, charge: Vec<f64>, rate: Vec<f64>, rate_now: Option<f64>) -> BatteryTrace {
         BatteryTrace {
             path: path.to_owned(),
             charge,
             rate,
+            rate_now,
         }
     }
 
-    /// Each graph reads its own series, one line per battery that has it.
+    /// Each graph reads its own series, one line per battery that has it. The
+    /// charge's reading now is its newest bucket; the discharge's is the
+    /// newest rate row, falling back to the newest bucket.
     #[test]
     fn each_graph_draws_its_own_series_per_battery() {
         let history = BatteryHistory {
             batteries: vec![
-                trace("/bat0", vec![50.0, 49.0], vec![8.0, 7.5]),
-                trace("/bat1", vec![90.0, 90.0], vec![]),
+                trace("/bat0", vec![50.0, 49.0], vec![8.0, 1.5], Some(8.0)),
+                trace("/bat1", vec![90.0, 90.0], vec![], None),
+                trace("/bat2", vec![], vec![0.0, 2.0], None),
             ],
             span: Duration::from_mins(30),
         };
         assert_eq!(
             Graph::Charge.lines(&history),
-            vec![&[50.0, 49.0][..], &[90.0, 90.0][..]]
+            vec![
+                Line {
+                    samples: &[50.0, 49.0],
+                    now: 49.0
+                },
+                Line {
+                    samples: &[90.0, 90.0],
+                    now: 90.0
+                },
+            ]
         );
         assert_eq!(
             Graph::Discharge.lines(&history),
-            vec![&[8.0, 7.5][..]],
+            vec![
+                Line {
+                    samples: &[8.0, 1.5],
+                    now: 8.0
+                },
+                Line {
+                    samples: &[0.0, 2.0],
+                    now: 2.0
+                },
+            ],
             "a battery with no rate history draws no discharge line"
         );
         assert!(Graph::Charge.lines(&BatteryHistory::default()).is_empty());
     }
 
-    /// The newest value per line, then min, max and reach over every line.
+    /// The reading now per line, then min, max and reach over every line and
+    /// every reading.
+    ///
+    /// **Falsified** by reading the discharge's value column off the newest
+    /// bucket (it then reads 1.6 W, a fifth of the draw, three minutes after
+    /// an unplug).
     #[test]
-    fn the_text_names_the_newest_value_and_the_range() {
-        let one: &[f64] = &[80.0, 61.4, 57.2];
+    fn the_text_names_the_reading_now_and_the_range() {
+        let one = Line {
+            samples: &[80.0, 61.4, 57.2],
+            now: 57.2,
+        };
         assert_eq!(
             history_text(Graph::Charge, &[one], Duration::from_hours(24)),
             (
@@ -473,13 +542,36 @@ mod history_text_tests {
                 "min 57% \u{00b7} max 80% \u{00b7} last 24 h".to_owned()
             )
         );
-        let first: &[f64] = &[8.5, 4.0, 6.0];
-        let other: &[f64] = &[0.0, 3.25, 11.0];
+        let first = Line {
+            samples: &[8.5, 4.0, 6.0],
+            now: 6.0,
+        };
+        let other = Line {
+            samples: &[0.0, 3.25, 11.0],
+            now: 11.0,
+        };
         assert_eq!(
             history_text(Graph::Discharge, &[first, other], Duration::from_mins(45)),
             (
                 "6.0 W / 11.0 W".to_owned(),
                 "min 0.0 W \u{00b7} max 11.0 W \u{00b7} last 45 min".to_owned()
+            )
+        );
+        // Three minutes after an unplug at 8 W: the last bucket is 8 × 180 /
+        // 900 = 1.6 W, the draw now is 8 W, and the range covers it.
+        let history = BatteryHistory {
+            batteries: vec![trace("/bat0", vec![], vec![0.0, 0.0, 1.6], Some(8.0))],
+            span: Duration::from_mins(45),
+        };
+        assert_eq!(
+            history_text(
+                Graph::Discharge,
+                &Graph::Discharge.lines(&history),
+                history.span
+            ),
+            (
+                "8.0 W".to_owned(),
+                "min 0.0 W \u{00b7} max 8.0 W \u{00b7} last 45 min".to_owned()
             )
         );
         assert_eq!(
@@ -511,7 +603,7 @@ mod history_row_tests {
     use hytte::gtk::{self, prelude::*};
     use hytte::services::upower::{BatteryHistory, BatteryTrace};
 
-    use super::{Graph, history_row_from};
+    use super::{Graph, graph_row, history_row_from};
 
     fn pump() {
         while gtk::glib::MainContext::default().iteration(false) {}
@@ -543,7 +635,50 @@ mod history_row_tests {
             path: path.to_owned(),
             charge: vec![charge; 12],
             rate: vec![0.0; 12],
+            rate_now: Some(0.0),
         }
+    }
+
+    /// Both graphs keep a whole day: [`upower::HISTORY_BUCKETS`] samples, not
+    /// the Stats rows' 60, or a day's graph would draw only its newest 15 h
+    /// under a caption that says 24 h.
+    ///
+    /// **Falsified** by building the Power rows with `build_history_row`'s 60.
+    ///
+    /// [`upower::HISTORY_BUCKETS`]: hytte::services::upower::HISTORY_BUCKETS
+    #[gtk::test]
+    fn the_power_rows_hold_a_whole_day() {
+        adw::init().expect("libadwaita init");
+        for graph in [Graph::Charge, Graph::Discharge] {
+            let parts = graph_row(
+                graph,
+                Mutable::new(BatteryHistory::default()).signal_cloned(),
+            );
+            assert_eq!(parts.spark.capacity(), 96, "{graph:?}");
+            assert_eq!(parts.multi.capacity(), 96, "{graph:?}");
+            assert_eq!(hytte::services::upower::HISTORY_BUCKETS, 96);
+        }
+    }
+
+    /// The Discharge value column reads the newest rate row, not the last
+    /// bucket's 15-minute mean.
+    #[gtk::test]
+    fn the_discharge_value_is_the_draw_now() {
+        adw::init().expect("libadwaita init");
+        let history = Mutable::new(BatteryHistory {
+            batteries: vec![BatteryTrace {
+                path: "/bat0".to_owned(),
+                charge: vec![57.0; 12],
+                rate: vec![0.0, 0.0, 1.6],
+                rate_now: Some(8.0),
+            }],
+            span: Duration::from_mins(45),
+        });
+        let row = history_row_from(Graph::Discharge, history.signal_cloned());
+        pump();
+        let (mut labels, mut graphs) = (Vec::new(), Vec::new());
+        read(row.upcast_ref(), &mut labels, &mut graphs);
+        assert!(labels.contains(&"8.0 W".to_owned()), "{labels:?}");
     }
 
     /// **Falsified** by leaving the row visible with no lines (the first
@@ -610,6 +745,7 @@ mod history_row_tests {
                 path: "/bat0".to_owned(),
                 charge: vec![57.0; 12],
                 rate: Vec::new(),
+                rate_now: None,
             }],
             span: Duration::from_hours(3),
         });

@@ -43,3 +43,25 @@ pub(crate) fn build_history_row_holding(
 
     (row, spark, value_label)
 }
+
+/// The rings the two builders hand out. Needs a display server to build the
+/// sparkline, hence the `system-tests` gate.
+#[cfg(all(test, feature = "system-tests"))]
+mod tests {
+    use hytte::gtk;
+
+    use super::{build_history_row, build_history_row_holding};
+
+    /// The Stats and network rows keep a minute of their 1 Hz samples, and a
+    /// row built for another series keeps what it asks for (#1662).
+    ///
+    /// **Falsified** by `build_history_row` holding anything but 60: the Stats
+    /// graphs would silently become a different window.
+    #[gtk::test]
+    fn the_stats_rows_hold_a_minute() {
+        let (_, spark, _) = build_history_row("CPU");
+        assert_eq!(spark.capacity(), 60);
+        let (_, spark, _) = build_history_row_holding("Charge", 96);
+        assert_eq!(spark.capacity(), 96);
+    }
+}

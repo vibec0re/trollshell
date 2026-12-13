@@ -325,8 +325,9 @@ pub(crate) fn resample(rows: &[HistoryRow], kind: Kind, window: Window) -> Vec<C
     let seed = kind
         .seeds_the_start()
         .then(|| {
-            rows.iter()
-                .rposition(|&(time, value, state)| time <= start && kind.reading(value, state).is_some())
+            rows.iter().rposition(|&(time, value, state)| {
+                time <= start && kind.reading(value, state).is_some()
+            })
         })
         .flatten();
     for (i, &(time, value, state)) in rows.iter().enumerate() {
@@ -642,7 +643,12 @@ where
 }
 
 /// One `GetHistory` call, its failure reported through `streaks`.
-async fn history<C>(call: &C, path: &str, kind: Kind, streaks: &mut Streaks) -> Read<Vec<HistoryRow>>
+async fn history<C>(
+    call: &C,
+    path: &str,
+    kind: Kind,
+    streaks: &mut Streaks,
+) -> Read<Vec<HistoryRow>>
 where
     C: Fn() -> CallBuilder<()>,
 {
@@ -656,7 +662,11 @@ where
         .no_auto_start()
         .send::<Vec<HistoryRow>>()
         .await;
-    read(rows, &format!("{path} GetHistory({})", kind.wire()), streaks)
+    read(
+        rows,
+        &format!("{path} GetHistory({})", kind.wire()),
+        streaks,
+    )
 }
 
 /// The poll cadence: [`HISTORY_RETRY`] right after a pass `UPower` did not
@@ -712,8 +722,7 @@ async fn poll_with<C, K>(
         move || cadence(failed.load(Ordering::Relaxed)),
         writer,
         move || {
-            let (call, streaks, pass_failed) =
-                (call.clone(), streaks.clone(), pass_failed.clone());
+            let (call, streaks, pass_failed) = (call.clone(), streaks.clone(), pass_failed.clone());
             async move {
                 let mut own =
                     std::mem::take(&mut *streaks.lock().unwrap_or_else(PoisonError::into_inner));
@@ -1069,10 +1078,16 @@ mod tests {
     /// (`UP_HISTORY_DEFAULT_MAX_DATA_AGE`, `src/up-history.c:39`).
     #[test]
     fn the_fetch_timespans_survive_upowers_cut() {
-        for (timespan, needed) in [(RATE_TIMESPAN, 86_400 + MAX_HOLD), (CHARGE_TIMESPAN, 604_800)] {
+        for (timespan, needed) in [
+            (RATE_TIMESPAN, 86_400 + MAX_HOLD),
+            (CHARGE_TIMESPAN, 604_800),
+        ] {
             let kept = f64::from(timespan) * 0.95;
             assert!(kept >= f64::from(needed), "{timespan}: {kept}");
-            assert!(kept < f64::from(needed) + 1.0, "no more than it needs: {kept}");
+            assert!(
+                kept < f64::from(needed) + 1.0,
+                "no more than it needs: {kept}"
+            );
         }
         assert_eq!(Kind::Rate.request(), (91_895, 1_000));
         assert_eq!(Kind::Charge.request(), (636_632, 10_000));
@@ -1199,7 +1214,8 @@ mod tests {
             "a marker after the reading ends it, as it does inside the window"
         );
 
-        let next_inside: Vec<HistoryRow> = vec![(50, 40.0, DISCHARGING), (1_030, 39.0, DISCHARGING)];
+        let next_inside: Vec<HistoryRow> =
+            vec![(50, 40.0, DISCHARGING), (1_030, 39.0, DISCHARGING)];
         let laid = resample(&next_inside, Kind::Charge, window());
         assert_eq!(seconds(&laid).first(), Some(&100.0));
         assert_eq!(means(&laid)[0], Some((30.0 * 40.0 + 70.0 * 39.0) / 100.0));
@@ -1245,12 +1261,20 @@ mod tests {
         let history = assemble(&[fetched("/bat0", None, Some(rate))], Window::ending(now));
         let bat0 = &history.batteries[0];
         assert_eq!(bat0.rate_now, Some(8.0));
-        assert!(bat0.rate.last().is_some_and(|&r| r < 2.0), "{:?}", bat0.rate.last());
+        assert!(
+            bat0.rate.last().is_some_and(|&r| r < 2.0),
+            "{:?}",
+            bat0.rate.last()
+        );
 
         // Rows 1 000 s back, so they cover two buckets and there is a line.
         let charging = fetched("/bat0", None, Some(vec![(now - 1_000, 25.0, CHARGING)]));
         let history = assemble(&[charging], Window::ending(now));
-        assert_eq!(history.batteries[0].rate_now, Some(0.0), "charging is no draw");
+        assert_eq!(
+            history.batteries[0].rate_now,
+            Some(0.0),
+            "charging is no draw"
+        );
 
         let refused = fetched("/bat0", Some(vec![(now - 1_000, 50.0, CHARGING)]), None);
         let history = assemble(&[refused], Window::ending(now));

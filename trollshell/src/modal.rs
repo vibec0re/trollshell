@@ -3627,6 +3627,60 @@ mod gtk_tests {
         recompute_gates();
     }
 
+    /// Takes the drawers [`the_battery_history_gate_is_the_union_of_every_drawer`]
+    /// mounted back out of `PANELS` on drop, so a failing assertion there does
+    /// not leave them behind for the next `#[gtk::test]` on this thread (they
+    /// all share `PANELS` and `GATES`).
+    struct Unmount(Vec<(&'static str, Rc<ModalPanel>)>);
+
+    impl Drop for Unmount {
+        fn drop(&mut self) {
+            for (key, panel) in &self.0 {
+                *panel.current.borrow_mut() = None;
+                PANELS.with(|panels| {
+                    panels.borrow_mut().remove(*key);
+                });
+            }
+            recompute_gates();
+        }
+    }
+
+    /// Two drawers: the battery-history gate is the union, so the Power page
+    /// open on either monitor keeps the reads going whatever the other shows
+    /// (review of #1666). Both orders, so the test does not depend on which
+    /// drawer `PANELS` lists first.
+    ///
+    /// **Falsified** by `recompute_gates` reading one drawer only.
+    #[gtk::test]
+    fn the_battery_history_gate_is_the_union_of_every_drawer() {
+        let gate = || {
+            super::GATES
+                .with(|gates| gates.mutable(super::GateId::Power))
+                .get()
+        };
+        let monitor = test_monitor();
+        let (a, b) = (harness_panel(&monitor), harness_panel(&monitor));
+        PANELS.with(|panels| {
+            let mut panels = panels.borrow_mut();
+            panels.insert("union-a".to_owned(), a.clone());
+            panels.insert("union-b".to_owned(), b.clone());
+        });
+        let _unmount = Unmount(vec![("union-a", a.clone()), ("union-b", b.clone())]);
+        for (on_a, on_b) in [(Page::Power, Page::Audio), (Page::Audio, Page::Power)] {
+            *a.current.borrow_mut() = Some(Active::Builtin(on_a));
+            *b.current.borrow_mut() = Some(Active::Builtin(on_b));
+            recompute_gates();
+            assert!(
+                gate(),
+                "Power open on one drawer of two: {on_a:?} / {on_b:?}"
+            );
+        }
+        *a.current.borrow_mut() = None;
+        *b.current.borrow_mut() = None;
+        recompute_gates();
+        assert!(!gate(), "neither drawer shows Power");
+    }
+
     // ── #1252: a plugin chip's page opens under the chip ─────────────────────
 
     /// A [`harness_panel`] mounted in `PANELS` under `key`, with a chip in its

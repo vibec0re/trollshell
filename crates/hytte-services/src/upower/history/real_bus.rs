@@ -286,7 +286,12 @@ struct Laptop {
 /// Own `org.freedesktop.UPower` on `bus` with the laptop this test is about:
 /// two batteries (BAT1's rate refused), the display device, the AC adapter
 /// and a mouse.
-async fn fake_upower(bus: &BusGuard, asked: &Asked, leave: &Leave, laptop: &Laptop) -> zbus::Connection {
+async fn fake_upower(
+    bus: &BusGuard,
+    asked: &Asked,
+    leave: &Leave,
+    laptop: &Laptop,
+) -> zbus::Connection {
     let path = |p: &str| OwnedObjectPath::try_from(p).expect("an object path");
     let manager = FakeManager {
         devices: vec![
@@ -405,7 +410,13 @@ fn recording(log: &Cadences) -> impl Fn(bool) -> Duration + use<> {
 /// `from` entries: a pass after that point failed.
 async fn wait_for_a_failed_pass(log: &Cadences, from: usize) {
     let deadline = Instant::now() + BUDGET;
-    while !log.lock().expect("cadences").iter().skip(from).any(|&failed| failed) {
+    while !log
+        .lock()
+        .expect("cadences")
+        .iter()
+        .skip(from)
+        .any(|&failed| failed)
+    {
         assert!(Instant::now() < deadline, "no pass failed");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -538,7 +549,10 @@ async fn the_poll_reads_the_batteries_history_over_a_real_bus() {
     wait_for_a_failed_pass(&cadences, before).await;
     let kept = writer.get_cloned();
     assert_eq!(kept.batteries.len(), 2, "the graphs went away: {kept:?}");
-    assert_eq!(kept.batteries[0].charge, vec![57.0; kept.batteries[0].charge.len()]);
+    assert_eq!(
+        kept.batteries[0].charge,
+        vec![57.0; kept.batteries[0].charge.len()]
+    );
 
     // …and comes back, with a restart marker in BAT0 and a new charge.
     drop(upower);

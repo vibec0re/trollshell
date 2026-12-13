@@ -101,6 +101,13 @@ impl MultiSparkline {
         &self.inner
     }
 
+    /// How many frames each series' ring keeps: the `capacity` it was built
+    /// with.
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
     /// Push one frame: one sample per series, in series order. Drops the oldest
     /// frame per series once at capacity, and queues a redraw.
     ///

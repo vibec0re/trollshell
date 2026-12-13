@@ -1629,7 +1629,9 @@ in
               `GET /api/agents/status` through its gateway, as your own SSO
               login: run `swarmctl --swarm <domain> login` once, and each poll
               then asks `swarmctl token` for a token, so `swarmctl` has to be
-              on `PATH`. No `hive-admin` membership is needed, and agents on
+              on `PATH`. A gateway with a self-signed certificate needs
+              `SWARMCTL_CA_FILE` (the swarm's CA, as for `swarmctl`) in the
+              plugin's environment. No `hive-admin` membership is needed, and agents on
               other hives show up too. `null` (the default) sets no `swarm`
               key at all, leaving the overlay or the plugin's built-in default
               (blank, the host socket) to decide.

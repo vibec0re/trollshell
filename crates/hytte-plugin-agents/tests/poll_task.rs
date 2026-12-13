@@ -24,6 +24,7 @@ use std::time::{Duration, SystemTime};
 use hytte_config::test_support::{Captured, capture};
 use hytte_plugin::cmd_channel;
 use hytte_plugin_agents::config::AgentsConfig;
+use hytte_plugin_agents::hive::HiveError;
 use hytte_plugin_agents::hive::wire::Request;
 use hytte_plugin_agents::poll::{Cmd, ConfigSource, Msg, poll_task_with};
 use tokio::sync::mpsc;
@@ -758,5 +759,62 @@ async fn a_refused_pending_reaches_the_reducer() {
         Msg::Pending(Err(e)) => assert!(e.to_string().contains("ghost"), "{e}"),
         other => panic!("expected a refused queue, got {other:?}"),
     }
+    task.abort();
+}
+
+/// `swarm` set must route the poll to the swarm and refuse a write, never dial
+/// `host.sock`. The two lines that do it (the `poll_once` branch and the `Send`
+/// guard) are only reached through the task, so the seam tests of
+/// `swarm::fetch_status` do not cover them.
+///
+/// It runs on a normal runtime, not `start_paused`: the poll does a real
+/// `spawn_blocking` and a real child process. With no usable `swarmctl` (absent,
+/// or present and refusing a plain-http origin) the seed poll is a `Refused`
+/// either way, never the fake hive's roster.
+#[tokio::test]
+async fn swarm_mode_never_dials_host_sock_and_refuses_writes() {
+    let hive = FakeHive::serve(replies(&[(
+        "agent_status",
+        &fixture("agent_status_grouped.json"),
+    )]));
+    let cfg = AgentsConfig {
+        socket: hive.path().display().to_string(),
+        swarm: Some("http://127.0.0.1:1".to_owned()),
+        poll_seconds: 3600,
+        ..AgentsConfig::default()
+    };
+    let (tx, rx) = cmd_channel();
+    let (msg_tx, mut msg_rx) = mpsc::unbounded_channel();
+    let task = tokio::spawn(poll_task_with(
+        rx,
+        msg_tx,
+        cfg,
+        ConfigSource::over(Vec::new()),
+    ));
+
+    assert!(matches!(
+        recv_soon(&mut msg_rx, "the seed config").await,
+        Msg::Config(_)
+    ));
+    match recv_soon(&mut msg_rx, "the seed poll").await {
+        Msg::Status(Err(HiveError::Refused { .. })) => {}
+        other => panic!("the seed poll must go to the swarm, got {other:?}"),
+    }
+    tx.send(Cmd::Send(Request::SetPaused {
+        name: "iris".to_owned(),
+        paused: true,
+    }))
+    .expect("the lane is open");
+    match recv_soon(&mut msg_rx, "the refusal").await {
+        Msg::WriteRefused { reason, .. } => {
+            assert!(reason.contains("not wired up"), "{reason}");
+        }
+        other => panic!("expected the swarm-mode refusal, got {other:?}"),
+    }
+    assert!(
+        hive.seen().is_empty(),
+        "swarm mode dialled host.sock: {:?}",
+        hive.seen()
+    );
     task.abort();
 }

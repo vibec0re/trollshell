@@ -54,7 +54,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::config::{self, AgentsConfig, AgentsFile};
 use crate::hive::wire::{AgentStatusRow, Approval, HiveUrls, Request};
 use crate::hive::{HiveError, client};
-use crate::swarm::{self, Swarmctl, TokenSource};
+use crate::swarm::{self, CA_FILE_ENV, RefusedToken, Swarmctl, TokenSource};
 
 /// A command from the reducer to this task — the sanctioned outbound lane
 /// (#280). `update` is sync, so it cannot do the I/O itself.
@@ -210,6 +210,7 @@ pub async fn poll_task_with(
     // that decides `warn!` from `debug!`. Per task, so a plugin restart says it
     // once more rather than staying quiet about a hive that never answered.
     let mut pending_failing = false;
+    let refused = RefusedToken::default();
 
     // The parking, the cadence, the `biased;` lane-before-tick ordering and
     // the reset on the open edge are the SDK's since #1168 — `departures`,
@@ -223,7 +224,14 @@ pub async fn poll_task_with(
     });
 
     // The seed poll — see the module docs on why it ignores visibility.
-    poll_once(&cfg, &msg_tx, &mut urls_done, &mut pending_failing).await;
+    poll_once(
+        &cfg,
+        &msg_tx,
+        &mut urls_done,
+        &mut pending_failing,
+        &refused,
+    )
+    .await;
 
     while let Some(wake) = gate.next().await {
         match wake {
@@ -233,7 +241,14 @@ pub async fn poll_task_with(
                 if reload(&mut cfg, &mut watch, &msg_tx) {
                     gate.set_period(cfg.poll_interval());
                 }
-                poll_once(&cfg, &msg_tx, &mut urls_done, &mut pending_failing).await;
+                poll_once(
+                    &cfg,
+                    &msg_tx,
+                    &mut urls_done,
+                    &mut pending_failing,
+                    &refused,
+                )
+                .await;
             }
             Wake::Cmd(Cmd::Send(req)) if cfg.swarm.is_some() => {
                 // The roster comes from the swarm, but starting and stopping
@@ -263,7 +278,14 @@ pub async fn poll_task_with(
                 // and a refused write must un-stick the row's optimistic flip
                 // just as fast as an accepted one.
                 gate.reset();
-                poll_once(&cfg, &msg_tx, &mut urls_done, &mut pending_failing).await;
+                poll_once(
+                    &cfg,
+                    &msg_tx,
+                    &mut urls_done,
+                    &mut pending_failing,
+                    &refused,
+                )
+                .await;
             }
             // Absorbed by the gate, which answers an open edge with
             // `Wake::Refresh`. Spelled out rather than caught by a wildcard so
@@ -278,19 +300,27 @@ pub async fn poll_task_with(
 
 /// One roster poll against the swarm: the blocking fetch on a blocking thread,
 /// its answer sent as the same [`Msg::Status`] a `host.sock` poll sends.
+///
+/// `ca_file` is the swarm's own CA, when its gateway needs one; `refused` is the
+/// token the gateway refused last time (see [`swarm::fetch_status`]).
 pub(crate) async fn poll_swarm_with(
     swarm: &str,
     tokens: Arc<dyn TokenSource + Send + Sync>,
+    ca_file: Option<String>,
+    refused: &RefusedToken,
     msg_tx: &UnboundedSender<Msg>,
 ) {
     let swarm = swarm.to_owned();
-    let status = tokio::task::spawn_blocking(move || swarm::fetch_status(&swarm, tokens.as_ref()))
-        .await
-        .unwrap_or_else(|e| {
-            Err(HiveError::Protocol {
-                reason: format!("the roster fetch stopped unexpectedly: {e}"),
-            })
-        });
+    let refused = Arc::clone(refused);
+    let status = tokio::task::spawn_blocking(move || {
+        swarm::fetch_status(&swarm, tokens.as_ref(), ca_file.as_deref(), &refused)
+    })
+    .await
+    .unwrap_or_else(|e| {
+        Err(HiveError::Protocol {
+            reason: format!("the roster fetch stopped unexpectedly: {e}"),
+        })
+    });
     let _ = msg_tx.send(Msg::Status(status));
 }
 
@@ -341,15 +371,16 @@ async fn poll_once(
     msg_tx: &UnboundedSender<Msg>,
     urls_done: &mut bool,
     pending_failing: &mut bool,
+    refused: &RefusedToken,
 ) {
     if let Some(swarm) = &cfg.swarm {
         // The swarm carries no approval queue (removed upstream) and no
         // `HiveUrls`, so the roster is all there is to ask for.
-        let source = Arc::new(Swarmctl {
-            bin: "swarmctl".to_owned(),
-            swarm: swarm.clone(),
-        });
-        poll_swarm_with(swarm, source, msg_tx).await;
+        let source = Arc::new(Swarmctl::new("swarmctl", swarm.clone()));
+        // The variable `swarmctl` itself reads, so the token and the roster
+        // trust the same CA.
+        let ca_file = std::env::var(CA_FILE_ENV).ok();
+        poll_swarm_with(swarm, source, ca_file, refused, msg_tx).await;
         return;
     }
     let socket = Path::new(&cfg.socket);
@@ -426,7 +457,14 @@ mod tests {
                 {"name":"argus","freshness":"fresh","snapshot":{"running":true},"wanted":"paused"}]"#,
         )]);
         let (msg_tx, mut msg_rx) = mpsc::unbounded_channel();
-        poll_swarm_with(&gw.origin, Arc::new(Fixed(Ok("t".to_owned()))), &msg_tx).await;
+        poll_swarm_with(
+            &gw.origin,
+            Arc::new(Fixed(Ok("t".to_owned()))),
+            None,
+            &RefusedToken::default(),
+            &msg_tx,
+        )
+        .await;
 
         let Some(Msg::Status(Ok(rows))) = msg_rx.recv().await else {
             panic!("no roster");
@@ -447,7 +485,14 @@ mod tests {
     async fn a_swarm_poll_without_a_login_sends_the_refusal() {
         let (msg_tx, mut msg_rx) = mpsc::unbounded_channel();
         let tokens = Fixed(Err("not logged in to https://s/".to_owned()));
-        poll_swarm_with("http://127.0.0.1:1", Arc::new(tokens), &msg_tx).await;
+        poll_swarm_with(
+            "http://127.0.0.1:1",
+            Arc::new(tokens),
+            None,
+            &RefusedToken::default(),
+            &msg_tx,
+        )
+        .await;
         let Some(Msg::Status(Err(HiveError::Refused { reason }))) = msg_rx.recv().await else {
             panic!("no refusal");
         };

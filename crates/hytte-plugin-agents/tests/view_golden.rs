@@ -272,6 +272,7 @@ fn node_scenarios() -> Vec<(&'static str, hytte_plugin::proto::Node)> {
         now_unix: GOLDEN_NOW,
         last_poll_unix: Some(GOLDEN_NOW - 60),
         socket: "/run/hive/host.sock",
+        swarm: None,
         urls: Some(&urls),
         viewport_px,
     };

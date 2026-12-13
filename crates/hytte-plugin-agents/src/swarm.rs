@@ -21,6 +21,7 @@
 
 use std::io::Read;
 use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -66,7 +67,7 @@ pub trait TokenSource {
 /// `swarmctl --swarm <origin> token`, run as a child process.
 #[derive(Clone, Debug)]
 pub struct Swarmctl {
-    /// The program to run, `swarmctl` unless the operator names another path.
+    /// The program to run: `swarmctl`, or the path [`crate::poll::SwarmEnv`] names.
     pub bin: String,
     /// The swarm, as `swarmctl --swarm` takes it.
     pub swarm: String,
@@ -86,7 +87,12 @@ impl Swarmctl {
     }
 
     /// Run the child to its end or its deadline: its exit status, stdout and
-    /// stderr. A token is a few bytes, so the pipes are read after the exit.
+    /// stderr.
+    ///
+    /// Both pipes are read on their own threads from the start, so a child that
+    /// writes more than a pipe holds is not stuck on a full buffer, and the
+    /// wait for what they read has the same deadline: a background process a
+    /// wrapper left holding the pipe cannot outlast it.
     fn run(&self, refresh: bool) -> Result<(std::process::ExitStatus, String, String), String> {
         let mut cmd = Command::new(&self.bin);
         cmd.args(["--swarm", &self.swarm, "token"]);
@@ -99,7 +105,16 @@ impl Swarmctl {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("could not run {}: {e}", self.bin))?;
+        let stdout = read_in_background(child.stdout.take());
+        let stderr = read_in_background(child.stderr.take());
         let started = Instant::now();
+        let too_slow = || {
+            format!(
+                "{} did not answer within {:.1} s",
+                self.bin,
+                self.deadline.as_secs_f32()
+            )
+        };
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status,
@@ -109,43 +124,64 @@ impl Swarmctl {
                 Ok(None) => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(format!(
-                        "{} did not answer within {} s",
-                        self.bin,
-                        self.deadline.as_secs()
-                    ));
+                    return Err(too_slow());
                 }
                 Err(e) => return Err(format!("could not wait for {}: {e}", self.bin)),
             }
         };
-        let stdout = drain(child.stdout.take());
-        let stderr = drain(child.stderr.take());
+        let left = || self.deadline.saturating_sub(started.elapsed());
+        let stdout = stdout.recv_timeout(left()).map_err(|_| too_slow())?;
+        let stderr = stderr.recv_timeout(left()).map_err(|_| too_slow())?;
         Ok((status, stdout, stderr))
     }
 }
 
-/// Everything left in a child's pipe, as text.
-fn drain(pipe: Option<impl Read>) -> String {
-    let mut bytes = Vec::new();
-    if let Some(mut pipe) = pipe {
-        let _ = pipe.read_to_end(&mut bytes);
-    }
-    String::from_utf8_lossy(&bytes).into_owned()
+/// The most of a pipe kept as text; the rest is read and dropped, so a chatty
+/// child never blocks on a full pipe and never grows this process.
+const PIPE_KEEP_BYTES: usize = 64 * 1024;
+
+/// Read a child's pipe to its end on a thread, keeping the first
+/// [`PIPE_KEEP_BYTES`]. The thread ends when every holder of the pipe closes it.
+fn read_in_background(pipe: Option<impl Read + Send + 'static>) -> Receiver<String> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut kept = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let mut chunk = [0u8; 8192];
+            while let Ok(n @ 1..) = pipe.read(&mut chunk) {
+                let room = PIPE_KEEP_BYTES.saturating_sub(kept.len());
+                kept.extend_from_slice(&chunk[..n.min(room)]);
+            }
+        }
+        let _ = tx.send(String::from_utf8_lossy(&kept).into_owned());
+    });
+    rx
 }
 
 /// The reason in swarmctl's stderr. Its `main` returns an `anyhow` error, which
 /// prints `Error: <headline>`, a blank line and a `Caused by:` list: the
 /// headline carries the fix ("run `swarmctl login`"), the last line is the root
-/// cause. Other output (a warning, a plain line) falls back to the last line.
+/// cause. A swarmctl too old for the `token` verb fails in clap's own spelling,
+/// `error: unrecognized subcommand 'token'`, and its last line is only a hint to
+/// try `--help`. Other output (a warning, a plain line) falls back to the last
+/// line.
 fn swarmctl_reason(stderr: &str) -> Option<String> {
     let headline = stderr
         .lines()
-        .find_map(|l| l.trim().strip_prefix("Error: "))
+        .map(str::trim)
+        .find_map(|l| {
+            l.strip_prefix("Error: ")
+                .or_else(|| l.strip_prefix("error: "))
+        })
         .map(str::trim)
         .filter(|l| !l.is_empty());
-    headline
-        .or_else(|| stderr.lines().rev().map(str::trim).find(|l| !l.is_empty()))
-        .map(str::to_owned)
+    let reason =
+        headline.or_else(|| stderr.lines().rev().map(str::trim).find(|l| !l.is_empty()))?;
+    Some(if reason.contains("unrecognized subcommand") {
+        format!("{reason} - this swarmctl has no `token` verb; update it")
+    } else {
+        reason.to_owned()
+    })
 }
 
 impl TokenSource for Swarmctl {
@@ -155,7 +191,14 @@ impl TokenSource for Swarmctl {
             return Err(swarmctl_reason(&stderr)
                 .unwrap_or_else(|| format!("{} token failed ({status})", self.bin)));
         }
-        let token = stdout.trim().to_owned();
+        // `swarmctl` prints the token alone on its line; the last line survives a
+        // wrapper that prints a notice first.
+        let token = stdout
+            .lines()
+            .map(str::trim)
+            .rfind(|l| !l.is_empty())
+            .unwrap_or_default()
+            .to_owned();
         if token.is_empty() {
             Err(format!("{} printed no token", self.bin))
         } else {
@@ -165,21 +208,32 @@ impl TokenSource for Swarmctl {
 }
 
 /// The roster URL for `swarm`: an `https://` origin or a bare domain, as
-/// `swarmctl --swarm` takes it. A path on it is dropped; the route is fixed.
+/// `swarmctl --swarm` takes it (the scheme in any case). `http://` is only
+/// for a loopback gateway in tests. A path on it is dropped; the route is fixed.
+/// A value that is not an origin (a query, a fragment, userinfo, a backslash,
+/// whitespace) is refused rather than turned into some other URL.
 fn status_url(swarm: &str) -> Result<String, HiveError> {
-    let full = if swarm.contains("://") {
-        swarm.to_owned()
-    } else {
-        format!("https://{swarm}")
+    let refuse = || HiveError::Refused {
+        reason: format!("swarm {swarm:?} is not a domain or an https:// URL"),
     };
-    let (scheme, rest) = full.split_once("://").unwrap_or(("", ""));
-    let host = rest.split('/').next().unwrap_or("");
-    if !matches!(scheme, "https" | "http") || host.is_empty() {
-        return Err(HiveError::Refused {
-            reason: format!("swarm {swarm:?} is not a domain or an https:// URL"),
-        });
+    let (scheme, rest) = match swarm.split_once("://") {
+        Some((scheme, rest)) => (scheme.to_ascii_lowercase(), rest),
+        None => ("https".to_owned(), swarm),
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let bad = |c: char| c.is_whitespace() || matches!(c, '?' | '#' | '@' | '\\');
+    if !matches!(scheme.as_str(), "https" | "http") || authority.is_empty() || swarm.contains(bad) {
+        return Err(refuse());
     }
-    Ok(format!("{scheme}://{host}/{STATUS_PATH}"))
+    Ok(format!("{scheme}://{authority}/{STATUS_PATH}"))
+}
+
+/// Whether `swarm` is a value `swarmctl --swarm` takes: a domain or an
+/// `https://` origin. `agents.toml` rejects anything else at load time, `http://`
+/// included (swarmctl refuses it before it mints a token).
+#[must_use]
+pub fn is_swarm(swarm: &str) -> bool {
+    status_url(swarm).is_ok_and(|url| url.starts_with("https://"))
 }
 
 /// What one request to the gateway came to.
@@ -191,30 +245,55 @@ enum Answer {
     Failed(HiveError),
 }
 
-/// Whom the gateway's certificate is checked against: Mozilla's roots, or
-/// only the swarm's own CA when `ca_file` names one (a swarm whose gateway
-/// serves a certificate nobody public signed, as hyperhive's default does).
-///
-/// Pinning to the one CA is the stricter choice for a client that talks to one
-/// origin, and it is what `swarmctl --ca-file` does.
-fn root_certs(ca_file: Option<&str>) -> Result<ureq::tls::RootCerts, String> {
-    let Some(path) = ca_file.filter(|p| !p.trim().is_empty()) else {
-        return Ok(ureq::tls::RootCerts::WebPki);
-    };
-    let pem =
-        std::fs::read(path).map_err(|e| format!("could not read {CA_FILE_ENV} {path}: {e}"))?;
-    let certs = ureq::tls::parse_pem(&pem)
+/// The certificates in a PEM file; an item that is not one is skipped.
+fn pem_certs(pem: &[u8]) -> Result<Vec<ureq::tls::Certificate<'static>>, ureq::Error> {
+    ureq::tls::parse_pem(pem)
         .filter_map(|item| match item {
             Ok(ureq::tls::PemItem::Certificate(cert)) => Some(Ok(cert)),
             Ok(_) => None,
             Err(e) => Some(Err(e)),
         })
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| format!("{CA_FILE_ENV} {path} is not a PEM certificate: {e}"))?;
-    if certs.is_empty() {
-        return Err(format!("{CA_FILE_ENV} {path} holds no certificate"));
+        .collect()
+}
+
+/// The machine's trust bundle, the way `SSL_CERT_FILE` and NixOS name it.
+fn system_bundle() -> Option<String> {
+    ["SSL_CERT_FILE", "NIX_SSL_CERT_FILE"]
+        .iter()
+        .filter_map(|var| std::env::var(var).ok())
+        .chain(["/etc/ssl/certs/ca-certificates.crt".to_owned()])
+        .find(|path| std::path::Path::new(path).is_file())
+}
+
+/// Whom the gateway's certificate is checked against: the system trust bundle
+/// plus the swarm's own CA when `ca_file` names one (a swarm whose gateway
+/// serves a certificate nobody public signed, as hyperhive's default does), so
+/// a CA added machine-wide (`security.pki.certificateFiles`) counts too.
+/// Mozilla's bundled roots are the fallback when the machine has no bundle to
+/// read.
+///
+/// This is what `swarmctl --ca-file` does: the CA is trusted beside the
+/// system roots, not instead of them.
+fn root_certs(ca_file: Option<&str>, system: Option<&str>) -> Result<ureq::tls::RootCerts, String> {
+    let mut certs = system
+        .and_then(|path| std::fs::read(path).ok())
+        .and_then(|pem| pem_certs(&pem).ok())
+        .unwrap_or_default();
+    if let Some(path) = ca_file.filter(|p| !p.trim().is_empty()) {
+        let pem =
+            std::fs::read(path).map_err(|e| format!("could not read {CA_FILE_ENV} {path}: {e}"))?;
+        let own = pem_certs(&pem)
+            .map_err(|e| format!("{CA_FILE_ENV} {path} is not a PEM certificate: {e}"))?;
+        if own.is_empty() {
+            return Err(format!("{CA_FILE_ENV} {path} holds no certificate"));
+        }
+        certs.extend(own);
     }
-    Ok(ureq::tls::RootCerts::new_with_certs(&certs))
+    if certs.is_empty() {
+        Ok(ureq::tls::RootCerts::WebPki)
+    } else {
+        Ok(ureq::tls::RootCerts::new_with_certs(&certs))
+    }
 }
 
 fn http_agent(roots: ureq::tls::RootCerts) -> ureq::Agent {
@@ -240,8 +319,13 @@ fn get(agent: &ureq::Agent, url: &str, token: &str) -> Answer {
     {
         Ok(resp) => resp,
         Err(e) => {
+            let hint = if e.to_string().contains("UnknownIssuer") {
+                format!("; set {CA_FILE_ENV} to the swarm's CA")
+            } else {
+                String::new()
+            };
             return Answer::Failed(HiveError::Unreachable {
-                reason: format!("can't reach the swarm: {e}"),
+                reason: format!("can't reach the swarm: {e}{hint}"),
             });
         }
     };
@@ -257,8 +341,25 @@ fn get(agent: &ureq::Agent, url: &str, token: &str) -> Answer {
             });
         }
         _ => {
+            // The controller names its reason in a short plain body ("no
+            // identity bridge is configured on this host"); show what it says.
+            let why = resp
+                .body_mut()
+                .with_config()
+                .limit(512)
+                .read_to_string()
+                .ok()
+                .and_then(|b| {
+                    b.lines()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty())
+                        .map(str::to_owned)
+                });
             return Answer::Failed(HiveError::Refused {
-                reason: format!("the swarm answered {status}"),
+                reason: match why {
+                    Some(why) if status >= 500 => format!("the swarm answered {status}: {why}"),
+                    _ => format!("the swarm answered {status}"),
+                },
             });
         }
     }
@@ -302,7 +403,7 @@ pub fn fetch_status(
 ) -> Result<Vec<AgentStatusRow>, HiveError> {
     let url = status_url(swarm)?;
     let refuse = |reason: String| HiveError::Refused { reason };
-    let agent = http_agent(root_certs(ca_file).map_err(refuse)?);
+    let agent = http_agent(root_certs(ca_file, system_bundle().as_deref()).map_err(refuse)?);
     let login_refused = || HiveError::Refused {
         reason: "the swarm refused the login; run `swarmctl login`".to_owned(),
     };
@@ -576,7 +677,21 @@ mod tests {
         ] {
             assert_eq!(status_url(swarm).as_deref(), Ok(want), "{swarm}");
         }
-        for bad in ["", "ftp://swarm.example", "https://"] {
+        assert_eq!(
+            status_url("HTTPS://swarm.example").as_deref(),
+            Ok("https://swarm.example/api/agents/status"),
+            "swarmctl lowercases the scheme"
+        );
+        for bad in [
+            "",
+            "ftp://swarm.example",
+            "https://",
+            "swarm.example?x",
+            "swarm.example#x",
+            "user@swarm.example",
+            "swarm.example\\x",
+            "two words",
+        ] {
             assert!(
                 matches!(status_url(bad), Err(HiveError::Refused { .. })),
                 "{bad:?}"
@@ -845,19 +960,42 @@ mod tests {
 
     // ── The gateway's certificate ────────────────────────────────────────────
 
-    #[test]
-    fn the_swarms_own_ca_replaces_the_public_roots_when_a_file_names_it() {
-        use ureq::tls::RootCerts;
-        assert!(matches!(root_certs(None), Ok(RootCerts::WebPki)));
-        assert!(matches!(root_certs(Some("  ")), Ok(RootCerts::WebPki)));
-        let ca = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../trollshell-agent-window/tests/fixtures/tls/fixture-ca.pem"
-        );
-        match root_certs(Some(ca)) {
-            Ok(RootCerts::Specific(certs)) => assert!(!certs.is_empty()),
-            other => panic!("expected the file's roots, got {other:?}"),
+    const TLS_DIR: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../trollshell-agent-window/tests/fixtures/tls/"
+    );
+
+    fn certs_of(roots: &ureq::tls::RootCerts) -> usize {
+        match roots {
+            ureq::tls::RootCerts::Specific(certs) => certs.len(),
+            _ => 0,
         }
+    }
+
+    /// The swarm's CA is trusted beside the machine's bundle, as `swarmctl` does,
+    /// and the public roots are the fallback for a machine with no bundle.
+    #[test]
+    fn the_swarms_own_ca_is_trusted_beside_the_system_bundle() {
+        use ureq::tls::RootCerts;
+        let ca = format!("{TLS_DIR}fixture-ca.pem");
+        let bundle = format!("{TLS_DIR}gateway.pem");
+        assert!(matches!(root_certs(None, None), Ok(RootCerts::WebPki)));
+        assert!(matches!(
+            root_certs(Some("  "), None),
+            Ok(RootCerts::WebPki)
+        ));
+        let system = certs_of(&root_certs(None, Some(&bundle)).expect("the bundle"));
+        assert!(system > 0, "the machine's bundle is read");
+        let both = certs_of(&root_certs(Some(&ca), Some(&bundle)).expect("both"));
+        assert!(
+            both > system,
+            "{both} should add the swarm's CA to {system}"
+        );
+        let only = certs_of(&root_certs(Some(&ca), None).expect("the CA"));
+        assert!(
+            only > 0,
+            "a machine with no bundle trusts the swarm's CA alone"
+        );
     }
 
     #[test]
@@ -867,7 +1005,7 @@ mod tests {
         std::fs::write(&junk, "not a certificate").expect("write");
         let junk = junk.display().to_string();
         for path in ["/nonexistent/ca.pem", junk.as_str()] {
-            let err = root_certs(Some(path)).expect_err(path);
+            let err = root_certs(Some(path), None).expect_err(path);
             assert!(err.contains(CA_FILE_ENV) && err.contains(path), "{err}");
             let tokens = Tokens::new(Vec::new());
             let refusal = fetch_status("https://s", &tokens, Some(path), &RefusedToken::default())
@@ -879,6 +1017,174 @@ mod tests {
                 "no token is minted for a swarm we cannot verify"
             );
         }
+    }
+
+    /// A TLS gateway on loopback with `leaf`, answering the roster.
+    fn tls_gateway(leaf: &str, key: &str) -> String {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+        use std::io::{Read, Write};
+        let certs = CertificateDer::pem_file_iter(format!("{TLS_DIR}{leaf}"))
+            .expect("leaf")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("pem");
+        let key = PrivateKeyDer::from_pem_file(format!("{TLS_DIR}{key}")).expect("key");
+        let cfg = Arc::new(
+            rustls::ServerConfig::builder_with_provider(
+                rustls::crypto::ring::default_provider().into(),
+            )
+            .with_safe_default_protocol_versions()
+            .expect("versions")
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .expect("cfg"),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        std::thread::spawn(move || {
+            for tcp in listener.incoming().flatten() {
+                let conn = rustls::ServerConnection::new(Arc::clone(&cfg)).expect("conn");
+                let mut tls = rustls::StreamOwned::new(conn, tcp);
+                let (mut buf, mut chunk) = (Vec::new(), [0u8; 1024]);
+                while let Ok(n @ 1..) = tls.read(&mut chunk) {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let body = ROSTER.as_bytes();
+                        let _ = write!(
+                            tls,
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = tls.write_all(body);
+                        tls.conn.send_close_notify();
+                        let _ = tls.flush();
+                        break;
+                    }
+                }
+            }
+        });
+        format!("https://127.0.0.1:{port}")
+    }
+
+    /// The swarm's CA is what the handshake checks: the gateway's chain passes
+    /// with it, fails `UnknownIssuer` (with a hint at the variable) without it,
+    /// and a leaf from another CA fails even with it.
+    #[test]
+    fn the_ca_file_is_what_the_handshake_trusts() {
+        let ca = format!("{TLS_DIR}fixture-ca.pem");
+        let ours = tls_gateway("server-leaf.pem", "server-leaf-key.pem");
+        let tokens = Tokens::new(vec![ok_token("t"), ok_token("t")]);
+        let all = fetch_status(&ours, &tokens, Some(&ca), &RefusedToken::default())
+            .expect("trusted through the file");
+        assert_eq!(all.len(), 5);
+        let err =
+            fetch_status(&ours, &tokens, None, &RefusedToken::default()).expect_err("unknown CA");
+        let HiveError::Unreachable { reason } = &err else {
+            panic!("{err:?}");
+        };
+        assert!(
+            reason.contains("UnknownIssuer") && reason.contains(CA_FILE_ENV),
+            "{reason}"
+        );
+
+        let theirs = tls_gateway("other-leaf.pem", "other-leaf-key.pem");
+        let tokens = Tokens::new(vec![ok_token("t")]);
+        let err = fetch_status(&theirs, &tokens, Some(&ca), &RefusedToken::default())
+            .expect_err("another CA");
+        assert!(
+            matches!(&err, HiveError::Unreachable { reason } if reason.contains("UnknownIssuer")),
+            "{err:?}"
+        );
+    }
+
+    // ── What the gateway answers ─────────────────────────────────────────────
+
+    #[test]
+    fn an_error_status_shows_the_controllers_reason() {
+        let gw = gateway(vec![(
+            503,
+            "",
+            "no identity bridge is configured on this host\nmore",
+        )]);
+        let tokens = Tokens::new(vec![ok_token("t")]);
+        let err = fetch(&gw.origin, &tokens).expect_err("refused");
+        assert_eq!(
+            err,
+            HiveError::Refused {
+                reason: "the swarm answered 503: no identity bridge is configured on this host"
+                    .to_owned()
+            }
+        );
+    }
+
+    /// A roster past the answer cap is a protocol error, not memory.
+    #[test]
+    fn an_answer_past_the_cap_is_a_protocol_error() {
+        let big: &'static str = Box::leak("x".repeat(MAX_ANSWER_BYTES + 16).into_boxed_str());
+        let gw = gateway(vec![(200, "", big)]);
+        let tokens = Tokens::new(vec![ok_token("t")]);
+        let err = fetch(&gw.origin, &tokens).expect_err("too big");
+        assert!(matches!(err, HiveError::Protocol { .. }), "{err:?}");
+    }
+
+    // ── swarmctl's pipes ─────────────────────────────────────────────────────
+
+    #[test]
+    fn a_swarmctl_that_writes_more_than_a_pipe_buffer_still_answers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin = fake_swarmctl(
+            dir.path(),
+            "chatty",
+            "head -c 70000 /dev/zero | tr '\\0' x >&2; echo tok",
+        );
+        let source = Swarmctl {
+            deadline: Duration::from_secs(3),
+            ..Swarmctl::new(bin, "s")
+        };
+        assert_eq!(source.token(false).as_deref(), Ok("tok"));
+    }
+
+    /// A wrapper that exits while a background process still holds its stdout
+    /// must not hold the poll past the deadline.
+    #[test]
+    fn a_pipe_held_open_after_exit_is_still_under_the_deadline() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin = fake_swarmctl(dir.path(), "bg", "sleep 4 & echo tok");
+        let source = Swarmctl {
+            deadline: Duration::from_secs(1),
+            ..Swarmctl::new(bin, "s")
+        };
+        let started = Instant::now();
+        let _ = source.token(false);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// Before the `token` verb existed, clap's own words are the headline.
+    #[test]
+    fn a_swarmctl_without_the_token_verb_is_named_not_its_help_hint() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin = fake_swarmctl(
+            dir.path(),
+            "old",
+            "printf \"error: unrecognized subcommand 'token'\\n\\nUsage: swarmctl [OPTIONS] <COMMAND>\\n\\nFor more information, try '--help'.\\n\" >&2; exit 2",
+        );
+        let err = Swarmctl::new(bin, "s")
+            .token(false)
+            .expect_err("old swarmctl");
+        assert!(err.contains("unrecognized subcommand"), "{err}");
+        assert!(err.contains("update it"), "{err}");
+    }
+
+    /// The token is the last line of stdout, so a notice a wrapper prints first
+    /// is not part of it.
+    #[test]
+    fn the_token_is_the_last_line_of_stdout() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin = fake_swarmctl(dir.path(), "notice", "echo 'using the cache'; echo tok");
+        assert_eq!(Swarmctl::new(bin, "s").token(false).as_deref(), Ok("tok"));
     }
 
     // ── A refused login is not re-presented every poll ──────────────────────

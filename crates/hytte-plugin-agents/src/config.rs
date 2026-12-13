@@ -629,20 +629,16 @@ fn parse_socket(value: &toml::Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// `swarm`: a string, blank for none, else a domain or an `http(s)://` URL with
-/// no whitespace in it. Only the shape is judged here; whether the swarm
-/// answers is the roster row's business ([`crate::swarm::fetch_status`]).
+/// `swarm`: a string, blank for none, else a domain or an `https://` origin, the
+/// values `swarmctl --swarm` takes ([`crate::swarm::is_swarm`]). Only the shape
+/// is judged here; whether the swarm answers is the roster row's business
+/// ([`crate::swarm::fetch_status`]).
 ///
 /// `None` rejects the key; blank is `Some("")`, which [`AgentsFile::parsed`]
 /// turns into no swarm.
 fn parse_swarm(value: &toml::Value) -> Option<String> {
     let text = value.as_str()?.trim();
-    let ok = text.is_empty()
-        || (!text.contains(char::is_whitespace)
-            && match text.split_once("://") {
-                Some((scheme, rest)) => matches!(scheme, "https" | "http") && !rest.is_empty(),
-                None => true,
-            });
+    let ok = text.is_empty() || crate::swarm::is_swarm(text);
     ok.then(|| text.to_owned())
 }
 
@@ -907,6 +903,51 @@ mod tests {
         assert_eq!(resolved, AgentsConfig::default());
     }
 
+    /// `swarm` is blank (off) by default, takes a bare domain or an `https://`
+    /// origin as written, and a bad value costs only itself: the key falls back
+    /// to off and `socket`, the cadence and the display overrides still load.
+    #[test]
+    fn swarm_is_off_by_default_and_a_bad_value_costs_only_itself() {
+        assert_eq!(AgentsConfig::default().swarm, None);
+        assert_eq!(from_toml("").swarm, None, "the shipped default is blank");
+        for (written, want) in [
+            ("swarm = \"swarm.example\"\n", "swarm.example"),
+            (
+                "swarm = \" https://swarm.example \"\n",
+                "https://swarm.example",
+            ),
+            (
+                "swarm = \"HTTPS://swarm.example/ui\"\n",
+                "HTTPS://swarm.example/ui",
+            ),
+        ] {
+            let (cfg, rejected) = parse(written);
+            assert_eq!(cfg.swarm.as_deref(), Some(want), "{written}");
+            assert!(rejected.is_empty(), "{written}: {rejected:?}");
+        }
+        let (blank, rejected) = parse("swarm = \"  \"\n");
+        assert_eq!(blank.swarm, None);
+        assert!(rejected.is_empty(), "blank is the default, not a mistake");
+
+        for bad in [
+            "swarm = \"two words\"\n",
+            "swarm = \"ftp://swarm.example\"\n",
+            "swarm = \"https://\"\n",
+            // swarmctl takes https only, and an origin: no query, fragment or
+            // userinfo.
+            "swarm = \"http://127.0.0.1:8080\"\n",
+            "swarm = \"swarm.example?x\"\n",
+            "swarm = \"swarm.example#x\"\n",
+            "swarm = \"user@swarm.example\"\n",
+            "swarm = 5\n",
+        ] {
+            let (cfg, rejected) = parse(&format!("{bad}poll_seconds = 9\n"));
+            assert_eq!(cfg.swarm, None, "{bad}");
+            assert_eq!(cfg.poll_seconds, 9, "{bad}: only the bad key is lost");
+            assert_eq!(keys(&rejected), ["swarm"], "{bad}");
+        }
+    }
+
     /// #1227 item 1: the exact bytes `programs.trollshell.config.agents`
     /// renders (checked in at `tests/fixtures/agents-nix-rendered.toml`,
     /// pinned byte-for-byte against the live nix module by `flake.nix`'s
@@ -933,45 +974,6 @@ mod tests {
     /// nix example that produced it (or vice versa), and either this test
     /// or `nix build .#checks.x86_64-linux.nixos-module-agents-fixture`
     /// goes red — never both silently drifting the same way.
-    /// `swarm` is blank (off) by default, takes a bare domain or an `https://`
-    /// origin as written, and a bad value costs only itself: the key falls back
-    /// to off and `socket`, the cadence and the display overrides still load.
-    #[test]
-    fn swarm_is_off_by_default_and_a_bad_value_costs_only_itself() {
-        assert_eq!(AgentsConfig::default().swarm, None);
-        assert_eq!(from_toml("").swarm, None, "the shipped default is blank");
-        for (written, want) in [
-            ("swarm = \"swarm.example\"\n", "swarm.example"),
-            (
-                "swarm = \" https://swarm.example \"\n",
-                "https://swarm.example",
-            ),
-            (
-                "swarm = \"http://127.0.0.1:8080\"\n",
-                "http://127.0.0.1:8080",
-            ),
-        ] {
-            let (cfg, rejected) = parse(written);
-            assert_eq!(cfg.swarm.as_deref(), Some(want), "{written}");
-            assert!(rejected.is_empty(), "{written}: {rejected:?}");
-        }
-        let (blank, rejected) = parse("swarm = \"  \"\n");
-        assert_eq!(blank.swarm, None);
-        assert!(rejected.is_empty(), "blank is the default, not a mistake");
-
-        for bad in [
-            "swarm = \"two words\"\n",
-            "swarm = \"ftp://swarm.example\"\n",
-            "swarm = \"https://\"\n",
-            "swarm = 5\n",
-        ] {
-            let (cfg, rejected) = parse(&format!("{bad}poll_seconds = 9\n"));
-            assert_eq!(cfg.swarm, None, "{bad}");
-            assert_eq!(cfg.poll_seconds, 9, "{bad}: only the bad key is lost");
-            assert_eq!(keys(&rejected), ["swarm"], "{bad}");
-        }
-    }
-
     #[test]
     fn nix_rendered_fixture_round_trips_through_the_real_reader() {
         let path =

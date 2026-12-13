@@ -67,6 +67,12 @@ tracing-subscriber = { workspace = true, default-features = true, features = [
 ] }
 
 [dev-dependencies]
+# The loopback TLS gateway in `swarm.rs`'s tests, which checks that the agent
+# really trusts the CA it parsed. Already in `Cargo.lock` through `ureq`.
+rustls = { version = "0.23", default-features = false, features = [
+  "ring",
+  "std",
+] }
 # The fake `host.sock`: a real `UnixListener` in a `TempDir`, speaking the
 # recorded JSON lines under `tests/fixtures/`.
 tempfile.workspace = true

@@ -198,8 +198,41 @@ pub async fn poll_task(cmds: CmdReceiver<Cmd>, msg_tx: UnboundedSender<Msg>) {
 pub async fn poll_task_with(
     cmds: CmdReceiver<Cmd>,
     msg_tx: UnboundedSender<Msg>,
+    cfg: AgentsConfig,
+    watch: ConfigSource,
+) {
+    poll_task_with_swarm(cmds, msg_tx, cfg, watch, SwarmEnv::from_env()).await;
+}
+
+/// What a swarm poll runs and trusts, apart from `agents.toml`.
+#[derive(Clone, Debug)]
+pub struct SwarmEnv {
+    /// The program that prints the bearer token.
+    pub bin: String,
+    /// The PEM of the swarm's own CA, when its gateway needs one.
+    pub ca_file: Option<String>,
+}
+
+impl SwarmEnv {
+    /// `swarmctl` from `PATH`, and the CA in the variable `swarmctl` itself
+    /// reads, so the token and the roster trust the same CA.
+    #[must_use]
+    pub fn from_env() -> Self {
+        Self {
+            bin: "swarmctl".to_owned(),
+            ca_file: std::env::var(CA_FILE_ENV).ok(),
+        }
+    }
+}
+
+/// [`poll_task_with`] with the swarm's program and CA given, so a test can run a
+/// fake `swarmctl` (a test cannot set `PATH`).
+pub async fn poll_task_with_swarm(
+    cmds: CmdReceiver<Cmd>,
+    msg_tx: UnboundedSender<Msg>,
     mut cfg: AgentsConfig,
     mut watch: ConfigSource,
+    swarm_env: SwarmEnv,
 ) {
     if msg_tx.send(Msg::Config(Box::new(cfg.clone()))).is_err() {
         return;
@@ -230,6 +263,7 @@ pub async fn poll_task_with(
         &mut urls_done,
         &mut pending_failing,
         &refused,
+        &swarm_env,
     )
     .await;
 
@@ -247,6 +281,7 @@ pub async fn poll_task_with(
                     &mut urls_done,
                     &mut pending_failing,
                     &refused,
+                    &swarm_env,
                 )
                 .await;
             }
@@ -284,6 +319,7 @@ pub async fn poll_task_with(
                     &mut urls_done,
                     &mut pending_failing,
                     &refused,
+                    &swarm_env,
                 )
                 .await;
             }
@@ -372,15 +408,13 @@ async fn poll_once(
     urls_done: &mut bool,
     pending_failing: &mut bool,
     refused: &RefusedToken,
+    swarm_env: &SwarmEnv,
 ) {
     if let Some(swarm) = &cfg.swarm {
         // The swarm carries no approval queue (removed upstream) and no
         // `HiveUrls`, so the roster is all there is to ask for.
-        let source = Arc::new(Swarmctl::new("swarmctl", swarm.clone()));
-        // The variable `swarmctl` itself reads, so the token and the roster
-        // trust the same CA.
-        let ca_file = std::env::var(CA_FILE_ENV).ok();
-        poll_swarm_with(swarm, source, ca_file, refused, msg_tx).await;
+        let source = Arc::new(Swarmctl::new(swarm_env.bin.clone(), swarm.clone()));
+        poll_swarm_with(swarm, source, swarm_env.ca_file.clone(), refused, msg_tx).await;
         return;
     }
     let socket = Path::new(&cfg.socket);

@@ -15,6 +15,7 @@ use hytte_plugin::proto::{
 };
 use hytte_plugin::{CmdReceiver, Input, Plugin, cmd_channel};
 use hytte_plugin_agents::Agents;
+use hytte_plugin_agents::config::AgentsConfig;
 use hytte_plugin_agents::hive::client::HiveError;
 use hytte_plugin_agents::hive::wire::{
     AgentStatusRow, Approval, ApprovalKind, ApprovalStatus, HiveUrls, Request, Response, Scope,
@@ -1040,6 +1041,44 @@ fn the_open_all_button_is_drawn_exactly_when_the_click_would_launch() {
             );
             assert_eq!(drawn, installed && running);
         }
+    }
+}
+
+/// In swarm mode the companion window, which reads `host.sock`, is never
+/// offered: no open-all button, and neither a row click nor the open-all click
+/// launches anything, however installed the window is.
+///
+/// Falsification: drop the swarm guard from `Agents::window_usable` and the
+/// button is drawn and the clicks launch.
+#[test]
+fn swarm_mode_never_offers_the_companion_window() {
+    let (mut m, _rx) = model();
+    m.set_window_probe(Probe::fixed(true));
+    m.update(Input::App(Msg::Config(Box::new(AgentsConfig {
+        swarm: Some("swarm.example".to_owned()),
+        ..AgentsConfig::default()
+    }))));
+    m.update(status(
+        ["iris", "argus"]
+            .map(|name| AgentStatusRow {
+                name: name.to_owned(),
+                running: true,
+                ..AgentStatusRow::default()
+            })
+            .to_vec(),
+    ));
+    assert!(
+        !button_ids(&card_of(&m))
+            .iter()
+            .any(|id| id == "agents-open-all"),
+        "the open-all button is drawn"
+    );
+    for id in ["row:iris", "agents-open-all"] {
+        let fx = m.update(click(id));
+        assert!(
+            !fx.iter().any(|e| matches!(e, Effect::RunCommand { .. })),
+            "{id}: {fx:?}"
+        );
     }
 }
 

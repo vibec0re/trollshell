@@ -1311,6 +1311,7 @@ dependencies = [
  "chrono",
  "hytte-config",
  "hytte-plugin",
+ "rustls",
  "serde",
  "serde_json",
  "tempfile",

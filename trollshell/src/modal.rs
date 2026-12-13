@@ -3872,6 +3872,40 @@ mod gtk_tests {
         );
     }
 
+    /// The mpris gate is the OR of the Media page and the sidebar.
+    /// **Falsified** by replacing the sidebar arm with `always(false)` or the
+    /// `||` with `&&`.
+    #[gtk::test]
+    fn the_mpris_gate_ors_the_sidebar_with_the_media_page() {
+        use crate::plugins::set_slot_visible_for_test as sidebar;
+        let monitor = test_monitor();
+        let (log, _unmount) = gated_drawer(&monitor);
+        let trigger = gtk::Button::new();
+        assert_eq!(log.mpris.get(), Some(false), "parked at install");
+
+        sidebar(true);
+        pump();
+        assert_eq!(log.mpris.get(), Some(true), "sidebar alone opens the gate");
+        sidebar(false);
+        pump();
+        assert_eq!(log.mpris.get(), Some(false), "sidebar closed parks it");
+
+        sidebar(true);
+        toggle(&monitor, Page::Media, &trigger);
+        pump();
+        assert_eq!(log.mpris.get(), Some(true), "both open");
+        sidebar(false);
+        pump();
+        assert_eq!(log.mpris.get(), Some(true), "Media page alone holds it");
+        sidebar(true);
+        toggle(&monitor, Page::Audio, &trigger);
+        pump();
+        assert_eq!(log.mpris.get(), Some(true), "sidebar alone holds it");
+        sidebar(false);
+        pump();
+        assert_eq!(log.mpris.get(), Some(false), "both closed");
+    }
+
     // ── #1252: a plugin chip's page opens under the chip ─────────────────────
 
     /// A [`harness_panel`] mounted in `PANELS` under `key`, with a chip in its

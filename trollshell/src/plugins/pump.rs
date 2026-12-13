@@ -1285,6 +1285,14 @@ pub(super) fn slot_visible_mutable() -> Mutable<bool> {
     SLOT_VISIBLE.with(Clone::clone)
 }
 
+/// Test seam: set what [`slot_visible_mutable`] reads, as [`publish_visibility`]
+/// would, without a registered `PluginHandles`. Lets `modal`'s gate tests
+/// drive the sidebar arm of the mpris gate (#1667 item 4).
+#[cfg(all(test, feature = "system-tests"))]
+pub(crate) fn set_slot_visible_for_test(visible: bool) {
+    slot_visible_mutable().set(visible);
+}
+
 /// A plugin's card is visible iff **any** monitor's sidebar is open — the card
 /// mirrors onto every monitor's sidebar region, so one open sidebar shows it.
 /// (An empty map — no monitors tracked yet — is not visible.)

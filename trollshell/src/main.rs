@@ -30,7 +30,6 @@ use std::cell::RefCell;
 use clap::{CommandFactory as _, Parser, Subcommand};
 use clap_complete::{Shell, generate};
 use components::visible_while_occupied::show_while_a_child_is;
-use hytte::futures_signals::map_ref;
 use hytte::futures_signals::signal::SignalExt;
 use hytte::gtk;
 use hytte::gtk::{gdk, gio, glib, prelude::*};
@@ -465,71 +464,17 @@ fn main() -> hytte::ui::Result<()> {
                 workspace_stacks::spawn_autostart,
             ));
 
-            // Gate netconn's always-on `ss -tunpH` poller on drawer
-            // visibility (#50): it only feeds the Connections/Network drawer
-            // pages, so park it whenever none of those is on-screen. The modal
-            // signal is global (true iff a netconn-backed page is visible on
-            // *any* monitor) and survives bar rebuilds, so a single
-            // subscription on the main loop suffices — no per-monitor wiring.
-            glib::MainContext::default().spawn_local(modal::netconn_visible_signal().for_each(
-                |visible| {
-                    netconn::set_active(visible);
-                    std::future::ready(())
-                },
-            ));
-
-            // Gate app_usage's always-on `/proc` walk on Stats-drawer
-            // visibility (#50, item 5 of #42): it only feeds the Stats panel's
-            // most-expensive-apps lists, so park it whenever that page isn't
-            // on-screen. Same global-signal / single-subscription shape as the
-            // netconn gate above.
-            glib::MainContext::default().spawn_local(modal::stats_visible_signal().for_each(
-                |visible| {
-                    app_usage::set_active(visible);
-                    std::future::ready(())
-                },
-            ));
-
-            // Read UPower's battery history only while the Power drawer, whose
-            // charge and discharge graphs are its one consumer, is on screen
-            // (#1662). Same shape as the gates above; an open reads at once.
-            glib::MainContext::default().spawn_local(modal::power_visible_signal().for_each(
-                |visible| {
-                    upower::set_history_active(visible);
-                    std::future::ready(())
-                },
-            ));
-
-            // Gate mpris's per-player 250ms `Position` pollers on the union of
-            // its consumers (#228, widened by #840). Same global-signal /
-            // single-subscription shape as the netconn/app_usage gates above,
-            // but two sources rather than one:
-            //
-            //   - the Media drawer page's seek bar (#228), and
-            //   - an open sidebar, where the audio widget plugin renders the
-            //     position off the `NowPlaying` digest (#840).
-            //
-            // **OR, folded here rather than two subscriptions.** `set_active`
-            // takes a plain bool, so two independent subscriptions would each
-            // publish its own answer and the loser would clobber the winner —
-            // closing the drawer while the sidebar is open would park a poller
-            // the sidebar still needs. `map_ref!` makes the rule one value with
-            // one writer: **poll iff any consumer is on screen**, park only once
-            // every consumer is gone (sidebar closed *and* drawer away). Adding
-            // a third consumer means another arm here, never another
-            // subscription.
-            glib::MainContext::default().spawn_local(
-                map_ref! {
-                    let media = modal::media_visible_signal(),
-                    let sidebar = plugins::slot_visible_signal() =>
-                    *media || *sidebar
-                }
-                .dedupe()
-                .for_each(|active| {
-                    mpris::set_active(active);
-                    std::future::ready(())
-                }),
-            );
+            // The four drawer-page gates (netconn #50, app_usage #50, the
+            // UPower battery history #1662, mpris #228/#840): each parks a
+            // service poller unless a page that consumes it is on screen. The
+            // wiring lives in `modal::install_page_gates` so a test can drive
+            // it with recording sinks; the rules are documented there.
+            modal::install_page_gates(modal::PageGateSinks {
+                netconn: Box::new(netconn::set_active),
+                app_usage: Box::new(app_usage::set_active),
+                battery_history: Box::new(upower::set_history_active),
+                mpris: Box::new(mpris::set_active),
+            });
 
             // Post a plain "Screenshot saved" toast whenever niri reports a
             // completed capture. Single global subscription — see

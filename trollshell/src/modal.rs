@@ -719,6 +719,66 @@ pub fn power_visible_signal() -> impl Signal<Item = bool> + 'static {
     GATES.with(|gates| gates.mutable(GateId::Power)).signal()
 }
 
+/// Where each drawer-page gate's answer goes. One callback per gated service
+/// poller, so [`install_page_gates`] can be driven in a test with recording
+/// sinks while `main` hands it the real service setters.
+pub struct PageGateSinks {
+    /// `netconn::set_active` — the `ss` poller (#50).
+    pub netconn: Box<dyn FnMut(bool)>,
+    /// `app_usage::set_active` — the `/proc` walk (#50, item 5 of #42).
+    pub app_usage: Box<dyn FnMut(bool)>,
+    /// `upower::set_history_active` — the battery history reads (#1662).
+    pub battery_history: Box<dyn FnMut(bool)>,
+    /// `mpris::set_active` — the per-player `Position` pollers (#228, #840).
+    pub mpris: Box<dyn FnMut(bool)>,
+}
+
+/// Wire each drawer-page gate signal to its sink, on the GTK main context.
+///
+/// Each signal is global (true iff a consuming page is visible on *any*
+/// monitor) and survives bar rebuilds, so one subscription apiece suffices.
+/// The mpris gate is the **OR** of two sources, folded into one value with one
+/// writer (`set_active` takes a plain bool, so two subscriptions would clobber
+/// each other): the Media drawer page's seek bar (#228) and an open sidebar,
+/// where the audio widget plugin renders the position (#840). Park only once
+/// every consumer is gone; a third consumer is another arm here, never another
+/// subscription. Each sink sees its signal's current value at once.
+pub fn install_page_gates(sinks: PageGateSinks) {
+    use hytte::futures_signals::map_ref;
+    use hytte::futures_signals::signal::SignalExt;
+
+    let PageGateSinks {
+        mut netconn,
+        mut app_usage,
+        mut battery_history,
+        mut mpris,
+    } = sinks;
+    let context = glib::MainContext::default();
+    context.spawn_local(netconn_visible_signal().for_each(move |visible| {
+        netconn(visible);
+        std::future::ready(())
+    }));
+    context.spawn_local(stats_visible_signal().for_each(move |visible| {
+        app_usage(visible);
+        std::future::ready(())
+    }));
+    context.spawn_local(power_visible_signal().for_each(move |visible| {
+        battery_history(visible);
+        std::future::ready(())
+    }));
+    context.spawn_local(
+        map_ref! {
+            let media = media_visible_signal(),
+            let sidebar = crate::plugins::slot_visible_signal() =>
+            *media || *sidebar
+        }
+        .dedupe()
+        .for_each(move |active| {
+            mpris(active);
+            std::future::ready(())
+        }),
+    );
+}
 fn drawer_page_state(key: &str) -> Mutable<Option<Page>> {
     DRAWER_PAGE.with(|map| {
         map.borrow_mut()
@@ -3268,9 +3328,10 @@ mod gtk_tests {
     use crate::components::layout::{EDIT_FORM_WIDTH, set_page_width, workspaces_page_width};
     use crate::scale::scale;
     use hytte::adw;
+    use hytte::gtk::glib;
     use hytte::gtk::{self, prelude::*};
     use hytte::prelude::*;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::rc::Rc;
 
     thread_local! {
@@ -3679,6 +3740,136 @@ mod gtk_tests {
         *b.current.borrow_mut() = None;
         recompute_gates();
         assert!(!gate(), "neither drawer shows Power");
+    }
+
+    // ── #1667 item 4: the page gates reach their sinks ───────────────────────
+
+    /// What each of [`super::PageGateSinks`]' four callbacks was last told,
+    /// `None` until it has been called at all.
+    #[derive(Default)]
+    struct GateLog {
+        netconn: Cell<Option<bool>>,
+        app_usage: Cell<Option<bool>>,
+        battery_history: Cell<Option<bool>>,
+        mpris: Cell<Option<bool>>,
+    }
+
+    type Pick = fn(&GateLog) -> &Cell<Option<bool>>;
+
+    /// Run the apply-loops: the sinks are fed by `spawn_local` tasks on the
+    /// default main context.
+    fn pump() {
+        let context = glib::MainContext::default();
+        while context.iteration(false) {}
+    }
+
+    /// One drawer on `monitor` with a stand-in child for every page the
+    /// drive uses, mounted in `PANELS`, plus the page gates installed against a
+    /// fresh [`GateLog`]. The [`Unmount`] puts `PANELS` back on drop.
+    fn gated_drawer(monitor: &Monitor) -> (Rc<GateLog>, Unmount) {
+        // `toggle` finds the drawer by the monitor's own key; leaked once per test.
+        let key: &'static str = Box::leak(monitor_key(monitor).into_boxed_str());
+        let panel = harness_panel(monitor);
+        for page in [
+            Page::Connections,
+            Page::Stats,
+            Page::Media,
+            Page::Power,
+            Page::Audio,
+        ] {
+            panel.stack.add_named(
+                &gtk::Box::new(gtk::Orientation::Vertical, 0),
+                Some(page.stack_name()),
+            );
+        }
+        PANELS.with(|panels| {
+            panels.borrow_mut().insert(key.to_owned(), panel.clone());
+        });
+        let unmount = Unmount(vec![(key, panel)]);
+        recompute_gates();
+        let log = Rc::new(GateLog::default());
+        let sink = |pick: Pick| {
+            let log = log.clone();
+            Box::new(move |on| pick(&log).set(Some(on))) as Box<dyn FnMut(bool)>
+        };
+        super::install_page_gates(super::PageGateSinks {
+            netconn: sink(|l| &l.netconn),
+            app_usage: sink(|l| &l.app_usage),
+            battery_history: sink(|l| &l.battery_history),
+            mpris: sink(|l| &l.mpris),
+        });
+        pump();
+        (log, unmount)
+    }
+
+    /// Open `page` in the drawer, then swap `Audio` in over it: the sink
+    /// `pick` names is told `true` and then `false`, and the other three are
+    /// never told `true` (their pages are not on screen).
+    fn drive_gate(page: Page, pick: Pick, others: [Pick; 3]) {
+        let monitor = test_monitor();
+        let (log, _unmount) = gated_drawer(&monitor);
+        assert_eq!(pick(&log).get(), Some(false), "{page:?}: parked at install");
+        let trigger = gtk::Button::new();
+        toggle(&monitor, page, &trigger);
+        pump();
+        assert_eq!(pick(&log).get(), Some(true), "{page:?} reaches its sink");
+        for other in others {
+            assert_ne!(
+                other(&log).get(),
+                Some(true),
+                "{page:?} opens only its own gate"
+            );
+        }
+        toggle(&monitor, Page::Audio, &trigger);
+        pump();
+        assert_eq!(
+            pick(&log).get(),
+            Some(false),
+            "{page:?} left parks its sink"
+        );
+    }
+
+    /// **Falsified** by deleting the `netconn` subscription in
+    /// `install_page_gates`.
+    #[gtk::test]
+    fn the_netconn_gate_reaches_its_sink() {
+        drive_gate(
+            Page::Connections,
+            |l| &l.netconn,
+            [|l| &l.app_usage, |l| &l.battery_history, |l| &l.mpris],
+        );
+    }
+
+    /// **Falsified** by deleting the `app_usage` subscription.
+    #[gtk::test]
+    fn the_app_usage_gate_reaches_its_sink() {
+        drive_gate(
+            Page::Stats,
+            |l| &l.app_usage,
+            [|l| &l.netconn, |l| &l.battery_history, |l| &l.mpris],
+        );
+    }
+
+    /// **Falsified** by deleting the `battery_history` subscription.
+    #[gtk::test]
+    fn the_battery_history_gate_reaches_its_sink() {
+        drive_gate(
+            Page::Power,
+            |l| &l.battery_history,
+            [|l| &l.netconn, |l| &l.app_usage, |l| &l.mpris],
+        );
+    }
+
+    /// **Falsified** by deleting the `mpris` subscription (or the media arm of
+    /// its OR). The sidebar arm sits behind `plugins::pump`'s private
+    /// aggregate and is not reachable from here.
+    #[gtk::test]
+    fn the_mpris_gate_reaches_its_sink() {
+        drive_gate(
+            Page::Media,
+            |l| &l.mpris,
+            [|l| &l.netconn, |l| &l.app_usage, |l| &l.battery_history],
+        );
     }
 
     // ── #1252: a plugin chip's page opens under the chip ─────────────────────

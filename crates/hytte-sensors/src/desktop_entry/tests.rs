@@ -682,7 +682,7 @@ fn the_language_names_are_glibs() {
         "empty LANGUAGE is unset"
     );
     assert!(langs(&[]).is_empty(), "unset is C: no translations");
-    assert!(langs(&[("LANG", "C")]).is_empty());
+    assert_eq!(langs(&[("LANG", "C")]), [] as [std::string::String; 0]);
     assert_eq!(
         langs(&[("LANG", "C.UTF-8")]),
         ["C.UTF-8"],

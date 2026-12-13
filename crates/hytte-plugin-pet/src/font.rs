@@ -190,7 +190,7 @@ mod tests {
         assert_eq!(a, b, "render is pure");
         let (_, _, data) = a;
         assert!(
-            data.chunks_exact(4).any(|px| px == INK),
+            data.as_chunks::<4>().0.iter().copied().any(|px| px == INK),
             "the text draws ink pixels"
         );
     }
@@ -201,7 +201,7 @@ mod tests {
         let (_, _, data) = pixels("💕");
         assert!(!data.is_empty());
         assert!(
-            data.chunks_exact(4).any(|px| px == NOTDEF),
+            data.as_chunks::<4>().0.iter().copied().any(|px| px == NOTDEF),
             "the notdef box draws in the dim lilac"
         );
     }

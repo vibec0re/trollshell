@@ -5136,7 +5136,7 @@ mod tests {
         let (icon, css, status) = runtime_overlay("inactive", None);
         assert_eq!(icon, "");
         assert_eq!(css, "");
-        assert!(status.is_empty());
+        assert_eq!(status, "");
     }
 
     #[test]

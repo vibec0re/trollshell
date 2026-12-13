@@ -2641,7 +2641,7 @@ mod diff_tests {
         let next = vec![lbl(Some("a")), lbl(Some("b"))];
         let plan = plan_diff(&[], &next);
         assert_eq!(plan.ops, vec![SlotOp::Create, SlotOp::Create]);
-        assert!(plan.removals.is_empty());
+        assert_eq!(plan.removals, [] as [usize; 0]);
     }
 
     #[test]
@@ -2650,7 +2650,7 @@ mod diff_tests {
         let next = prev.clone();
         let plan = plan_diff(&prev, &next);
         assert_eq!(plan.ops, vec![SlotOp::Reuse(0), SlotOp::Reuse(1)]);
-        assert!(plan.removals.is_empty());
+        assert_eq!(plan.removals, [] as [usize; 0]);
     }
 
     #[test]
@@ -2662,7 +2662,7 @@ mod diff_tests {
             plan.ops,
             vec![SlotOp::Reuse(0), SlotOp::Create, SlotOp::Reuse(1)]
         );
-        assert!(plan.removals.is_empty());
+        assert_eq!(plan.removals, [] as [usize; 0]);
     }
 
     #[test]
@@ -2683,7 +2683,7 @@ mod diff_tests {
             plan.ops,
             vec![SlotOp::Reuse(2), SlotOp::Reuse(0), SlotOp::Reuse(1)]
         );
-        assert!(plan.removals.is_empty());
+        assert_eq!(plan.removals, [] as [usize; 0]);
     }
 
     #[test]
@@ -2709,7 +2709,7 @@ mod diff_tests {
             plan.ops,
             vec![SlotOp::Reuse(0), SlotOp::Reuse(1), SlotOp::Reuse(2)]
         );
-        assert!(plan.removals.is_empty());
+        assert_eq!(plan.removals, [] as [usize; 0]);
     }
 
     #[test]
@@ -2719,7 +2719,7 @@ mod diff_tests {
         let next = vec![lbl(None), lbl(None)];
         let plan = plan_diff(&prev, &next);
         assert_eq!(plan.ops, vec![SlotOp::Reuse(0), SlotOp::Reuse(1)]);
-        assert!(plan.removals.is_empty());
+        assert_eq!(plan.removals, [] as [usize; 0]);
     }
 
     #[test]
@@ -2738,7 +2738,7 @@ mod diff_tests {
         // Grow then shrink the keyless list.
         let grow = plan_diff(&[lbl(None)], &[lbl(None), lbl(None)]);
         assert_eq!(grow.ops, vec![SlotOp::Reuse(0), SlotOp::Create]);
-        assert!(grow.removals.is_empty());
+        assert_eq!(grow.removals, [] as [usize; 0]);
 
         let shrink = plan_diff(&[lbl(None), lbl(None)], &[lbl(None)]);
         assert_eq!(shrink.ops, vec![SlotOp::Reuse(0)]);
@@ -2846,7 +2846,7 @@ mod diff_tests {
         let next = prev.clone();
         let plan = plan_diff(&prev, &next);
         assert_eq!(plan.ops, vec![SlotOp::Reuse(0)]);
-        assert!(plan.removals.is_empty());
+        assert_eq!(plan.removals, [] as [usize; 0]);
     }
 
     /// GL surfaces reorder and insert like every other keyed child — the
@@ -2863,7 +2863,7 @@ mod diff_tests {
             plan.ops,
             vec![SlotOp::Reuse(2), SlotOp::Reuse(0), SlotOp::Reuse(1)]
         );
-        assert!(plan.removals.is_empty());
+        assert_eq!(plan.removals, [] as [usize; 0]);
     }
 
     // ── Node::Shader (#893, the shader widget) ──────────────────────────────
@@ -2990,7 +2990,7 @@ mod diff_tests {
         let line = vec![key(Some("cpu-history"), NodeKind::Sparkline)];
         let plan = plan_diff(&line, &line.clone());
         assert_eq!(plan.ops, vec![SlotOp::Reuse(0)], "same id, same kind");
-        assert!(plan.removals.is_empty());
+        assert_eq!(plan.removals, [] as [usize; 0]);
 
         let bar = vec![key(Some("cpu-history"), NodeKind::Progress)];
         for (from, to, what) in [(&bar, &line, "Progress → Sparkline"), (&line, &bar, "back")] {
@@ -3033,7 +3033,7 @@ mod diff_tests {
         let graph = vec![key(Some("per-core"), NodeKind::MultiSparkline)];
         let plan = plan_diff(&graph, &graph.clone());
         assert_eq!(plan.ops, vec![SlotOp::Reuse(0)], "same id, same kind");
-        assert!(plan.removals.is_empty());
+        assert_eq!(plan.removals, [] as [usize; 0]);
 
         for fallback in [NodeKind::Sparkline, NodeKind::Progress] {
             let other = vec![key(Some("per-core"), fallback)];
@@ -3054,7 +3054,7 @@ mod diff_tests {
         let next = prev.clone();
         let plan = plan_diff(&prev, &next);
         assert_eq!(plan.ops, vec![SlotOp::Reuse(0)]);
-        assert!(plan.removals.is_empty());
+        assert_eq!(plan.removals, [] as [usize; 0]);
     }
 
     /// Shader surfaces reorder and insert like every other keyed child. Worth
@@ -3071,7 +3071,7 @@ mod diff_tests {
             plan.ops,
             vec![SlotOp::Reuse(2), SlotOp::Reuse(0), SlotOp::Reuse(1)]
         );
-        assert!(plan.removals.is_empty());
+        assert_eq!(plan.removals, [] as [usize; 0]);
     }
 
     #[test]
@@ -3798,7 +3798,7 @@ mod gtk_tests {
             Some(&widget),
             "1 → 0, in place"
         );
-        assert!(root_graph(&rec).series_for_test().is_empty());
+        assert_eq!(root_graph(&rec).series_for_test(), [] as [std::vec::Vec<f64>; 0]);
     }
 
     /// **A warm graph moves at a constant shape** — the same series count and

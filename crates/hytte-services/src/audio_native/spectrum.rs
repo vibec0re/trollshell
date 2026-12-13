@@ -118,7 +118,7 @@ impl Analyzer {
         let inv_channels = 1.0 / usize_to_f32(channels);
         for frame in bytes.chunks_exact(frame_bytes) {
             let mut sum = 0.0_f32;
-            for s in frame.chunks_exact(4) {
+            for s in frame.as_chunks::<4>().0 {
                 sum += f32::from_le_bytes([s[0], s[1], s[2], s[3]]);
             }
             self.mono.push(sum * inv_channels);

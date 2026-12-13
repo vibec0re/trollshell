@@ -502,7 +502,7 @@ mod tests {
         for offset in [0, 5, 40] {
             let f = strip.window(offset);
             assert!(
-                f.data().chunks_exact(4).all(|px| px[3] == 0xff),
+                f.data().as_chunks::<4>().0.iter().all(|px| px[3] == 0xff),
                 "opaque @ {offset}"
             );
         }

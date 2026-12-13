@@ -1005,7 +1005,7 @@ mod tests {
             for map in ColorMap::ALL {
                 let f = LedMatrix::rect(style, 16).color(map).render(&[0.6; 16]);
                 assert!(
-                    f.data().chunks_exact(4).all(|px| px[3] == 0xff),
+                    f.data().as_chunks::<4>().0.iter().all(|px| px[3] == 0xff),
                     "{style:?}/{} panel is opaque",
                     map.name()
                 );
@@ -1029,7 +1029,7 @@ mod tests {
         let glow = |levels: &[f32]| -> u64 {
             m.render(levels)
                 .data()
-                .chunks_exact(4)
+                .as_chunks::<4>().0.iter()
                 .map(|px| u64::from(px[0]) + u64::from(px[1]) + u64::from(px[2]))
                 .sum()
         };

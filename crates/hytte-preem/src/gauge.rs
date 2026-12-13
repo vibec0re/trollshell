@@ -1995,7 +1995,7 @@ mod tests {
             gauge
                 .render(style)
                 .data()
-                .chunks_exact(4)
+                .as_chunks::<4>().0.iter()
                 .filter(|px| px[..4] != bg[..])
                 .count()
         };
@@ -2317,7 +2317,7 @@ mod tests {
                     );
                     assert!(frame.width() > 0 && frame.height() > 0);
                     assert!(
-                        frame.data().chunks_exact(4).all(|px| px[3] == 0xff),
+                        frame.data().as_chunks::<4>().0.iter().all(|px| px[3] == 0xff),
                         "{style:?} {width}x{height}: the gauge is a screen, wall to wall"
                     );
                 }
@@ -2336,7 +2336,7 @@ mod tests {
             let frame = gauge.render(DisplayStyle::Vfd);
             assert_eq!(frame.data().len(), frame.width() * frame.height() * 4);
             assert!(
-                frame.data().chunks_exact(4).all(|px| px[3] == 0xff),
+                frame.data().as_chunks::<4>().0.iter().all(|px| px[3] == 0xff),
                 "{degrees}"
             );
         }

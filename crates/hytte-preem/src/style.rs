@@ -1996,7 +1996,7 @@ mod tests {
             .render(uncovered);
         let holes = by_slot
             .data()
-            .chunks_exact(4)
+            .as_chunks::<4>().0.iter()
             .filter(|px| px[3] == 0x00 && px[..3] == translucent[..3])
             .count();
         assert!(
@@ -2044,7 +2044,7 @@ mod tests {
         let (l, o) = (flooded(lilac), flooded(olive));
         assert_ne!(l, o, "two pinned fields must not render the same");
         assert!(
-            l.data().chunks_exact(4).any(|px| px == lilac),
+            l.data().as_chunks::<4>().0.iter().copied().any(|px| px == lilac),
             "an unlit pixel carries the pinned field exactly, not something derived from it"
         );
     }
@@ -2062,7 +2062,7 @@ mod tests {
         let (t, r) = (lit(teal), lit(rose));
         assert_ne!(t, r, "two pinned inks must not render the same");
         assert!(
-            t.data().chunks_exact(4).any(|px| px == teal),
+            t.data().as_chunks::<4>().0.iter().copied().any(|px| px == teal),
             "a fully-lit dot carries the pinned ink exactly, not something derived from it"
         );
     }

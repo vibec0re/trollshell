@@ -593,7 +593,7 @@ mod widget_tests {
             "1 → 3 series",
         );
         g.set_series::<Vec<f64>>(&[]);
-        assert!(g.series_for_test().is_empty());
+        assert_eq!(g.series_for_test(), [] as [std::vec::Vec<f64>; 0]);
     }
 
     /// A ring grows only to what it is handed — the capacity is a bound, not

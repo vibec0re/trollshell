@@ -458,7 +458,7 @@ mod tests {
         for style in DisplayStyle::ALL {
             let f = seven_seg("12:34", style);
             assert!(
-                f.data().chunks_exact(4).all(|px| px[3] == 0xff),
+                f.data().as_chunks::<4>().0.iter().all(|px| px[3] == 0xff),
                 "{style:?} frame is opaque wall to wall"
             );
         }
@@ -490,13 +490,13 @@ mod tests {
             let f = seven_seg(" ", style);
             let bg = style.palette().bg;
             assert!(
-                f.data().chunks_exact(4).any(|px| px != bg),
+                f.data().as_chunks::<4>().0.iter().copied().any(|px| px != bg),
                 "{style:?} paints ghost segments behind an unlit cell"
             );
         }
         let oled = seven_seg(" ", DisplayStyle::Oled);
         assert!(
-            oled.data().chunks_exact(4).all(|px| px == [0, 0, 0, 0xff]),
+            oled.data().as_chunks::<4>().0.iter().copied().all(|px| px == [0, 0, 0, 0xff]),
             "an unlit OLED cell is true black"
         );
     }

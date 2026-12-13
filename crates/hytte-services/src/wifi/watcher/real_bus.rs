@@ -1084,8 +1084,9 @@ async fn w6_start(
 }
 
 /// Wait until the watcher has cleared its station and adapter. Clear is
-/// final in W6: nothing republishes them without iwd or its station.
-async fn w6_wait_cleared(watcher: &Watcher) -> Result<(), (Option<Station>, Option<Adapter>)> {
+/// final in W6: nothing republishes them without iwd or its station. The
+/// error is what the panel kept, already formatted (a small `Err`).
+async fn w6_wait_cleared(watcher: &Watcher) -> Result<(), String> {
     tokio::time::timeout(BUDGET, async {
         // Polled, as `wait_calls` is: the end state is final here.
         while watcher.station.lock_ref().is_some() || watcher.adapter.lock_ref().is_some() {
@@ -1093,7 +1094,7 @@ async fn w6_wait_cleared(watcher: &Watcher) -> Result<(), (Option<Station>, Opti
         }
     })
     .await
-    .map_err(|_| (watcher.station.get_cloned(), watcher.adapter.get_cloned()))
+    .map_err(|_| format!("{:?}", (watcher.station.get_cloned(), watcher.adapter.get_cloned())))
 }
 
 /// iwd leaves inside the hole that ends a pass, so no pump reads its
@@ -1111,7 +1112,7 @@ async fn w6_an_iwd_that_leaves_inside_a_hole_is_cleared() {
     };
     let (watcher, fake) = w6_start(&address, W6Hole::IwdLeaves, None).await;
     if let Err(kept) = w6_wait_cleared(&watcher).await {
-        panic!("iwd is gone and the panel kept {kept:?}");
+        panic!("iwd is gone and the panel kept {kept}");
     }
     watcher.task.abort();
     fake.abort();
@@ -2536,7 +2537,7 @@ async fn w8_an_iwd_that_leaves_inside_a_hole_takes_the_paths_too() {
     };
     let (watcher, fake) = w6_start(&address, W6Hole::IwdLeaves, None).await;
     if let Err(kept) = w6_wait_cleared(&watcher).await {
-        panic!("iwd is gone and the panel kept {kept:?}");
+        panic!("iwd is gone and the panel kept {kept}");
     }
     assert_eq!(w8_paths(&watcher).await, (String::new(), String::new()));
     watcher.task.abort();

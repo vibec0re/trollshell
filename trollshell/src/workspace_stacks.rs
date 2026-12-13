@@ -1212,6 +1212,10 @@ pub(crate) trait Ops {
 /// The real world.
 pub(crate) struct Live;
 
+#[allow(
+    clippy::unused_async_trait_impl,
+    reason = "`Ops` is an async trait: an impl that does no awaiting still has to be `async fn` to match it"
+)]
 impl Ops for Live {
     async fn send_actions(&self, actions: Vec<WorkspaceAction>) -> Result<(), String> {
         niri::send_actions(actions).await

@@ -774,7 +774,7 @@ mod tests {
                 );
                 assert!(f.width() > 0 && f.height() > 0);
                 assert!(
-                    f.data().chunks_exact(4).all(|px| px[3] == 0xff),
+                    f.data().as_chunks::<4>().0.iter().all(|px| px[3] == 0xff),
                     "{style:?} {samples:?}: the scope is a screen, wall to wall"
                 );
             }

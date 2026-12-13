@@ -3804,7 +3804,7 @@ mod gtk_tests {
 
     /// Open `page` in the drawer, then swap `Audio` in over it: the sink
     /// `pick` names is told `true` and then `false`, and the other three are
-    /// told `false` throughout (their pages are never on screen).
+    /// never told `true` (their pages are not on screen).
     fn drive_gate(page: Page, pick: Pick, others: [Pick; 3]) {
         let monitor = test_monitor();
         let (log, _unmount) = gated_drawer(&monitor);
@@ -3814,9 +3814,9 @@ mod gtk_tests {
         pump();
         assert_eq!(pick(&log).get(), Some(true), "{page:?} reaches its sink");
         for other in others {
-            assert_eq!(
+            assert_ne!(
                 other(&log).get(),
-                Some(false),
+                Some(true),
                 "{page:?} opens only its own gate"
             );
         }

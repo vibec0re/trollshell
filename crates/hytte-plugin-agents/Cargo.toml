@@ -57,6 +57,9 @@ chrono.workspace = true
 # for the gateway's TLS. Already resolved for those, so no new `Cargo.lock`
 # entry.
 ureq = { workspace = true, features = ["rustls"] }
+# `swarmctl`'s output goes to anonymous scratch files, so nothing blocks on a
+# pipe (`swarm.rs`).
+tempfile.workspace = true
 tracing.workspace = true
 # One subscriber in `main`, so `hytte-config`'s unknown-key warnings and this
 # crate's own diagnostics actually reach the journal instead of being dropped

@@ -1260,8 +1260,14 @@ impl Plugin for Agents {
             // Exactly one toast per refusal. The row un-sticks on the next
             // poll regardless; this is what says why it did.
             Input::App(Msg::WriteRefused { request, reason }) => {
+                // The swarm's refusals, and the plugin's own in swarm mode.
+                let who = if self.cfg.swarm.is_some() {
+                    "swarm"
+                } else {
+                    "hive"
+                };
                 vec![Effect::Notify {
-                    summary: format!("hive refused: {}", self.describe(&request)),
+                    summary: format!("{who} refused: {}", self.describe(&request)),
                     body: reason,
                 }]
             }

@@ -721,6 +721,30 @@ fn a_refused_write_raises_exactly_one_explaining_toast() {
     }
 }
 
+/// In swarm mode the refusal is the swarm's (or the plugin's own about it), so
+/// the toast does not say the hive refused.
+#[test]
+fn a_refusal_in_swarm_mode_says_the_swarm_refused() {
+    let (mut m, _rx) = model();
+    m.update(Input::App(Msg::Config(Box::new(AgentsConfig {
+        swarm: Some("swarm.example".to_owned()),
+        ..AgentsConfig::default()
+    }))));
+    let fx = m.update(Input::App(Msg::WriteRefused {
+        request: Request::SetPaused {
+            name: "iris".to_owned(),
+            paused: true,
+        },
+        reason: "iris is stopped".to_owned(),
+    }));
+    match fx.as_slice() {
+        [Effect::Notify { summary, .. }] => {
+            assert!(summary.starts_with("swarm refused:"), "{summary}");
+        }
+        other => panic!("expected one toast, got {other:?}"),
+    }
+}
+
 /// The toast phrases each verb the way the row does — including `resume` for
 /// an un-pause, and the configured **display label** rather than the hive's
 /// raw name, so it matches the row the operator just clicked.

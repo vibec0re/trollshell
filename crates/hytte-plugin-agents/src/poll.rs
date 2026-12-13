@@ -54,7 +54,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::config::{self, AgentsConfig, AgentsFile};
 use crate::hive::wire::{AgentStatusRow, Approval, HiveUrls, Request};
 use crate::hive::{HiveError, client};
-use crate::swarm::{self, CA_FILE_ENV, RefusedToken, Swarmctl, TokenSource, Wanted};
+use crate::swarm::{self, CA_FILE_ENV, Placed, RefusedToken, Swarmctl, TokenSource, Wanted};
 
 /// A command from the reducer to this task — the sanctioned outbound lane
 /// (#280). `update` is sync, so it cannot do the I/O itself.
@@ -291,14 +291,15 @@ pub async fn poll_task_with_swarm(
                 // which this setup may not have.
                 let swarm = cfg.swarm.as_deref().unwrap_or_default();
                 if let Err(reason) = write_swarm(&req, swarm, &swarm_env, &memory).await {
-                    tracing::warn!(?req, %reason, "swarm refused");
+                    tracing::warn!(?req, %reason, "swarm write refused");
                     let _ = msg_tx.send(Msg::WriteRefused {
                         request: req.clone(),
                         reason,
                     });
                 }
                 // Re-poll regardless, as for `host.sock`: the roster is the
-                // truth, and a refused write must un-stick the optimistic flip.
+                // truth, and a refused write (the plugin's own included) must
+                // un-stick the row's optimistic flip just as fast.
                 gate.reset();
                 poll_once(
                     &cfg,
@@ -373,9 +374,9 @@ pub(crate) async fn poll_swarm_with(
     });
     let status = roster.map(|roster| {
         *memory
-            .hive_of
+            .placed
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = roster.hive_of;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = roster.placed;
         roster.rows
     });
     let _ = msg_tx.send(Msg::Status(status));
@@ -386,36 +387,70 @@ pub(crate) async fn poll_swarm_with(
 pub struct SwarmMemory {
     /// The token the gateway refused even fresh ([`swarm::fetch_status`]).
     pub refused: RefusedToken,
-    /// The hive each agent is on, from the last roster: a write names it.
-    pub hive_of: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+    /// Where each agent is and what the swarm says of it, from the last roster:
+    /// a write names the hive and checks the click against it.
+    pub placed: Arc<std::sync::Mutex<std::collections::HashMap<String, Placed>>>,
 }
 
 /// What `req` asks of the swarm, or why the swarm has no such thing: the agent
 /// and what the swarm should want of it. A resume is `up`, since the swarm's
 /// `paused` is an agent that is running with its turn loop parked.
+///
+/// Every [`Request`] is named, so a new one has to be decided here.
 fn swarm_wanted(req: &Request) -> Result<(String, Wanted), String> {
+    let one = |scope: &crate::hive::wire::Scope| match scope.agent_names() {
+        [name] => Ok(name.clone()),
+        _ => Err("the swarm starts and stops one agent at a time".to_owned()),
+    };
     match req {
-        Request::Start { scope } | Request::Stop { scope, .. } => {
-            let wanted = if matches!(req, Request::Start { .. }) {
-                Wanted::Up
-            } else {
-                Wanted::Offline
-            };
-            match scope.agent_names() {
-                [name] => Ok((name.clone(), wanted)),
-                _ => Err("the swarm starts and stops one agent at a time".to_owned()),
-            }
-        }
+        Request::Start { scope } => Ok((one(scope)?, Wanted::Up)),
+        Request::Stop { scope, .. } => Ok((one(scope)?, Wanted::Offline)),
         Request::SetPaused { name, paused } => Ok((
             name.clone(),
             if *paused { Wanted::Paused } else { Wanted::Up },
         )),
-        _ => Err("the swarm has no such request (restart, approvals); use the swarm UI".to_owned()),
+        Request::Restart { .. } => {
+            Err("the swarm has no restart; stop the agent, then start it".to_owned())
+        }
+        Request::Approve { .. } | Request::Deny { .. } => {
+            Err("the swarm has no approval queue here; use the swarm UI".to_owned())
+        }
+        Request::List
+        | Request::AgentStatus
+        | Request::SubscribeAgentStatus
+        | Request::Urls
+        | Request::Pending => Err("that is not a write the swarm takes".to_owned()),
     }
 }
 
-/// A write to the swarm: declare what it wants of one agent. The error is the
-/// reason the operator gets in a toast.
+/// Why a click would do nothing or the wrong thing, from what the last roster
+/// said of the agent; `None` when the write should go.
+///
+/// The swarm's `paused` is a running agent with its turn loop parked, so
+/// pausing a stopped one would start it. A resume of a stopped one is let
+/// through: for an agent still deploying it is the only way to start it.
+fn pointless_or_wrong(agent: &str, wanted: Wanted, placed: &Placed) -> Option<String> {
+    let said = placed.wanted.as_deref();
+    if wanted == Wanted::Paused && !placed.running {
+        return Some(format!(
+            "{agent} is stopped; the swarm's `paused` is a running agent, so pausing would start it"
+        ));
+    }
+    if wanted == Wanted::Up && placed.usage_parked && said == Some("up") {
+        return Some(format!(
+            "{agent} is parked on its usage limit, which resuming does not lift"
+        ));
+    }
+    (said == Some(wanted.as_str())).then(|| {
+        format!(
+            "the swarm already wants {agent} {}; it reports it {}",
+            wanted.as_str(),
+            if placed.running { "running" } else { "stopped" }
+        )
+    })
+}
+
+/// A write to the swarm: declare what it wants of one agent.
 async fn write_swarm(
     req: &Request,
     swarm: &str,
@@ -423,13 +458,16 @@ async fn write_swarm(
     memory: &SwarmMemory,
 ) -> Result<(), String> {
     let (agent, wanted) = swarm_wanted(req)?;
-    let hive = memory
-        .hive_of
+    let placed = memory
+        .placed
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(&agent)
         .cloned()
-        .ok_or_else(|| format!("the swarm has not said which hive {agent} is on yet"))?;
+        .ok_or_else(|| format!("the swarm's roster names no hive for {agent}"))?;
+    if let Some(reason) = pointless_or_wrong(&agent, wanted, &placed) {
+        return Err(reason);
+    }
     let (swarm, ca_file) = (swarm.to_owned(), env.ca_file.clone());
     let tokens = Swarmctl::new(env.bin.clone(), swarm.clone());
     let refused = Arc::clone(&memory.refused);
@@ -439,7 +477,7 @@ async fn write_swarm(
             &tokens,
             ca_file.as_deref(),
             &refused,
-            (&hive, &agent),
+            (&placed.hive, &agent),
             wanted,
         )
     })

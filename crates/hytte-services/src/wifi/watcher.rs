@@ -945,6 +945,12 @@ where
 /// (#1657 review). That is why `RegisterAgent` is sent with `no_auto_start()`
 /// ([`register_iwd_agent`]), and why the bus's no-owner answer ends the
 /// registration instead of being retried ([`register_agent_until_accepted`]).
+/// A handler's own reads go out the same way (#1652): one that reads the
+/// station or the network list again ([`refresh_station`],
+/// [`refresh_networks`]) makes one call after another, and iwd can exit
+/// between two of them. The no-owner answer then keeps what is published,
+/// for the `Lost` behind the handler to clear, instead of reading as a
+/// station or a list that iwd emptied.
 /// The other arms cannot starve: each but the one-shot re-reads is a bus
 /// signal taking one bounded step per item, with a bounded receiver whose
 /// overrun is a marker that ends the pass.

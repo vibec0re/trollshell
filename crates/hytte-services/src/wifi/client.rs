@@ -27,24 +27,35 @@ pub(super) async fn get_managed_objects() -> Result<ManagedObjects, hytte_bus::B
 // ── Network list reader ───────────────────────────────────────────────────────
 
 /// Call `Station.GetOrderedNetworks()` and read per-network properties.
-pub(super) async fn read_networks(
+///
+/// `None` when the bus answered one of those calls that nothing owns iwd's
+/// name ([`is_no_owner`]): iwd left before or during the read, and what was
+/// read says nothing about its networks. Every call here is sent with
+/// `no_auto_start()` (#1652): the watcher reads the list on its own, after a
+/// station change, an object added or removed, or a re-read, and iwd can exit
+/// while its pump handler runs, with its `Lost` queued unread behind the
+/// handler. A plain call to iwd's name with no owner D-Bus-activates the iwd
+/// that was just stopped.
+async fn read_networks(
     station_path: &str,
     connected_network_path: Option<&str>,
-) -> Vec<WifiNetwork> {
+) -> Option<Vec<WifiNetwork>> {
     // GetOrderedNetworks returns Vec<(ObjectPath, i16)>
     let ordered: Vec<(zbus::zvariant::OwnedObjectPath, i16)> =
         match hytte_bus::call(BusKind::System, "net.connman.iwd")
             .at_path(station_path.to_string())
             .iface("net.connman.iwd.Station")
             .method("GetOrderedNetworks")
+            .no_auto_start()
             .args(())
             .send::<Vec<(zbus::zvariant::OwnedObjectPath, i16)>>()
             .await
         {
             Ok(v) => v,
+            Err(e) if is_no_owner(&e) => return None,
             Err(e) => {
                 tracing::warn!(error = %e, "Station.GetOrderedNetworks failed");
-                return Vec::new();
+                return Some(Vec::new());
             }
         };
 
@@ -61,11 +72,15 @@ pub(super) async fn read_networks(
         .at_path(net_path_str.to_string())
         .iface("org.freedesktop.DBus.Properties")
         .method("GetAll")
+        .no_auto_start()
         .args(("net.connman.iwd.Network",))
         .send::<HashMap<String, OwnedValue>>()
         .await
         {
             Ok(p) => p,
+            // iwd left mid-read: the rest of the list would be skipped one
+            // row at a time, and what is left of it is not iwd's list.
+            Err(e) if is_no_owner(&e) => return None,
             Err(e) => {
                 tracing::debug!(path = net_path_str, error = %e, "failed to read network props");
                 continue;
@@ -115,7 +130,7 @@ pub(super) async fn read_networks(
         });
     }
 
-    networks
+    Some(networks)
 }
 
 /// Read the Name and Type properties from a net.connman.iwd.Network object.
@@ -150,6 +165,13 @@ pub(super) async fn read_network_metadata(path: &str) -> (String, String) {
 // ── Refresh helpers ───────────────────────────────────────────────────────────
 
 /// Re-read Station properties via Properties.GetAll and update the mutable.
+///
+/// Sent with `no_auto_start()` (#1652): the watcher sends it on its own, once
+/// the station's rule lands and when a station signal does not decode, and a
+/// call to an iwd that has just exited must not D-Bus-activate it. The bus
+/// then answers `NameHasNoOwner` ([`is_no_owner`]), which says nothing about
+/// the station: it is kept, without a `warn!`, and iwd's `NameOwnerChanged`
+/// clears it ([`refresh_adapter`]'s rule).
 pub(super) async fn refresh_station(
     station_path: &str,
     station_mutable: &Mutable<Option<Station>>,
@@ -159,11 +181,16 @@ pub(super) async fn refresh_station(
             .at_path(station_path.to_string())
             .iface("org.freedesktop.DBus.Properties")
             .method("GetAll")
+            .no_auto_start()
             .args(("net.connman.iwd.Station",))
             .send::<HashMap<String, OwnedValue>>()
             .await
         {
             Ok(p) => p,
+            Err(e) if is_no_owner(&e) => {
+                tracing::debug!(error = %e, "wifi: iwd left before the station re-read");
+                return;
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "wifi: refresh_station GetAll failed");
                 return;
@@ -195,6 +222,14 @@ pub(super) async fn refresh_station(
 }
 
 /// Re-read the network list and update the mutable.
+///
+/// Every call of the read is sent with `no_auto_start()` (#1652,
+/// [`read_networks`]). When the bus answers one of them that nothing owns
+/// iwd's name, the list and the station's SSID are kept as they are, without
+/// a `warn!`: iwd left, which says nothing about its networks, and iwd's
+/// `NameOwnerChanged` clears them. Read as any other failure of
+/// `GetOrderedNetworks`, that answer would empty the list, as if iwd saw no
+/// networks, and the SSID with it.
 pub(super) async fn refresh_networks(
     station_path: &str,
     station_mutable: &Mutable<Option<Station>>,
@@ -205,7 +240,13 @@ pub(super) async fn refresh_networks(
         .as_ref()
         .and_then(|s| s.connected_network.clone());
 
-    let nets = read_networks(station_path, connected.as_deref()).await;
+    let Some(nets) = read_networks(station_path, connected.as_deref()).await else {
+        tracing::debug!(
+            station = station_path,
+            "wifi: iwd left during the network read; keeping the list"
+        );
+        return;
+    };
 
     // Update connected_ssid from the refreshed network list.
     let connected_ssid = connected

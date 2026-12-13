@@ -3,7 +3,8 @@
 //! (#1647 review: W1 and W2, and W3 for the network read a re-read can add;
 //! #1654: W5 for a disconnect, W6 for an iwd or station gone inside a hole;
 //! #1656: W7 for the adapter powered off and on again; #1659: W8 for the
-//! commands' paths and a second station).
+//! commands' paths and a second station; #1652: W9 for the pump handlers'
+//! station and network reads).
 //!
 //! Each test re-execs this test binary with `DBUS_SYSTEM_BUS_ADDRESS` set to
 //! a fresh broker, for the reason and in the shape `bluetooth::devices`'
@@ -1774,6 +1775,179 @@ async fn w7_the_registration_never_starts_iwd() {
     assert_eq!(
         activations(),
         before + 1,
+        "the broker did not count a plain call's start ({:?})",
+        answer.err()
+    );
+    println!("{CHILD_OK} {}", test_name(TEST));
+}
+
+// ── #1652: the pump handlers' station and network reads ─────────────────────
+
+/// What a pump handler had published before its read: a connected station
+/// and its one network, named so that a list iwd answers (`home`) differs.
+fn published_before() -> (Mutable<Option<Station>>, Mutable<Vec<WifiNetwork>>) {
+    let station = Station {
+        path: STATION.to_owned(),
+        state: StationState::Connected,
+        scanning: false,
+        connected_network: Some(HOME_NET.to_owned()),
+        connected_ssid: Some("before".to_owned()),
+    };
+    let network = WifiNetwork {
+        path: HOME_NET.to_owned(),
+        ssid: "before".to_owned(),
+        security: "psk".to_owned(),
+        known: false,
+        connected: true,
+        signal_dbm: -50,
+        known_network_path: None,
+        ap_count: 1,
+        active_signal_dbm: Some(-50),
+    };
+    (Mutable::new(Some(station)), Mutable::new(vec![network]))
+}
+
+/// The station's state, network and SSID, and each network's path and SSID.
+type Published = (
+    Option<(StationState, Option<String>, Option<String>)>,
+    Vec<(String, String)>,
+);
+
+/// The parts of [`published_before`] a read can change, for comparing.
+fn published(
+    station: &Mutable<Option<Station>>,
+    networks: &Mutable<Vec<WifiNetwork>>,
+) -> Published {
+    (
+        station
+            .get_cloned()
+            .map(|st| (st.state, st.connected_network, st.connected_ssid)),
+        networks
+            .get_cloned()
+            .into_iter()
+            .map(|n| (n.path, n.ssid))
+            .collect(),
+    )
+}
+
+/// The station re-read and the network read, sent to `net.connman.iwd` with
+/// no owner on a bus that could start it, start nothing, and what the watcher
+/// published stays as it was (#1652). The pump's handlers send both on their
+/// own (after a station signal, an object added or removed, a rule landing),
+/// and iwd may have exited with its `Lost` queued behind the handler. The
+/// positive control is a plain call to the same name, as in
+/// `w7_the_adapter_reread_never_starts_iwd`.
+///
+/// **Falsification:** drop `no_auto_start()` from `refresh_station`'s
+/// `GetAll` or from `read_networks`' `GetOrderedNetworks` and that read
+/// starts iwd; drop `read_networks`' no-owner arm for `GetOrderedNetworks`
+/// and the refused read empties the list and the station's SSID.
+#[tokio::test(flavor = "multi_thread")]
+async fn w9_the_station_and_network_reads_never_start_iwd() {
+    const TEST: &str = "w9_the_station_and_network_reads_never_start_iwd";
+    if in_child(TEST).is_none() {
+        return run_in_activating_child(TEST).await;
+    }
+    let (station, networks) = published_before();
+    let before = published(&station, &networks);
+
+    crate::wifi::client::refresh_station(STATION, &station).await;
+    assert_eq!(activations(), 0, "the station re-read started iwd");
+    assert_eq!(
+        published(&station, &networks),
+        before,
+        "a refused station re-read changed what was published"
+    );
+
+    crate::wifi::client::refresh_networks(STATION, &station, &networks).await;
+    assert_eq!(activations(), 0, "the network read started iwd");
+    assert_eq!(
+        published(&station, &networks),
+        before,
+        "a refused network read changed what was published"
+    );
+
+    let answer = crate::wifi::client::get_managed_objects().await;
+    assert_eq!(
+        activations(),
+        1,
+        "the broker did not count a plain call's start ({:?})",
+        answer.err()
+    );
+    println!("{CHILD_OK} {}", test_name(TEST));
+}
+
+/// iwd exiting in the middle of a network read: it answers
+/// `GetOrderedNetworks` and gives its name up, so the read's per-network
+/// `GetAll` goes to `net.connman.iwd` with no owner (#1652). That call starts
+/// nothing, and the read publishes nothing: neither a list missing the rows
+/// it could not read nor the station's SSID cleared with it. The scripted iwd
+/// holds `GetOrderedNetworks` until it has released its name, so the order is
+/// the test's. The positive control is a plain call to the same name.
+///
+/// **Falsification:** drop `no_auto_start()` from `read_networks`' per-network
+/// `GetAll` and the read starts iwd; drop its no-owner arm and the read skips
+/// the network and publishes an empty list.
+#[tokio::test(flavor = "multi_thread")]
+async fn w9_iwd_leaving_mid_network_read_starts_nothing_and_keeps_the_list() {
+    const TEST: &str = "w9_iwd_leaving_mid_network_read_starts_nothing_and_keeps_the_list";
+    let Some(address) = in_child(TEST) else {
+        return run_in_activating_child(TEST).await;
+    };
+    let (held_tx, held) = tokio::sync::oneshot::channel();
+    let (release, release_rx) = tokio::sync::oneshot::channel();
+    let (conn, calls) = fake_iwd(
+        &address,
+        Script {
+            networks: vec![(HOME_NET, "home")],
+            hold: Some(Hold {
+                nth: 1,
+                held: held_tx,
+                release: release_rx,
+            }),
+            ..Script::default()
+        },
+    )
+    .await;
+    let (station, networks) = published_before();
+    let before = published(&station, &networks);
+
+    let read = {
+        let (station, networks) = (station.clone(), networks.clone());
+        tokio::spawn(async move {
+            crate::wifi::client::refresh_networks(STATION, &station, &networks).await;
+        })
+    };
+    tokio::time::timeout(BUDGET, held)
+        .await
+        .expect("iwd was asked for its networks")
+        .expect("the scripted iwd is alive");
+    // iwd exits with the answer still to send.
+    conn.release_name("net.connman.iwd")
+        .await
+        .expect("release net.connman.iwd");
+    let _ = release.send(());
+    tokio::time::timeout(BUDGET, read)
+        .await
+        .expect("the network read ended")
+        .expect("the network read did not panic");
+
+    assert_eq!(
+        activations(),
+        0,
+        "the network read started iwd after it left; iwd saw {:?}",
+        calls.lock().expect("calls")
+    );
+    assert_eq!(
+        published(&station, &networks),
+        before,
+        "a network read cut short by iwd leaving changed what was published"
+    );
+
+    let answer = crate::wifi::client::get_managed_objects().await;
+    assert_eq!(
+        activations(),
+        1,
         "the broker did not count a plain call's start ({:?})",
         answer.err()
     );

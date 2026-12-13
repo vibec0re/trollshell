@@ -104,38 +104,28 @@ pub(super) type ManagedObjects =
 /// `InterfacesAdded` carry them.
 type Interfaces = HashMap<String, HashMap<String, OwnedValue>>;
 
-/// How [`listen`] sends its snapshot's `GetManagedObjects`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Snapshot {
-    /// A plain call, which D-Bus-activates bluetoothd if nothing owns
-    /// `org.bluez`: the shell's first watch, as before.
-    MayStart,
-    /// With `no_auto_start()`: every later watch. Each follows a
-    /// [`wait_for_bluez`] that saw an owner a few milliseconds before, so an
-    /// `org.bluez` with no owner by now is a bluetoothd stopped in between,
-    /// and the call must not start it again (#1651 review).
-    NoAutoStart,
-}
-
-/// bluez's `GetManagedObjects`, as [`listen`]'s snapshot asks it
-/// ([`Snapshot`]). The fold's own resync always asks without activating
+/// bluez's `GetManagedObjects`: [`listen`]'s snapshot and the fold's resync
 /// ([`SystemBluez`]).
-pub(super) async fn get_managed_objects(
-    snapshot: Snapshot,
-) -> Result<ManagedObjects, hytte_bus::BusError> {
-    let call = managed_objects_call();
-    let call = match snapshot {
-        Snapshot::MayStart => call,
-        Snapshot::NoAutoStart => call.no_auto_start(),
-    };
-    call.send::<ManagedObjects>().await
+///
+/// Sent with `no_auto_start()` ([`managed_objects_call`]), the shell's first
+/// snapshot included (#1652). Until then the first watch's snapshot was a
+/// plain call, which D-Bus-activated a bluetoothd that was not running: one
+/// stopped on purpose before the shell started came back with it. Every
+/// snapshot is now refused by the bus when nothing owns `org.bluez`, and
+/// [`listen`] reads that as bluetoothd not running, which sends the
+/// supervised loop to [`wait_for_bluez`]: a bluetoothd that starts later, at
+/// boot or by hand, is picked up there. Its own unit starts it at boot, once
+/// an adapter is there (`bluetooth.target`), so the shell never has to.
+pub(super) async fn get_managed_objects() -> Result<ManagedObjects, hytte_bus::BusError> {
+    managed_objects_call().send::<ManagedObjects>().await
 }
 
 /// Whether the bus refused a call sent `no_auto_start()` because nothing
 /// owns `org.bluez`: `NameHasNoOwner`, what `dbus-daemon` and `dbus-broker`
 /// both answer (measured, #1651 review), or `ServiceUnknown`, accepted as the
-/// same answer from a bus that words it so.
-fn bus_found_no_owner(error: &BusError) -> bool {
+/// same answer from a bus that words it so. The pairing agent's registration
+/// reads its answers with it too (`agent::register_until_accepted`, #1652).
+pub(super) fn bus_found_no_owner(error: &BusError) -> bool {
     matches!(
         error,
         BusError::Permanent { dbus_name: Some(name), .. }
@@ -147,12 +137,15 @@ fn bus_found_no_owner(error: &BusError) -> bool {
     )
 }
 
-/// The `GetManagedObjects` call on bluez's root object, not yet sent.
+/// The `GetManagedObjects` call on bluez's root object, not yet sent, with
+/// `no_auto_start()`: no caller of it may start bluetoothd
+/// ([`get_managed_objects`]).
 fn managed_objects_call() -> hytte_bus::CallBuilder<()> {
     hytte_bus::call(BusKind::System, "org.bluez")
         .at_path("/")
         .iface("org.freedesktop.DBus.ObjectManager")
         .method("GetManagedObjects")
+        .no_auto_start()
         .args(())
 }
 
@@ -217,17 +210,18 @@ fn devices_from_managed(managed: &ManagedObjects, adapter_path: &str) -> HashMap
         .collect()
 }
 
-/// One watch: the snapshot, sent as `snapshot` says, then [`event_loop`]
+/// One watch: the snapshot ([`get_managed_objects`]), then [`event_loop`]
 /// until bluetoothd exits or a stream or read fails.
 ///
-/// A [`Snapshot::NoAutoStart`] snapshot that the bus refuses for want of an
-/// owner ends the watch as [`ListenEnd::DaemonExited`]: bluetoothd left
-/// after [`wait_for_bluez`] saw it, and nothing has been published yet.
+/// A snapshot that the bus refuses for want of an owner ends the watch as
+/// [`ListenEnd::DaemonExited`], and nothing has been published: bluetoothd
+/// is not running, either since before the shell's first watch (#1652) or
+/// since it left after [`wait_for_bluez`] saw it (#1651 review). The
+/// supervised loop waits for its owner then, as for any other exit.
 pub(super) async fn listen(
     adapter_mutable: &Mutable<Option<Adapter>>,
     devices_mutable: &Mutable<Vec<Device>>,
     adapter_path_store: &Arc<tokio::sync::RwLock<String>>,
-    snapshot: Snapshot,
 ) -> Result<ListenEnd, anyhow::Error> {
     // bluetoothd itself (see `on_owner_item`), subscribed **before** the
     // snapshot below and with its receiver taken right away, so an owner
@@ -257,13 +251,13 @@ pub(super) async fn listen(
             let items = sub.items();
             (sub, items)
         },
-        || get_managed_objects(snapshot),
+        get_managed_objects,
     )
     .await;
     let managed = match managed {
         Ok(managed) => managed,
-        Err(e) if snapshot == Snapshot::NoAutoStart && bus_found_no_owner(&e) => {
-            tracing::debug!(error = %e, "bluetooth: bluetoothd left before the snapshot");
+        Err(e) if bus_found_no_owner(&e) => {
+            tracing::debug!(error = %e, "bluetooth: bluetoothd is not running for the snapshot");
             return Ok(ListenEnd::DaemonExited);
         }
         Err(e) => return Err(anyhow::anyhow!("GetManagedObjects: {e}")),
@@ -417,8 +411,8 @@ const BLUEZ_RECHECK: std::time::Duration = std::time::Duration::from_secs(10);
 /// that was up to 30 s (`retry.rs`'s `RECONNECT_RETRY`), and a bluetoothd
 /// stopped meanwhile was started again by a plain snapshot:
 /// `systemctl restart bluetooth && systemctl stop bluetooth` landed in it. Now
-/// such a stop lands in the backoff, before this asks, and the later
-/// snapshots are sent without activating anyway ([`Snapshot::NoAutoStart`]).
+/// such a stop lands in the backoff, before this asks, and every snapshot is
+/// sent without activating anyway ([`get_managed_objects`], #1652).
 /// It also brings the panel back as soon as bluetoothd does, not a backoff
 /// later.
 ///
@@ -666,9 +660,7 @@ impl FoldBus for SystemBluez {
     }
 
     fn managed_objects(&self) -> impl Future<Output = Result<ManagedObjects, BusError>> {
-        managed_objects_call()
-            .no_auto_start()
-            .send::<ManagedObjects>()
+        get_managed_objects()
     }
 
     fn get_all(

@@ -1,7 +1,8 @@
 //! The production `listen` → `event_loop` → `fold` → `SystemBluez`, through
 //! the process-global system connection, against a real `dbus-daemon` and a
 //! scripted `org.bluez` (#1647 review, R1–R3, and from its second round R4d;
-//! #1651 review, R5 with each top-level rule refused in turn, and R6).
+//! #1651 review, R5 with each top-level rule refused in turn, and R6; #1652,
+//! R7 for the shell's first watch).
 //!
 //! # Why each test runs in a re-exec'd child
 //!
@@ -36,7 +37,7 @@
 //! cargo test -p hytte-services --features system-tests --lib bluetooth::devices::real_bus
 //! ```
 
-use super::{Device, FoldBus, ListenEnd, Snapshot, listen};
+use super::{Device, FoldBus, ListenEnd, listen};
 use futures_signals::signal::{Mutable, SignalExt};
 use futures_util::StreamExt;
 use std::collections::HashMap;
@@ -540,8 +541,7 @@ async fn wait_published(devices: &Mutable<Vec<Device>>, len: usize) {
     .expect("listen published its snapshot");
 }
 
-/// Run the production `listen` on its own task, as the shell's first watch
-/// (its snapshot sent plain; R6 is the one test of a later watch's).
+/// Run the production `listen` on its own task.
 fn spawn_listen(
     adapter: &Mutable<Option<super::Adapter>>,
     devices: &Mutable<Vec<Device>>,
@@ -549,8 +549,24 @@ fn spawn_listen(
     let (adapter, devices) = (adapter.clone(), devices.clone());
     tokio::spawn(async move {
         let store = Arc::new(tokio::sync::RwLock::new(String::new()));
-        listen(&adapter, &devices, &store, Snapshot::MayStart).await
+        listen(&adapter, &devices, &store).await
     })
+}
+
+/// The positive control of the activation counts: bluez's
+/// `GetManagedObjects`, sent **plain**. To an `org.bluez` with no owner on an
+/// activating broker ([`BrokerConfig::activatable`]) it is counted as a start,
+/// so a zero beside it is a zero. Every production read of bluez is sent
+/// `no_auto_start()`, the shell's first snapshot included since #1652, so
+/// this one is built here.
+async fn plain_managed_objects() -> Result<super::ManagedObjects, hytte_bus::BusError> {
+    hytte_bus::call(hytte_bus::BusKind::System, "org.bluez")
+        .at_path("/")
+        .iface("org.freedesktop.DBus.ObjectManager")
+        .method("GetManagedObjects")
+        .args(())
+        .send::<super::ManagedObjects>()
+        .await
 }
 
 // ── R1: the fold, through the production FoldBus ───────────────────────────
@@ -885,10 +901,10 @@ async fn r4d_bluetoothd_exiting_after_a_re_read_is_not_started_again() {
         ends.len()
     );
 
-    // The control: the shell's first snapshot, sent plain, to `org.bluez`
-    // with no owner. The count sees it, so a zero above is a zero.
+    // The control: the same snapshot, sent plain, to `org.bluez` with no
+    // owner. The count sees it, so a zero above is a zero.
     let before = activations();
-    let answer = super::get_managed_objects(Snapshot::MayStart).await;
+    let answer = plain_managed_objects().await;
     assert_eq!(
         activations(),
         before + 1,
@@ -907,11 +923,11 @@ async fn r4d_bluetoothd_exiting_after_a_re_read_is_not_started_again() {
 /// checked there with the broker's own error: a device whose re-read meets
 /// it is kept.
 ///
-/// The positive control is `listen`'s own snapshot, sent plain: the broker
-/// counts its start.
+/// The positive control is the same snapshot sent plain
+/// ([`plain_managed_objects`]): the broker counts its start.
 ///
 /// **Falsification:** drop `no_auto_start()` from either read
-/// (`SystemBluez::managed_objects`, `get_all_props`), or from
+/// (`managed_objects_call`, `get_all_props`), or from
 /// `get_all_props` for `Battery1` only, and that call starts bluetoothd;
 /// count `NameHasNoOwner` as gone and the device read fails the
 /// `device_is_gone` check.
@@ -976,7 +992,7 @@ async fn r4_the_folds_reads_never_start_bluetoothd() {
     );
 
     let before = activations();
-    let answer = super::get_managed_objects(Snapshot::MayStart).await;
+    let answer = plain_managed_objects().await;
     assert_eq!(
         activations(),
         before + 1,
@@ -1210,19 +1226,19 @@ async fn r5_refused_adapter_properties() {
 
 // ── R6: bluetoothd stopped between the wait and the next snapshot ───────────
 
-/// A watch after the shell's first sends its snapshot without starting
-/// bluetoothd (#1651 review). bluetoothd stopped after `wait_for_bluez` saw
-/// its owner, before the next `listen`'s `GetManagedObjects`, stays stopped,
-/// and the watch ends `DaemonExited`, which sends the supervised loop back to
+/// A watch after the wait sends its snapshot without starting bluetoothd
+/// (#1651 review). bluetoothd stopped after `wait_for_bluez` saw its owner,
+/// before the next `listen`'s `GetManagedObjects`, stays stopped, and the
+/// watch ends `DaemonExited`, which sends the supervised loop back to
 /// `wait_for_bluez`. Nothing is published.
 ///
-/// The positive control is the shell's first watch, whose snapshot is sent
-/// plain: the broker counts its start, so the zero before it is a zero.
+/// The positive control is the same snapshot sent plain
+/// ([`plain_managed_objects`]): the broker counts its start, so the zero
+/// before it is a zero.
 ///
-/// **Falsification:** send `Snapshot::NoAutoStart` plain
-/// (`get_managed_objects`) and bluetoothd is started; read its refusal as
-/// any other failure (drop `listen`'s no-owner arm) and the watch ends with
-/// an error instead.
+/// **Falsification:** drop `no_auto_start()` from `managed_objects_call` and
+/// bluetoothd is started; read its refusal as any other failure (drop
+/// `listen`'s no-owner arm) and the watch ends with an error instead.
 #[tokio::test(flavor = "multi_thread")]
 async fn r6_a_later_watchs_snapshot_never_starts_bluetoothd() {
     const TEST: &str = "r6_a_later_watchs_snapshot_never_starts_bluetoothd";
@@ -1249,12 +1265,9 @@ async fn r6_a_later_watchs_snapshot_never_starts_bluetoothd() {
     let adapter_m = Mutable::new(None);
     let devices_m = Mutable::new(Vec::new());
     let store = Arc::new(tokio::sync::RwLock::new(String::new()));
-    let later = tokio::time::timeout(
-        BUDGET,
-        listen(&adapter_m, &devices_m, &store, Snapshot::NoAutoStart),
-    )
-    .await
-    .expect("the later watch ended");
+    let later = tokio::time::timeout(BUDGET, listen(&adapter_m, &devices_m, &store))
+        .await
+        .expect("the later watch ended");
     assert_eq!(
         activations(),
         0,
@@ -1269,17 +1282,104 @@ async fn r6_a_later_watchs_snapshot_never_starts_bluetoothd() {
         "a watch with no snapshot published something"
     );
 
-    // The control: the shell's first watch starts it.
-    let first = tokio::time::timeout(
-        BUDGET,
-        listen(&adapter_m, &devices_m, &store, Snapshot::MayStart),
-    )
-    .await
-    .expect("the first watch ended");
+    // The control: the same snapshot, sent plain, starts it.
+    let plain = plain_managed_objects().await;
     assert_eq!(
         activations(),
         1,
-        "the control: the first watch's plain snapshot starts bluetoothd ({first:?})"
+        "the control: a plain snapshot starts bluetoothd ({:?})",
+        plain.err()
+    );
+    println!("{CHILD_OK} {}", test_name(TEST));
+}
+
+// ── R7: the shell's first watch, with bluetoothd not running (#1652) ────────
+
+/// The shell's first watch does not start a bluetoothd that is not running,
+/// and a bluetoothd that starts later is still picked up (#1652). Until
+/// #1652 that first snapshot was sent plain, so a bluetoothd stopped before
+/// the shell started came back with it.
+///
+/// `org.bluez` has never had an owner here. The first `listen` is refused by
+/// the bus, starts nothing, publishes nothing and ends `DaemonExited`. The
+/// supervised loop in `mod.rs` waits for an owner after every end of a watch,
+/// this one included, so the test takes that step next: bluetoothd starts
+/// while `wait_for_bluez` waits, the wait sees its owner, and the next
+/// `listen` publishes its snapshot. Nothing is started on the way. The
+/// positive control is the same snapshot sent plain
+/// ([`plain_managed_objects`]): the broker counts its start.
+///
+/// **Falsification:** drop `no_auto_start()` from `managed_objects_call` and
+/// the first watch starts bluetoothd: one activation, and the watch ends with
+/// the activation's error; drop `listen`'s no-owner arm and the first watch
+/// ends with an error instead of `DaemonExited`.
+#[tokio::test(flavor = "multi_thread")]
+async fn r7_the_first_watch_never_starts_bluetoothd_and_waits_for_it() {
+    const TEST: &str = "r7_the_first_watch_never_starts_bluetoothd_and_waits_for_it";
+    let Some(address) = in_child(TEST) else {
+        return run_in_child(
+            TEST,
+            BrokerConfig {
+                activatable: true,
+                ..BrokerConfig::default()
+            },
+        )
+        .await;
+    };
+    let adapter_m = Mutable::new(None);
+    let devices_m = Mutable::new(Vec::new());
+    let store = Arc::new(tokio::sync::RwLock::new(String::new()));
+    let first = tokio::time::timeout(BUDGET, listen(&adapter_m, &devices_m, &store))
+        .await
+        .expect("the first watch ended");
+    assert_eq!(
+        activations(),
+        0,
+        "the shell's first snapshot started bluetoothd ({first:?})"
+    );
+    assert!(
+        matches!(first, Ok(ListenEnd::DaemonExited)),
+        "the first watch's refused snapshot did not read as bluetoothd not running: {first:?}"
+    );
+    assert!(
+        adapter_m.get_cloned().is_none() && devices_m.get_cloned().is_empty(),
+        "a watch with no snapshot published something"
+    );
+
+    // The supervised loop's next step: wait for an owner. bluetoothd starts
+    // while it waits.
+    let wait = tokio::spawn(super::wait_for_bluez(Duration::ZERO));
+    let fake = fake_bluez(&address, adapter_with_devices(4)).await;
+    tokio::time::timeout(BUDGET, wait)
+        .await
+        .expect("the wait saw the new bluetoothd")
+        .expect("the wait did not panic");
+    let watch = spawn_listen(&adapter_m, &devices_m);
+    wait_published(&devices_m, 4).await;
+    assert!(
+        adapter_m.get_cloned().is_some(),
+        "the watch after the wait published no adapter"
+    );
+    fake.conn
+        .release_name("org.bluez")
+        .await
+        .expect("release org.bluez");
+    let ended = tokio::time::timeout(BUDGET, watch)
+        .await
+        .expect("the watch ended")
+        .expect("listen did not panic");
+    assert!(
+        matches!(ended, Ok(ListenEnd::DaemonExited)),
+        "bluetoothd left but the watch did not end on it: {ended:?}"
+    );
+    assert_eq!(activations(), 0, "nothing was started on the way");
+
+    let plain = plain_managed_objects().await;
+    assert_eq!(
+        activations(),
+        1,
+        "the control: a plain snapshot starts bluetoothd ({:?})",
+        plain.err()
     );
     println!("{CHILD_OK} {}", test_name(TEST));
 }

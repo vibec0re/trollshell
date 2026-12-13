@@ -352,7 +352,7 @@ fn an_unknown_kind_has_no_encoding() {
 #[test]
 fn a_settings_less_manifest_puts_no_settings_key_on_the_wire() {
     let m = Manifest::new("clock", Mount::SidebarTop);
-    assert_eq!(m.settings, [] as [hytte_plugin_proto::manifest::Setting; 0]);
+    assert!(m.settings.is_empty());
     let body = encode_body(&m);
     assert!(
         !contains(&body, b"settings"),
@@ -445,10 +445,7 @@ fn a_pre_settings_plugin_decodes_to_an_empty_list() {
         mount: Mount::SidebarTop,
     });
     let decoded: Manifest = decode_body(&body).expect("decode");
-    assert_eq!(
-        decoded.settings,
-        [] as [hytte_plugin_proto::manifest::Setting; 0]
-    );
+    assert!(decoded.settings.is_empty());
 }
 
 #[test]

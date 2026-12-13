@@ -59,7 +59,7 @@ fn the_nix_rendered_fixture_round_trips_through_the_real_reader() {
     // not empty strings or zeroes the schema would then write back.
     let work = &loaded.places[1];
     assert_eq!(work.station, None);
-    assert_eq!(work.ssids, [] as [std::string::String; 0]);
+    assert!(work.ssids.is_empty());
     assert_eq!(work.lines, ["S8", "S9"]);
     assert_eq!(work.match_min, places::default_match_min());
     assert!((work.radius_km - places::default_radius_km()).abs() < 1e-9);

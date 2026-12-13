@@ -3445,7 +3445,7 @@ mod gtk_tests {
             !state.unassigned_group.is_visible(),
             "a hive that refuses the queue must not leave stale rows showing"
         );
-        assert_eq!(unassigned_row_text(&state), [] as [std::string::String; 0]);
+        assert!(unassigned_row_text(&state).is_empty());
 
         dismiss(&window);
     }

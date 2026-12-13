@@ -2525,7 +2525,7 @@ mod tests {
             let PluginMsg::Render { tree, effects, .. } = next_plugin_frame(&mut hrd).await else {
                 panic!("a changed snapshot must re-render");
             };
-            assert_eq!(effects, [] as [hytte_plugin_proto::Effect; 0]);
+            assert!(effects.is_empty());
             assert!(
                 matches!(tree, Node::Label { ref text, .. } if text == "10:00"),
                 "render reflects the snapshot"
@@ -2750,7 +2750,7 @@ mod tests {
             else {
                 panic!("a panel change alone must re-render");
             };
-            assert_eq!(effects, [] as [hytte_plugin_proto::Effect; 0]);
+            assert!(effects.is_empty());
             assert!(
                 matches!(tree, Node::Label { ref text, .. } if text == "chip"),
                 "the chip tree is unchanged across the panel flip",
@@ -3124,7 +3124,7 @@ mod tests {
             let PluginMsg::Render { tree, effects, .. } = next_plugin_frame(&mut hrd).await else {
                 panic!("a visibility push must reach update() and re-render");
             };
-            assert_eq!(effects, [] as [hytte_plugin_proto::Effect; 0]);
+            assert!(effects.is_empty());
             assert!(
                 matches!(tree, Node::Label { ref text, .. } if text == "visible"),
                 "SlotVisibility(true) reached update as Input::SlotVisible(true)",
@@ -3199,7 +3199,7 @@ mod tests {
                 panic!("the close push must re-render");
             };
             assert!(matches!(tree, Node::Label { ref text, .. } if text == "page shut"));
-            assert_eq!(effects, [] as [hytte_plugin_proto::Effect; 0]);
+            assert!(effects.is_empty());
 
             send(&mut hwr, &HostMsg::Shutdown).await;
         };
@@ -3269,7 +3269,7 @@ mod tests {
             let PluginMsg::Render { tree, effects, .. } = next_plugin_frame(&mut hrd).await else {
                 panic!("a spectrum push must reach update() and re-render");
             };
-            assert_eq!(effects, [] as [hytte_plugin_proto::Effect; 0]);
+            assert!(effects.is_empty());
             assert!(
                 matches!(tree, Node::Label { ref text, .. } if text == "0.80"),
                 "AudioSpectrum reached update as Input::AudioSpectrum",
@@ -3305,7 +3305,7 @@ mod tests {
             let PluginMsg::Render { tree, effects, .. } = next_plugin_frame(&mut hrd).await else {
                 panic!("a consent decision must reach update() and re-render");
             };
-            assert_eq!(effects, [] as [hytte_plugin_proto::Effect; 0]);
+            assert!(effects.is_empty());
             assert!(
                 matches!(tree, Node::Label { ref text, .. } if text == "consent3=AllowSession"),
                 "ConsentDecision reached update as Input::ConsentDecision",

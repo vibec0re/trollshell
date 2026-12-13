@@ -76,3 +76,8 @@ undocumented_unsafe_blocks = "deny"
 module_name_repetitions = "allow"
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
+# clippy 1.99 added `assert_is_empty` to `pedantic`. Its suggested form,
+# `assert_eq!(x, [] as [T; 0])`, needs a type-annotated cast at most sites, which
+# costs more readability across ~240 test sites than the printed value buys;
+# prefer an `assert!` message where the contents matter.
+assert_is_empty = "allow"

@@ -104,7 +104,7 @@ serde_json.workspace = true
 # `time` since #1410, for the Settings group's restart, which waits for a
 # stopped plugin's unit to go down before starting it again. `hytte-reactive`
 # already builds tokio with it, so this names an edge the build had anyway.
-tokio = { workspace = true, features = ["sync", "time"] }
+tokio = { workspace = true, features = ["sync", "time", "rt"] }
 tracing.workspace = true
 # Workspace `tracing-subscriber` sets `default-features = false` (what
 # hytte-services' dev-dependency needs); widen back to the full default set

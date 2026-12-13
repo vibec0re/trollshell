@@ -1288,7 +1288,12 @@ mod tests {
                 board.advance(0.11);
                 let frame = board.render(style);
                 assert!(
-                    frame.data().chunks_exact(4).all(|px| px[3] == 0xff),
+                    frame
+                        .data()
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .all(|px| px[3] == 0xff),
                     "{mechanism:?}/{style:?} is opaque wall to wall"
                 );
             }
@@ -1900,13 +1905,24 @@ mod tests {
                 let frame = resting(mechanism, 3, "   ").render(style);
                 let field = style.palette().bg;
                 assert!(
-                    frame.data().chunks_exact(4).any(|px| px != field),
+                    frame
+                        .data()
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .copied()
+                        .any(|px| px != field),
                     "{mechanism:?}/{style:?} shows its unlit fixture"
                 );
             }
             let oled = resting(mechanism, 3, "   ").render(DisplayStyle::Oled);
             assert!(
-                oled.data().chunks_exact(4).all(|px| px == [0, 0, 0, 0xff]),
+                oled.data()
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
+                    .all(|px| px == [0, 0, 0, 0xff]),
                 "{mechanism:?}: an unlit OLED emits nothing"
             );
         }

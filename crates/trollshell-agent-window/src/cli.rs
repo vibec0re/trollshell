@@ -413,7 +413,7 @@ mod tests {
             Invalid::BadAgent("x".to_owned()),
             Invalid::BadTab("x".to_owned()),
         ] {
-            assert!(!e.to_string().is_empty());
+            assert_ne!(e.to_string(), "");
         }
     }
 

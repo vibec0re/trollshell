@@ -592,10 +592,9 @@ async fn an_empty_queue_is_an_answer_not_an_absence() {
         .await
         .expect("an empty queue is a good answer");
     assert_eq!(resp.approvals, Some(Vec::new()));
-    assert!(
-        PendingApprovals::new(resp.approvals.unwrap_or_default())
-            .all()
-            .is_empty()
+    assert_eq!(
+        PendingApprovals::new(resp.approvals.unwrap_or_default()).all(),
+        []
     );
 }
 

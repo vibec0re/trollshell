@@ -494,7 +494,14 @@ mod tests {
         let round = TextBox::new().render("hej");
         assert_eq!(round.get(0, 0).map(|px| px[3]), Some(0));
         let square = TextBox::new().corner(0).render("hej");
-        assert!(square.data().chunks_exact(4).all(|px| px[3] == 0xff));
+        assert!(
+            square
+                .data()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|px| px[3] == 0xff)
+        );
     }
 
     /// Scaling multiplies the buffer dimensions exactly.
@@ -516,7 +523,14 @@ mod tests {
         let ink = [1, 2, 3, 0xff];
         let notdef = [7, 8, 9, 0xff];
         let b = TextBox::new().colors([0, 0, 0, 0xff], ink, notdef);
-        let has = |f: &super::Frame, c: [u8; 4]| f.data().chunks_exact(4).any(|px| px == c);
+        let has = |f: &super::Frame, c: [u8; 4]| {
+            f.data()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .any(|px| px == c)
+        };
         let covered = b.render("hej");
         assert!(has(&covered, ink), "covered text draws ink");
         assert!(!has(&covered, notdef));
@@ -595,7 +609,15 @@ mod tests {
                 }
                 // The colors are the ones the render can actually produce: a
                 // covered char draws `ink`, an uncovered one `notdef`.
-                let has = |c: [u8; 4]| frame.data().chunks_exact(4).any(|px| px == c);
+                let has = |c: [u8; 4]| {
+                    frame
+                        .data()
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .copied()
+                        .any(|px| px == c)
+                };
                 if text
                     .chars()
                     .any(|c| super::font::glyph(c).is_some() && c != ' ')

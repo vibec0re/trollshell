@@ -345,6 +345,10 @@ impl Script {
     }
 }
 
+#[allow(
+    clippy::unused_async_trait_impl,
+    reason = "`Ops` is an async trait: an impl that does no awaiting still has to be `async fn` to match it"
+)]
 impl Ops for Script {
     async fn send_actions(&self, actions: Vec<WorkspaceAction>) -> Result<(), String> {
         // The real `send_actions` opens no socket for an empty batch; recording
@@ -868,6 +872,10 @@ impl Compositor {
     }
 }
 
+#[allow(
+    clippy::unused_async_trait_impl,
+    reason = "`Ops` is an async trait: an impl that does no awaiting still has to be `async fn` to match it"
+)]
 impl Ops for Compositor {
     async fn send_actions(&self, actions: Vec<WorkspaceAction>) -> Result<(), String> {
         if self.stuck && !actions.is_empty() {

@@ -726,7 +726,7 @@ mod tests {
     #[test]
     fn every_pixel_is_opaque() {
         let buf = render(Mood::Chaos, 0, 200);
-        assert!(buf.data().chunks_exact(4).all(|px| px[3] == 0xff));
+        assert!(buf.data().as_chunks::<4>().0.iter().all(|px| px[3] == 0xff));
     }
 
     #[test]

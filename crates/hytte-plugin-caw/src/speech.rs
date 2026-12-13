@@ -224,7 +224,7 @@ mod tests {
         let b = pixels("Rogue DHCP mode engaged");
         assert_eq!(a, b, "render is pure");
         assert!(
-            a.2.chunks_exact(4).any(|px| px == INK),
+            a.2.as_chunks::<4>().0.iter().copied().any(|px| px == INK),
             "the text draws lilac ink"
         );
     }
@@ -235,7 +235,11 @@ mod tests {
     fn uncovered_chars_fall_back_to_the_box() {
         let (_, _, data) = pixels("💕");
         assert!(
-            data.chunks_exact(4).any(|px| px == NOTDEF),
+            data.as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .any(|px| px == NOTDEF),
             "the notdef box draws in the dim violet"
         );
     }

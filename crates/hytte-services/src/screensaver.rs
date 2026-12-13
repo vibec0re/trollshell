@@ -853,7 +853,11 @@ struct ScreenSaverIface {
 // when the body doesn't await; some handlers also don't need `&self` to
 // reach state (they call free functions or trivially return constants).
 // Allowing at the impl-block keeps the noise out of each method.
-#[allow(clippy::unused_async, clippy::unused_self)]
+#[allow(
+    clippy::unused_async,
+    clippy::unused_async_trait_impl,
+    clippy::unused_self
+)]
 #[zbus::interface(name = "org.freedesktop.ScreenSaver")]
 impl ScreenSaverIface {
     /// Lock the screen now — delegates to `loginctl lock-session` (see

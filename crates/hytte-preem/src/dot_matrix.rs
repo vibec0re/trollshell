@@ -760,7 +760,11 @@ mod tests {
             for px in MIN_DOT_PX..=MAX_DOT_PX {
                 let f = DotMatrix::new(style).dot_px(px).render("HELLO");
                 assert!(
-                    f.data().chunks_exact(4).all(|pixel| pixel[3] == 0xff),
+                    f.data()
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .all(|pixel| pixel[3] == 0xff),
                     "{style:?} @ {px} frame is opaque wall to wall"
                 );
             }
@@ -797,12 +801,22 @@ mod tests {
             let lcd = DotMatrix::new(DisplayStyle::Lcd).dot_px(px).render(" ");
             let lcd_bg = DisplayStyle::Lcd.palette().bg;
             assert!(
-                lcd.data().chunks_exact(4).any(|p| p != lcd_bg),
+                lcd.data()
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
+                    .any(|p| p != lcd_bg),
                 "LCD paints ghost cells behind unlit dots @ {px}"
             );
             let oled = DotMatrix::new(DisplayStyle::Oled).dot_px(px).render(" ");
             assert!(
-                oled.data().chunks_exact(4).all(|p| p == [0, 0, 0, 0xff]),
+                oled.data()
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
+                    .all(|p| p == [0, 0, 0, 0xff]),
                 "an unlit OLED emits nothing at all @ {px}"
             );
         }

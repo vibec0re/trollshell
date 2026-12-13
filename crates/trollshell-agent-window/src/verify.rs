@@ -936,7 +936,7 @@ mod tests {
     #[test]
     fn an_unnamed_flag_still_says_something() {
         let described = describe_flags(gio::TlsCertificateFlags::empty());
-        assert!(!described.is_empty());
+        assert_ne!(described, "");
         assert!(described.contains("verification failed"), "{described}");
     }
 }

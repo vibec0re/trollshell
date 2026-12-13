@@ -115,7 +115,11 @@ struct ControlIface;
 // the body doesn't await, and several of these read process-global state
 // without touching `&self`. Allow both at the impl block to keep the noise out
 // of each method.
-#[allow(clippy::unused_async, clippy::unused_self)]
+#[allow(
+    clippy::unused_async,
+    clippy::unused_async_trait_impl,
+    clippy::unused_self
+)]
 #[zbus::interface(name = "mov.vibec0re.trollshell.Control")]
 impl ControlIface {
     /// Liveness probe — returns `"pong"`. The companion app calls this on
@@ -930,6 +934,10 @@ mod tests {
         }
     }
 
+    #[allow(
+        clippy::unused_async_trait_impl,
+        reason = "`KeyStore` is an async trait: a fake that does no awaiting still has to be `async fn` to match it"
+    )]
     impl KeyStore for FakeKeys {
         async fn list(&self) -> anyhow::Result<Vec<String>> {
             self.answer(vec!["openrouter".to_owned()])

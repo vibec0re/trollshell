@@ -964,7 +964,7 @@ mod tests {
     #[test]
     fn a_workspace_list_with_no_focus_has_no_target() {
         assert_eq!(pick_workspace(&[], &[]), Err(NoWorkspace::NoFocus));
-        assert!(!NoWorkspace::NoFocus.to_string().is_empty());
+        assert_ne!(NoWorkspace::NoFocus.to_string(), "");
     }
 
     // ── membership ───────────────────────────────────────────────────────────

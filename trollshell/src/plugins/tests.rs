@@ -5045,8 +5045,7 @@ fn the_accent_reaches_the_shells_own_preem_surfaces() {
          merely because any call at all perturbs the output"
     );
     assert!(
-        teal.chunks_exact(4)
-            .any(|px| px == [0x11, 0x99, 0xaa, 0xff]),
+        teal.as_chunks::<4>().0.contains(&[0x11, 0x99, 0xaa, 0xff]),
         "a fully-lit dot should carry the accent exactly, not merely something derived from it"
     );
 }

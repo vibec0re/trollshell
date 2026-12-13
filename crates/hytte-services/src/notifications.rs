@@ -1424,7 +1424,11 @@ impl NotificationsIface {
 // capability/identity handlers return constants). Allowing at the impl-block
 // keeps the noise out of each method — `screensaver.rs`'s and `control.rs`'s
 // shape.
-#[allow(clippy::unused_async, clippy::unused_self)]
+#[allow(
+    clippy::unused_async,
+    clippy::unused_async_trait_impl,
+    clippy::unused_self
+)]
 #[zbus::interface(name = "org.freedesktop.Notifications")]
 impl NotificationsIface {
     /// Show a notification. Returns the notification id.
@@ -1728,7 +1732,9 @@ fn parse_urgency(hints: &HashMap<String, OwnedValue>) -> Urgency {
 /// Parse the flat interleaved `[key1, label1, key2, label2, ...]` actions
 /// array from the `Notify` call into a `Vec<Action>`.
 fn parse_actions(raw: &[String]) -> Vec<Action> {
-    raw.chunks_exact(2)
+    raw.as_chunks::<2>()
+        .0
+        .iter()
         .map(|chunk| Action {
             key: chunk[0].clone(),
             label: chunk[1].clone(),

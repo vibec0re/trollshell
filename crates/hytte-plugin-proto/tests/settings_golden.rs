@@ -464,7 +464,7 @@ fn doc_and_default_are_optional_on_the_wire() {
     });
     let decoded: Setting = decode_body(&body).expect("decode");
     assert_eq!(decoded, Setting::text("FOO", "Foo"));
-    assert!(decoded.doc.is_empty());
+    assert_eq!(decoded.doc, "");
     assert_eq!(decoded.default, None);
 }
 

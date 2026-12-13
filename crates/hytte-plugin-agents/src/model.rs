@@ -1248,13 +1248,13 @@ mod tests {
 
     #[test]
     fn a_non_up_hive_has_no_agents() {
-        assert!(Hive::Connecting.agents().is_empty());
-        assert!(
+        assert_eq!(Hive::Connecting.agents(), []);
+        assert_eq!(
             Hive::Unreachable {
                 reason: "x".to_owned()
             }
-            .agents()
-            .is_empty()
+            .agents(),
+            []
         );
     }
 }

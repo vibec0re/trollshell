@@ -549,7 +549,7 @@ mod tests {
     #[test]
     fn every_pixel_is_opaque() {
         let buf = render(Mood::Happy, 0);
-        assert!(buf.data().chunks_exact(4).all(|px| px[3] == 0xff));
+        assert!(buf.data().as_chunks::<4>().0.iter().all(|px| px[3] == 0xff));
     }
 
     /// Distinct moods must be visibly different (buffer inequality), so the

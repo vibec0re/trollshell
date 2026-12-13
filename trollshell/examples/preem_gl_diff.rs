@@ -2434,7 +2434,7 @@ fn write_evidence(
 ) -> (Vec<u8>, Vec<u8>) {
     let (w, h) = (reference.width(), reference.height());
     let mut cpu = Vec::with_capacity(w * h * 3);
-    for pixel in reference.data().chunks_exact(4) {
+    for pixel in reference.data().as_chunks::<4>().0 {
         cpu.extend_from_slice(&pixel[..3]);
     }
     let gl_ppm = ppm(w, h, &parity::gl_image(gl, layout));
@@ -2542,7 +2542,7 @@ fn base64_decode(encoded: &str) -> Result<Vec<u8>, String> {
         ));
     }
     let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
-    for group in bytes.chunks_exact(4) {
+    for group in bytes.as_chunks::<4>().0 {
         // Valid padding is only `XX==`, `XXX=` or `XXXX` — anything else
         // (a `=` earlier than that, or a single `=` followed by a non-`=`)
         // is malformed rather than merely padded.
@@ -2627,7 +2627,7 @@ fn write_native_frame(label: &str, shot: &Capture) {
         let Some(line) = shot.raw.get(start..start + stride) else {
             return;
         };
-        for texel in line.chunks_exact(4) {
+        for texel in line.as_chunks::<4>().0 {
             ppm.extend_from_slice(&texel[..3]);
         }
     }

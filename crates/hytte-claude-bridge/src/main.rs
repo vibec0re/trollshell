@@ -684,10 +684,9 @@ fn main() -> ExitCode {
     if host_socket_available {
         // Diverges: the SDK owns this thread for the rest of the process.
         plugin::run()
-    } else {
-        tracing::warn!("no trollshell host socket to dial — serving the API with no bar chip");
-        rt.block_on(std::future::pending::<ExitCode>())
     }
+    tracing::warn!("no trollshell host socket to dial — serving the API with no bar chip");
+    rt.block_on(std::future::pending::<ExitCode>())
 }
 
 #[cfg(test)]

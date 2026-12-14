@@ -117,11 +117,8 @@ const STALL_PATH: &str = "/mov/vibec0re/test/Stall";
 /// returned connection alive for as long as the peer must stay reachable.
 async fn serve_stall(address: &str, arrived: Option<Arc<AtomicUsize>>) -> zbus::Connection {
     zbus::connection::Builder::address(address)
-        .expect("parse bus address")
         .name(STALL)
-        .expect("request the Stall well-known name")
         .serve_at(STALL_PATH, Stall { arrived })
-        .expect("serve the Stall interface")
         .build()
         .await
         .expect("build the Stall server connection")

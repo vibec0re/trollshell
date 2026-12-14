@@ -220,9 +220,9 @@ nix = { version = "0.29", default-features = false, features = ["fs"] }
 # control handlers. 0.7.3's defaults are exactly the two features named here;
 # `default-features = false` keeps a later default (its other runtime is
 # `async-std`) from arriving with a bump. Since 0.7.3 it speaks zbus 6, through
-# `ashpd` 0.14, so it does NOT unify with the workspace's zbus 5: the tree
-# carries both majors until step B of #1469 moves our crates to zbus 6 as well.
-# 0.7.3 is also what sets the `rust-version` floor above (1.95).
+# `ashpd` 0.14, the same major as the workspace's own `zbus` entry below since
+# #1469 step B, so the tree carries one zbus. 0.7.3 is also what sets the
+# `rust-version` floor above (1.95).
 oo7 = { version = "0.7.3", default-features = false, features = [
   "tokio",
   "native_crypto",
@@ -281,7 +281,24 @@ ureq = { version = "3.3.0", default-features = false }
 # lands in exactly one binary: the shell links no web engine, and neither does
 # any plugin.
 webkit = { version = "0.6.1", package = "webkit6" }
-zbus = { version = "5.14.0", default-features = false, features = ["tokio"] }
+# zbus 6 (#1469 step B): `zvariant`, `zvariant_derive` and `zbus_names` were
+# merged into it, so this one entry replaces four crates and clears
+# RUSTSEC-2026-0370/0371/0372. zbus 6 put most of its API behind features
+# that zbus 5 compiled unconditionally, so with the defaults off each is named:
+# `tokio` (connections run on the hytte runtime; zbus's own `default-rt` stays
+# out), `proxy` (`zbus::Proxy`, the `fdo::*Proxy` types, `hytte-bus`'s
+# `call`/`property`/`proxy`/`signals`, the weather plugin's geoclue client),
+# `service` (`#[zbus::interface]`, `ObjectServer`: `own_name`/`export_object`
+# and every agent and exported object in `hytte-services` and the shell) and
+# `tracing` (zbus 5 always logged through `tracing`; zbus 6 made it optional,
+# and leaving it off would silence zbus's own events in the journal). The
+# service-side `object-manager` is not used anywhere in the workspace.
+zbus = { version = "6.6.0", default-features = false, features = [
+  "tokio",
+  "proxy",
+  "service",
+  "tracing",
+] }
 
 [profile.release]
 lto = "thin"

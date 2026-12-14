@@ -65,11 +65,8 @@ async fn delivers_emitted_signal() {
 
     // Mount a server emitter on a separate connection.
     let server = Builder::address(address.as_str())
-        .unwrap()
         .name("mov.vibec0re.test.Pinger")
-        .unwrap()
         .serve_at("/mov/vibec0re/test/Pinger", Pinger)
-        .unwrap()
         .build()
         .await
         .unwrap();

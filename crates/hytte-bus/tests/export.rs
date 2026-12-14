@@ -48,7 +48,6 @@ async fn export_unmounts_on_handle_drop() {
     let handle = export_object_with(&shared, "/mov/vibec0re/test/Exported").start(Greeter);
 
     let client = Builder::address(address.as_str())
-        .expect("parse ephemeral bus address")
         .build()
         .await
         .expect("client connection");

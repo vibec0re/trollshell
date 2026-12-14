@@ -50,7 +50,6 @@ async fn a_released_name_is_reacquired_without_waiting_out_the_cooldown() {
     shared.spawn_supervisor_for_test();
 
     let squatter = Builder::address(address.as_str())
-        .expect("parse ephemeral bus address")
         .build()
         .await
         .expect("squatter connection to ephemeral bus");
@@ -64,7 +63,7 @@ async fn a_released_name_is_reacquired_without_waiting_out_the_cooldown() {
     let reply = squatter_dbus
         .request_name(
             NAME.try_into().expect("well-known name"),
-            RequestNameFlags::DoNotQueue.into(),
+            RequestNameFlags::DO_NOT_QUEUE,
         )
         .await
         .expect("squatter RequestName");

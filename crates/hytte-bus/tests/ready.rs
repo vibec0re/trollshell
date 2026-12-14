@@ -30,7 +30,7 @@ use tokio::sync::mpsc;
 use zbus::connection::Builder;
 use zbus::message::{Message, Type};
 use zbus::names::{BusName, UniqueName};
-use zbus::zvariant::OwnedValue;
+use zbus::OwnedVariant;
 
 // ── The race ──────────────────────────────────────────────────────────────────
 
@@ -216,11 +216,8 @@ async fn race_one(
 ) -> FirstCall {
     let mut replies = zbus::MessageStream::from(peer);
     let call = Message::method_call(RACED_PATH, "Hello")
-        .expect("method call builder")
         .destination(target.as_str())
-        .expect("destination")
         .interface(RACED_IFACE)
-        .expect("interface")
         .build(&())
         .expect("build the raced call");
     let serial = call.primary_header().serial_num();
@@ -321,7 +318,6 @@ async fn a_call_fired_the_moment_the_unique_name_appears_is_answered() {
     // The peer: a plain zbus client, subscribed to the broker's announcements
     // before any connection under test exists.
     let peer = Builder::address(address.as_str())
-        .expect("parse ephemeral bus address")
         .build()
         .await
         .expect("peer connection");
@@ -543,7 +539,6 @@ async fn assert_on_its_own_bus(shared: &SharedConnection, address: &str, kind: B
         .await
         .expect("with_conn on the pooled connection");
     let probe = Builder::address(address)
-        .expect("parse bus address")
         .build()
         .await
         .expect("probe connection");
@@ -589,7 +584,6 @@ async fn unique_name_at_epoch(shared: &SharedConnection, epoch: u64) -> String {
 /// constants would agree with a typo in them.
 async fn assert_ready_is_served(address: &str, unique: &str, kind: BusKind, when: &str) {
     let client = Builder::address(address)
-        .expect("parse bus address")
         .build()
         .await
         .expect("probe connection");
@@ -640,7 +634,7 @@ async fn assert_ready_is_served(address: &str, unique: &str, kind: BusKind, when
         "GetAll",
         &("mov.vibec0re.hytte.Ready",),
     );
-    let properties: HashMap<String, OwnedValue> = tokio::time::timeout(INTROSPECT_BUDGET, get_all)
+    let properties: HashMap<String, OwnedVariant> = tokio::time::timeout(INTROSPECT_BUDGET, get_all)
         .await
         .expect("GetAll on the Ready placeholder got no reply")
         .expect("GetAll on the Ready placeholder")

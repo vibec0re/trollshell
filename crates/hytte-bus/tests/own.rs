@@ -44,7 +44,6 @@ async fn lost_then_reacquired() {
 
     // Steal the name with a second connection to the same ephemeral bus.
     let conn2 = Builder::address(address.as_str())
-        .expect("parse ephemeral bus address")
         .build()
         .await
         .expect("second connection to ephemeral bus");
@@ -53,7 +52,7 @@ async fn lost_then_reacquired() {
     let _ = dbus
         .request_name(
             "mov.vibec0re.test.contested".try_into().unwrap(),
-            RequestNameFlags::ReplaceExisting | RequestNameFlags::DoNotQueue,
+            RequestNameFlags::REPLACE_EXISTING | RequestNameFlags::DO_NOT_QUEUE,
         )
         .await
         .unwrap();
@@ -109,7 +108,6 @@ async fn permanently_taken_after_three_losses() {
     let state_for_camper = state.clone();
     tokio::spawn(async move {
         let camper = Builder::address(address_clone.as_str())
-            .expect("camper addr")
             .build()
             .await
             .expect("camper conn");
@@ -130,7 +128,7 @@ async fn permanently_taken_after_three_losses() {
             let _ = dbus
                 .request_name(
                     "mov.vibec0re.test.camped".try_into().unwrap(),
-                    RequestNameFlags::ReplaceExisting | RequestNameFlags::DoNotQueue,
+                    RequestNameFlags::REPLACE_EXISTING | RequestNameFlags::DO_NOT_QUEUE,
                 )
                 .await;
 
@@ -211,7 +209,6 @@ async fn squatted_name_escalates_to_permanently_taken() {
     shared.spawn_supervisor_for_test();
 
     let squatter = Builder::address(address.as_str())
-        .expect("parse ephemeral bus address")
         .build()
         .await
         .expect("squatter connection to ephemeral bus");
@@ -225,7 +222,7 @@ async fn squatted_name_escalates_to_permanently_taken() {
     let reply = squatter_dbus
         .request_name(
             "mov.vibec0re.test.squatted".try_into().unwrap(),
-            RequestNameFlags::DoNotQueue.into(),
+            RequestNameFlags::DO_NOT_QUEUE,
         )
         .await
         .expect("squatter RequestName");
@@ -292,7 +289,6 @@ async fn at_path_mounts_iface_callable() {
 
     // Call the mounted method from a separate connection.
     let client = Builder::address(address.as_str())
-        .expect("parse ephemeral bus address")
         .build()
         .await
         .expect("connect to ephemeral bus for client");

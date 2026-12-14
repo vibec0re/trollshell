@@ -46,9 +46,7 @@ const BUDGET: Duration = Duration::from_secs(30);
 /// A peer that owns [`PEER`] on the bus at `address`.
 async fn peer(address: &str) -> zbus::Connection {
     zbus::connection::Builder::address(address)
-        .expect("parse bus address")
         .name(PEER)
-        .expect("request the peer's well-known name")
         .build()
         .await
         .expect("build the peer connection")

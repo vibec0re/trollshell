@@ -107,7 +107,8 @@ const DBUS_DAEMON_STARTUP_BUDGET: Duration = Duration::from_secs(30);
 ///
 /// This is the third place in the tree that writes this zbus mechanism down.
 /// `hytte-bus`'s own `connection.rs`, at `build_pooled`, has the barrier, the
-/// zbus 5.14.0 line numbers and what `begin_dispatching` measured before it;
+/// zbus 6.6.0 line numbers (re-read for #1469) and what `begin_dispatching`
+/// measured before it;
 /// `hytte-services`' `wifi/nm_agent.rs` (`mount_and_proxy`, #714/#743/#756)
 /// derived the mechanism first and stages its agent through the same barrier.
 /// All three point at each other, because three uncoordinated transcriptions of
@@ -134,6 +135,25 @@ pub const BROKER_GENERATED_ERRORS: [&str; 2] = [
     "org.freedesktop.DBus.Error.NameHasNoOwner",
 ];
 
+/// The D-Bus error name of `error` when it is an error **reply**, `None` for
+/// anything else (a transport error on our own side, a decode failure).
+///
+/// zbus 6 reports a reply whose name `zbus::fdo::Error` defines as
+/// `Error::FDO`, and only any other name as `Error::MethodError`; zbus 5 had
+/// every one as a `MethodError` (#1469). A test that asks "what did the peer
+/// answer" has to read both.
+#[allow(dead_code)] // not every test binary that pulls in `common` reads replies
+pub fn reply_error_name(error: &zbus::Error) -> Option<String> {
+    use zbus::DBusError as _;
+    match error {
+        zbus::Error::MethodError(name, _, _) => Some(name.to_string()),
+        zbus::Error::FDO(fdo) if !matches!(**fdo, zbus::fdo::Error::ZBus(_)) => {
+            Some(fdo.name().to_string())
+        }
+        _ => None,
+    }
+}
+
 /// Does the connection whose unique name is `unique`, on the bus at `address`,
 /// answer an inbound method call **at all**?
 ///
@@ -156,7 +176,6 @@ pub const BROKER_GENERATED_ERRORS: [&str; 2] = [
 #[allow(dead_code)] // not every test binary that pulls in `common` probes a peer
 pub async fn answers_a_method_call(address: &str, unique: &str) -> (bool, u32) {
     let client = Builder::address(address)
-        .expect("parse ephemeral bus address")
         .build()
         .await
         .expect("client connection");
@@ -183,8 +202,9 @@ pub async fn answers_a_method_call(address: &str, unique: &str) -> (bool, u32) {
             // client-side transport error on the *probing* connection, neither
             // of which says anything about the peer. This is the one test whose
             // whole job is to tell those two apart.
-            Ok(Err(zbus::Error::MethodError(name, _, _)))
-                if !BROKER_GENERATED_ERRORS.contains(&name.as_str()) =>
+            Ok(Err(error))
+                if reply_error_name(&error)
+                    .is_some_and(|name| !BROKER_GENERATED_ERRORS.contains(&name.as_str())) =>
             {
                 return (true, unanswered);
             }

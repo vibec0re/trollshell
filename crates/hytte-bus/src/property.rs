@@ -4,13 +4,14 @@
 
 use crate::BusError;
 use crate::backoff::FailureStreak;
+use crate::error::reply_error;
 use crate::connection::SharedConnection;
 use crate::handle::HandleTracker;
 use futures_signals::signal::{Mutable, Signal, SignalExt as _};
 use futures_util::StreamExt;
 use std::sync::Arc;
 use std::time::Duration;
-use zbus::zvariant::{OwnedValue, Value};
+use zbus::{OwnedVariant, Variant};
 
 /// Three states of a tracked property.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -122,8 +123,8 @@ where
     T: Clone
         + Send
         + 'static
-        + TryFrom<OwnedValue, Error = zbus::zvariant::Error>
-        + for<'v> TryFrom<Value<'v>, Error = zbus::zvariant::Error>,
+        + TryFrom<OwnedVariant, Error = zbus::Error>
+        + for<'v> TryFrom<Variant<'v>, Error = zbus::Error>,
 {
     PropertyBuilder {
         shared: shared.clone(),
@@ -141,8 +142,8 @@ where
         + Send
         + Sync
         + 'static
-        + TryFrom<OwnedValue, Error = zbus::zvariant::Error>
-        + for<'v> TryFrom<Value<'v>, Error = zbus::zvariant::Error>,
+        + TryFrom<OwnedVariant, Error = zbus::Error>
+        + for<'v> TryFrom<Variant<'v>, Error = zbus::Error>,
 {
     /// Set the object path.
     #[must_use]
@@ -220,8 +221,8 @@ async fn run_property<T>(
         + Send
         + Sync
         + 'static
-        + TryFrom<OwnedValue, Error = zbus::zvariant::Error>
-        + for<'v> TryFrom<Value<'v>, Error = zbus::zvariant::Error>,
+        + TryFrom<OwnedVariant, Error = zbus::Error>
+        + for<'v> TryFrom<Variant<'v>, Error = zbus::Error>,
 {
     let mut last: Option<T> = None;
     let mut task_done_tx = Some(task_done_tx);
@@ -358,8 +359,8 @@ where
         + Send
         + Sync
         + 'static
-        + TryFrom<OwnedValue, Error = zbus::zvariant::Error>
-        + for<'v> TryFrom<Value<'v>, Error = zbus::zvariant::Error>,
+        + TryFrom<OwnedVariant, Error = zbus::Error>
+        + for<'v> TryFrom<Variant<'v>, Error = zbus::Error>,
 {
     let mut failures = FailureStreak::default();
     loop {
@@ -416,8 +417,8 @@ where
         + Send
         + Sync
         + 'static
-        + TryFrom<OwnedValue, Error = zbus::zvariant::Error>
-        + for<'v> TryFrom<Value<'v>, Error = zbus::zvariant::Error>,
+        + TryFrom<OwnedVariant, Error = zbus::Error>
+        + for<'v> TryFrom<Variant<'v>, Error = zbus::Error>,
 {
     ctx.shared
         .with_conn(|conn| {
@@ -427,17 +428,23 @@ where
             let name = ctx.name.clone();
             async move {
                 let props = zbus::fdo::PropertiesProxy::builder(&conn)
-                    .destination(dest.as_str())?
-                    .path(path.as_str())?
+                    .destination(dest.as_str())
+                    .path(path.as_str())
                     .build()
                     .await?;
-                let raw: OwnedValue = props
+                // `Get` answers through `fdo::Result`, so an `fdo`-named error
+                // reply is an `Error::FDO` here as it was in zbus 5: no
+                // `reply_error` on this path (#1469).
+                let raw: OwnedVariant = props
                     .get(iface.as_str().try_into()?, name.as_str())
                     .await
                     .map_err(zbus::Error::from)?;
+                // A decode failure travels as a `Failure` carrying its text, as
+                // it did when it was a `zvariant::Error` (zbus 6 merged that
+                // type into `zbus::Error`).
                 let typed: T = raw
                     .try_into()
-                    .map_err(|e: zbus::zvariant::Error| zbus::Error::Failure(e.to_string()))?;
+                    .map_err(|e: zbus::Error| zbus::Error::Failure(e.to_string()))?;
                 Ok(typed)
             }
         })
@@ -474,11 +481,16 @@ async fn subscribe_properties_changed(
             let path = ctx.path.clone();
             async move {
                 let props = zbus::fdo::PropertiesProxy::builder(&conn)
-                    .destination(dest.as_str())?
-                    .path(path.as_str())?
+                    .destination(dest.as_str())
+                    .path(path.as_str())
                     .build()
                     .await?;
-                props.receive_properties_changed().await
+                // `AddMatch` is a method call answered straight into a
+                // `zbus::Result`; see `reply_error` (#1469).
+                props
+                    .receive_properties_changed()
+                    .await
+                    .map_err(reply_error)
             }
         })
         .await;
@@ -507,8 +519,8 @@ where
         + Send
         + Sync
         + 'static
-        + TryFrom<OwnedValue, Error = zbus::zvariant::Error>
-        + for<'v> TryFrom<Value<'v>, Error = zbus::zvariant::Error>,
+        + TryFrom<OwnedVariant, Error = zbus::Error>
+        + for<'v> TryFrom<Variant<'v>, Error = zbus::Error>,
 {
     let mut epoch_stream = ctx.shared.epoch_signal().to_stream();
 
@@ -562,8 +574,8 @@ where
         + Send
         + Sync
         + 'static
-        + TryFrom<OwnedValue, Error = zbus::zvariant::Error>
-        + for<'v> TryFrom<Value<'v>, Error = zbus::zvariant::Error>,
+        + TryFrom<OwnedVariant, Error = zbus::Error>
+        + for<'v> TryFrom<Variant<'v>, Error = zbus::Error>,
 {
     let Ok(args) = sig.args() else { return false };
 

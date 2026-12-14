@@ -170,10 +170,11 @@ impl OwnNameBuilder {
             let iface_clone = iface.clone();
             let p = path_str.clone();
             Box::pin(async move {
-                // `at()` returns `Ok(true)` on first mount, `Ok(false)` if an
-                // interface was already registered at this path. We treat both
-                // as success: a re-iteration that finds the iface still mounted
-                // from a prior loop is a no-op, not an error.
+                // `at()` returns `Ok(None)` on first mount, `Ok(Some(iface))` if an
+                // interface was already registered at this path (zbus 6 hands the
+                // unmounted one back; zbus 5 said `false`). We treat both as success:
+                // a re-iteration that finds the iface still mounted from a prior
+                // loop is a no-op, not an error.
                 let _ = conn.object_server().at(p.as_str(), iface_clone).await?;
                 Ok(())
             })
@@ -348,7 +349,10 @@ async fn run_ownership(
                         mount_fn(conn.clone()).await?;
                     }
                     let match_rule = build_name_owner_changed_rule(&name)?;
-                    let stream = MessageStream::for_match_rule(match_rule, &conn, None).await?;
+                    // `AddMatch` is a method call; see `reply_error` (#1469).
+                    let stream = MessageStream::for_match_rule(match_rule, &conn, None)
+                        .await
+                        .map_err(crate::error::reply_error)?;
                     Ok((conn, stream))
                 }
             })
@@ -657,9 +661,9 @@ enum NextAttempt {
 ///   with no signal is also the one observation consistent with a *wedged*
 ///   subscription — the match rule itself failing to (re)register after a
 ///   broker hiccup, say. (Not a signal silently dropped from a full queue:
-///   zbus 5.14 never calls `set_overflow`, and the socket reader publishes
-///   with `broadcast_direct(...).await`, so a full queue on the shared
-///   connection stalls the whole connection rather than discarding from it —
+///   zbus 6.6.0 never calls `set_overflow`, and the socket reader publishes
+///   with `broadcast(...).await`, so a full queue on the shared connection
+///   stalls the whole connection rather than discarding from it —
 ///   that mechanism cannot drop a `NameOwnerChanged` out from under us.)
 ///   Whichever way a subscription actually wedges, the backstop rebuilds the
 ///   thing that might have failed. That is what makes it a real backstop
@@ -843,16 +847,21 @@ where
 /// Sleep for `dur` while keeping `stream` drained, discarding whatever arrives.
 ///
 /// An unpolled `MessageStream` is not merely stale, it is back-pressure. zbus
-/// 5.14 builds each match-rule subscription as a bounded `async_broadcast`
-/// channel (`Connection::add_match` → `broadcast(max_queued)`, defaulting to
-/// `DEFAULT_MAX_QUEUED` = 64) and the socket reader publishes into it with
-/// `broadcast_direct(...).await`, with `set_overflow` never called anywhere in
-/// the crate. A subscription whose queue fills therefore **blocks the socket
-/// reader** — the single task feeding every other stream and every method reply
-/// on that connection — rather than dropping anything. It is the same mechanism
+/// 6.6.0 builds each match-rule subscription as a bounded `zruntime` broadcast
+/// channel (`Connection::add_match` → `channel(max_queued)`, defaulting to
+/// `DEFAULT_MAX_QUEUED` = 64: `connection/mod.rs:83`, `:1377-1379`) and the
+/// socket reader publishes into it with `broadcast(...).await`
+/// (`connection/socket_reader.rs:162`), with `set_overflow` never called
+/// anywhere in the crate. Out of overflow mode, which is off by default, that
+/// `broadcast` waits for room (`zruntime-0.2.5/src/broadcast.rs:12-13`). A
+/// subscription whose queue fills therefore **blocks the socket reader** — the
+/// single task feeding every other stream and every method reply on that
+/// connection — rather than dropping anything. It is the same mechanism
 /// [`next_attempt_after`] cites as the reason a `NameOwnerChanged` cannot be
 /// silently lost: nothing is lost precisely because everything stalls instead.
-/// Both readings were verified against the pinned zbus 5.14.0 source.
+/// Both readings were verified against the pinned zbus 6.6.0 source (#1469;
+/// they were first verified against zbus 5.14.0, whose `async_broadcast`
+/// channel behaved the same way).
 ///
 /// This is held as a flat invariant — *no wait in this file leaves a live
 /// subscription unpolled* — rather than argued from a motivating scenario,
@@ -1260,7 +1269,7 @@ async fn run_inner_loop(ctx: InnerCtx<'_>) -> LoopExit {
 
         let well_known = match name
             .try_into()
-            .map_err(|e: zbus::names::Error| zbus::Error::Failure(e.to_string()))
+            .map_err(|e: zbus::Error| zbus::Error::Failure(e.to_string()))
         {
             Ok(w) => w,
             Err(e) => {
@@ -1283,9 +1292,9 @@ async fn run_inner_loop(ctx: InnerCtx<'_>) -> LoopExit {
         let reply = match dbus
             .request_name(
                 well_known,
-                fdo::RequestNameFlags::AllowReplacement
-                    | fdo::RequestNameFlags::ReplaceExisting
-                    | fdo::RequestNameFlags::DoNotQueue,
+                fdo::RequestNameFlags::ALLOW_REPLACEMENT
+                    | fdo::RequestNameFlags::REPLACE_EXISTING
+                    | fdo::RequestNameFlags::DO_NOT_QUEUE,
             )
             .await
         {
@@ -1360,16 +1369,14 @@ fn build_name_owner_changed_rule(name: &str) -> Result<zbus::OwnedMatchRule, zbu
     let rule = MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
         .sender("org.freedesktop.DBus")
-        .map_err(|e| zbus::Error::Failure(e.to_string()))?
         .path("/org/freedesktop/DBus")
-        .map_err(|e| zbus::Error::Failure(e.to_string()))?
         .interface("org.freedesktop.DBus")
-        .map_err(|e| zbus::Error::Failure(e.to_string()))?
         .member("NameOwnerChanged")
-        .map_err(|e| zbus::Error::Failure(e.to_string()))?
         .arg(0, name)
-        .map_err(|e| zbus::Error::Failure(e.to_string()))?
-        .build();
+        // zbus 6 defers a setter's error to `build()` (#1469); it is the same
+        // error, mapped the same way.
+        .build()
+        .map_err(|e| zbus::Error::Failure(e.to_string()))?;
     Ok(rule.into())
 }
 
@@ -1451,7 +1458,6 @@ mod tests {
             "org.freedesktop.DBus",
             "NameOwnerChanged",
         )
-        .expect("NameOwnerChanged signal builder")
         .build(&(name, old_owner, new_owner))
         .expect("build NameOwnerChanged")
     }
@@ -1756,7 +1762,6 @@ mod tests {
             "org.freedesktop.DBus",
             "NameOwnerChanged",
         )
-        .expect("signal builder")
         .build(&42u32)
         .expect("build malformed NameOwnerChanged");
         assert_eq!(ownership_after(&msg, NAME), None);

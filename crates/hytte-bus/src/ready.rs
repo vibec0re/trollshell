@@ -3,7 +3,7 @@
 //! [`Ready`] exists for one reason: zbus only waits for its object-server
 //! dispatch task to be running before it starts reading the socket when the
 //! connection is built with at least one interface
-//! (`zbus-5.14.0/src/connection/builder.rs:464-485`). `hytte-bus` has no real
+//! (`zbus-6.6.0/src/connection/builder.rs:830-869`). `hytte-bus` has no real
 //! interface to stage there — a pooled connection is shared by every service,
 //! and what gets exported on it is decided later, by whoever calls
 //! [`export_object`](crate::export_object) or [`own_name`](crate::own_name) — so
@@ -58,7 +58,7 @@ impl Ready {}
 mod tests {
     use super::{READY_INTERFACE, READY_PATH, Ready};
     use zbus::object_server::Interface as _;
-    use zbus::zvariant::ObjectPath;
+    use zbus::ObjectPath;
 
     /// The macro's name and the published const are two spellings of one
     /// thing; if they drift, the docs name an interface that nothing serves.

@@ -47,9 +47,7 @@ async fn peer_gone_then_back() {
 
     // Stand up a peer that owns "mov.vibec0re.test.Vanishable".
     let peer = zbus::connection::Builder::address(address.as_str())
-        .unwrap()
         .name("mov.vibec0re.test.Vanishable")
-        .unwrap()
         .build()
         .await
         .unwrap();
@@ -115,11 +113,8 @@ async fn call_times_out_on_slow_peer() {
     let address = guard.address.clone();
 
     let _peer = zbus::connection::Builder::address(address.as_str())
-        .unwrap()
         .name("mov.vibec0re.test.Slowpoke")
-        .unwrap()
         .serve_at("/", Slowpoke)
-        .unwrap()
         .build()
         .await
         .unwrap();
@@ -240,11 +235,8 @@ async fn a_proxy_transport_error_is_settled_even_once_the_deadline_has_passed() 
 
     let (conn, guard) = ephemeral_bus().await;
     let peer = zbus::connection::Builder::address(guard.address.as_str())
-        .unwrap()
         .name("mov.vibec0re.test.Slowpoke")
-        .unwrap()
         .serve_at("/", Slowpoke)
-        .unwrap()
         .build()
         .await
         .unwrap();

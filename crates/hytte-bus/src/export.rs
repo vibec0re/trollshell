@@ -105,10 +105,11 @@ impl ExportBuilder {
                     let path_clone = path.clone();
                     let mounted = shared
                         .with_conn(|conn| async move {
-                            // `at()` → Ok(true) on first mount, Ok(false) if an
-                            // interface is already registered at this path. Both
-                            // are success: a re-mount that finds the iface still
-                            // present from a prior epoch is a no-op.
+                            // `at()` → Ok(None) on first mount, Ok(Some(iface)) if
+                            // an interface is already registered at this path (zbus
+                            // 6 hands the unmounted one back; zbus 5 said `false`).
+                            // Both are success: a re-mount that finds the iface
+                            // still present from a prior epoch is a no-op.
                             let _ = conn
                                 .object_server()
                                 .at(path_clone.as_str(), iface_clone)

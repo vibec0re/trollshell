@@ -730,8 +730,14 @@ enum AgentWake {
     /// so the agent is gone although bluetoothd never changed hands (#1551).
     Register,
     /// `org.bluez` has no owner: bluetoothd exited. Stop trying to register
-    /// until it is back, since a call to `org.bluez` would D-Bus-activate a
-    /// bluetoothd stopped on purpose.
+    /// until it is back: there is nobody to register with. Every
+    /// registration is sent `no_auto_start()` since #1652, so one sent now
+    /// would only be refused by the bus and would start nothing, and a
+    /// registration still retrying on its ramp would wait out its backoff
+    /// for nothing. (Before #1652 the reason was that the call would
+    /// D-Bus-activate a bluetoothd stopped on purpose, which is now true only
+    /// of a call sent without the flag.) The next bluetoothd's
+    /// `NameOwnerChanged` is the [`Self::Register`] that follows.
     Gone,
 }
 

@@ -331,74 +331,12 @@ impl Service for BluetoothService {
         let devices_mutable = handles.devices.clone();
         let path_store = adapter_path_store().clone();
 
-        // The reconnect delay used to be an uncapped flat 2s; #646's second
-        // half moved it onto `retry::RECONNECT_RETRY`, resetting the attempt
-        // count after a `listen` that stayed up at least
-        // `retry::RECONNECT_RESET_AFTER` so a merely-flaky adapter doesn't
-        // ratchet to the 30s ceiling and stay there. #806 moved the counter
-        // itself into `retry::ReconnectBackoff`: the reset/read/advance
-        // ordering it encodes was hand-rolled here (and in three sibling
-        // loops), and hand-rolled wrong — the reset landed a cycle late, so a
-        // run that stayed healthy for hours still reconnected at the ratcheted
-        // delay. All this loop owns now is the clock and the `warn!`.
         spawn_supervised("bluetooth", move || {
             let adapter_mutable = adapter_mutable.clone();
             let devices_mutable = devices_mutable.clone();
             let path_store = path_store.clone();
             async move {
-                let mut backoff = retry::ReconnectBackoff::new();
-                // No watch's snapshot starts bluetoothd, the first one
-                // included (#1652): with nothing owning `org.bluez` it ends
-                // `DaemonExited`, and the wait below picks bluetoothd up
-                // once it starts.
-                loop {
-                    let started = std::time::Instant::now();
-                    let outcome = listen(&adapter_mutable, &devices_mutable, &path_store).await;
-                    let delay = backoff.delay_after_run(started.elapsed());
-                    match outcome {
-                        Ok(ListenEnd::StreamClosed) => {
-                            tracing::warn!(?delay, "bluetooth watcher closed, reconnecting");
-                        }
-                        Ok(ListenEnd::DaemonExited) => {
-                            tracing::info!("bluetooth watcher: waiting for bluetoothd to return");
-                        }
-                        Err(e) => {
-                            tracing::warn!(?delay, error = %e, "bluetooth watcher error, reconnecting");
-                        }
-                    }
-                    // Clear state when the adapter disappears: the device list,
-                    // any in-flight action markers, the active pair prompt, and
-                    // the pending agent reply (so the agent method handler that's
-                    // awaiting it returns Reject instead of hanging forever).
-                    adapter_mutable.set(None);
-                    devices_mutable.set(Vec::new());
-                    let pending_response = shared_state().map(|s| {
-                        s.device_actions.lock_mut().clear();
-                        if s.pair_prompt.lock_ref().is_some() {
-                            s.pair_prompt.set(None);
-                        }
-                        s.pending_response.clone()
-                    });
-                    if let Some(pending) = pending_response {
-                        agent::cancel_in(&pending).await;
-                    }
-                    // Also reset the adapter path store so the next listen()
-                    // call starts fresh.
-                    set_adapter_path_local("").await;
-                    // Back off, then reconnect only to a bluetoothd that is
-                    // running. The next listen() calls org.bluez: sent
-                    // `no_auto_start()` it starts nothing (#1652), but with
-                    // bluetoothd stopped it would only end again, so the
-                    // wait is what keeps that from becoming a poll, and what
-                    // picks up a bluetoothd that starts later. This applies
-                    // to every exit, not only `DaemonExited`: a dying
-                    // bluetoothd can remove its adapter just before it lets
-                    // go of the name. The backoff comes first, so the owner
-                    // `wait_for_bluez` sees is milliseconds old when the
-                    // snapshot goes out (#1651 review); with bluetoothd up,
-                    // that wait is one round trip to the bus.
-                    wait_for_bluez(delay).await;
-                }
+                watch_devices(&adapter_mutable, &devices_mutable, &path_store).await;
             }
         });
 
@@ -414,6 +352,86 @@ impl Service for BluetoothService {
         });
 
         handles
+    }
+}
+
+/// The device watch, for the life of the task: one [`listen`] after another,
+/// with the state cleared after each and a wait for bluetoothd in between.
+/// A function of its own, rather than the supervised task's body, so a
+/// broker test can run the production loop (#1680: `r8` in
+/// `devices::real_bus`).
+///
+/// The reconnect delay used to be an uncapped flat 2s; #646's second half
+/// moved it onto `retry::RECONNECT_RETRY`, resetting the attempt count after
+/// a `listen` that stayed up at least `retry::RECONNECT_RESET_AFTER` so a
+/// merely-flaky adapter doesn't ratchet to the 30s ceiling and stay there.
+/// #806 moved the counter itself into `retry::ReconnectBackoff`: the
+/// reset/read/advance ordering it encodes was hand-rolled here (and in three
+/// sibling loops), and hand-rolled wrong — the reset landed a cycle late, so
+/// a run that stayed healthy for hours still reconnected at the ratcheted
+/// delay. All this loop owns now is the clock and the `warn!`.
+async fn watch_devices(
+    adapter_mutable: &Mutable<Option<Adapter>>,
+    devices_mutable: &Mutable<Vec<Device>>,
+    path_store: &Arc<tokio::sync::RwLock<String>>,
+) {
+    let mut backoff = retry::ReconnectBackoff::new();
+    // No watch's snapshot starts bluetoothd, the first one included
+    // (#1652): with nothing owning `org.bluez` it ends `NotRunning`, and the
+    // wait below picks bluetoothd up once it starts.
+    loop {
+        let started = std::time::Instant::now();
+        let outcome = listen(adapter_mutable, devices_mutable, path_store).await;
+        let delay = backoff.delay_after_run(started.elapsed());
+        match outcome {
+            Ok(ListenEnd::StreamClosed) => {
+                tracing::warn!(?delay, "bluetooth watcher closed, reconnecting");
+            }
+            Ok(ListenEnd::DaemonExited) => {
+                tracing::info!("bluetooth watcher: waiting for bluetoothd to return");
+            }
+            Ok(ListenEnd::NotRunning) => {
+                // Not "to return" (#1680): on a cold start with bluetoothd
+                // stopped this is the first watch, and there is no
+                // bluetoothd it has seen.
+                tracing::info!(
+                    "bluetooth watcher: bluetoothd is not running; waiting for it to start"
+                );
+            }
+            Err(e) => {
+                tracing::warn!(?delay, error = %e, "bluetooth watcher error, reconnecting");
+            }
+        }
+        // Clear state when the adapter disappears: the device list, any
+        // in-flight action markers, the active pair prompt, and the pending
+        // agent reply (so the agent method handler that's awaiting it
+        // returns Reject instead of hanging forever).
+        adapter_mutable.set(None);
+        devices_mutable.set(Vec::new());
+        let pending_response = shared_state().map(|s| {
+            s.device_actions.lock_mut().clear();
+            if s.pair_prompt.lock_ref().is_some() {
+                s.pair_prompt.set(None);
+            }
+            s.pending_response.clone()
+        });
+        if let Some(pending) = pending_response {
+            agent::cancel_in(&pending).await;
+        }
+        // Also reset the adapter path store so the next listen() call starts
+        // fresh.
+        set_adapter_path_local("").await;
+        // Back off, then reconnect only to a bluetoothd that is running. The
+        // next listen() calls org.bluez: sent `no_auto_start()` it starts
+        // nothing (#1652), but with bluetoothd stopped it would only end
+        // again, so the wait is what keeps that from becoming a poll, and
+        // what picks up a bluetoothd that starts later. This applies to every
+        // exit, not only `DaemonExited` and `NotRunning`: a dying bluetoothd
+        // can remove its adapter just before it lets go of the name. The
+        // backoff comes first, so the owner `wait_for_bluez` sees is
+        // milliseconds old when the snapshot goes out (#1651 review); with
+        // bluetoothd up, that wait is one round trip to the bus.
+        wait_for_bluez(delay).await;
     }
 }
 

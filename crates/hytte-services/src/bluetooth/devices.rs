@@ -214,7 +214,7 @@ fn devices_from_managed(managed: &ManagedObjects, adapter_path: &str) -> HashMap
 /// until bluetoothd exits or a stream or read fails.
 ///
 /// A snapshot that the bus refuses for want of an owner ends the watch as
-/// [`ListenEnd::DaemonExited`], and nothing has been published: bluetoothd
+/// [`ListenEnd::NotRunning`], and nothing has been published: bluetoothd
 /// is not running, either since before the shell's first watch (#1652) or
 /// since it left after [`wait_for_bluez`] saw it (#1651 review). The
 /// supervised loop waits for its owner then, as for any other exit.
@@ -258,7 +258,7 @@ pub(super) async fn listen(
         Ok(managed) => managed,
         Err(e) if bus_found_no_owner(&e) => {
             tracing::debug!(error = %e, "bluetooth: bluetoothd is not running for the snapshot");
-            return Ok(ListenEnd::DaemonExited);
+            return Ok(ListenEnd::NotRunning);
         }
         Err(e) => return Err(anyhow::anyhow!("GetManagedObjects: {e}")),
     };
@@ -327,9 +327,17 @@ fn bluez_owner_change(body: &zbus::Message) -> Option<OwnerChange> {
 pub(super) enum ListenEnd {
     /// A signal stream ended. Reconnect on the usual backoff.
     StreamClosed,
-    /// bluetoothd exited: `org.bluez` lost its owner. Clear the snapshot, then
-    /// [`wait_for_bluez`] before reconnecting.
+    /// bluetoothd exited: `org.bluez` lost its owner while the watch ran.
+    /// Clear the snapshot, then [`wait_for_bluez`] before reconnecting.
     DaemonExited,
+    /// bluetoothd was not running for the snapshot: the bus refused it for
+    /// want of an owner, and the watch published nothing. [`wait_for_bluez`]
+    /// before reconnecting, as for [`Self::DaemonExited`]. Kept apart from
+    /// that one for what the supervised loop says (#1680): on a cold start
+    /// with bluetoothd stopped this is the first watch's end, about a
+    /// bluetoothd this shell has never seen, so "waiting for bluetoothd to
+    /// return" was not true of it.
+    NotRunning,
 }
 
 /// A subscription to the bus's `NameOwnerChanged`, every name. Filtered in

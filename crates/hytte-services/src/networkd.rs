@@ -35,15 +35,50 @@
 //! is. It means the bus hiccuped in the microseconds since. That failure is
 //! therefore retried, unboundedly and audibly, rather than ending the task:
 //! see `STARTUP_REFRESH_RETRY`.
+//!
+//! # A networkd that starts after the shell (issue #1680)
+//!
+//! The probe is made once, at start-up, and since #1652 it never starts a
+//! networkd that is not running. So a networkd that is stopped when the
+//! shell starts, or caught in its own restart gap (a `nixos-rebuild switch`
+//! at login), leaves the session on `NetworkManager` or on no source at all.
+//! While the backend is one of those two, the service therefore watches
+//! `NameOwnerChanged` for `org.freedesktop.network1` and reads networkd's
+//! links again whenever that name gains an owner, and after a hole in the
+//! subscription (`until_networkd_takes_over`). Every read is sent
+//! `no_auto_start()`, so the watch starts nothing.
+//!
+//! **When it switches.** It switches when that reading passes the start-up
+//! probe's own test for the backend it would replace. From
+//! `NetworkManager` that test is the conservative one: networkd must answer
+//! with at least one link. A networkd that answers with none, fails to
+//! answer, or is gone again leaves a working `NetworkManager` source alone.
+//! From no source at all any answer from networkd will do, since the
+//! start-up probe picks networkd then too when `NetworkManager` is absent,
+//! and the session has no reading to lose.
+//!
+//! **What a switch publishes.** The `NetworkManager` watcher is stopped
+//! first: it is dropped, mid-call or not, before networkd's reading is
+//! published, so none of its writes can land after the switch. Then the
+//! networkd reading that decided the switch replaces the link list, the
+//! primary link and the [`LinkSource`] at once, with nothing awaited in
+//! between, in the order every refresh writes them. So the panel never
+//! sees an empty list, never sees the list of one source labelled with the
+//! other's name for longer than those three writes take, and never sees a
+//! list that mixes both. From then on the service runs networkd's own
+//! `listen` loop, as if the probe had picked networkd. The switch is one
+//! way: a networkd that stops later is handled as that loop always handled
+//! it (the links kept, marked unanswered), not by going back.
 
 use anyhow::{Context, Result};
 use futures_signals::signal::{Mutable, Signal};
-use futures_util::StreamExt;
-use hytte_bus::{BusKind, call, signals};
-use hytte_reactive::{Service, registry, shared, spawn_supervised_bounded};
+use futures_util::{Stream, StreamExt};
+use hytte_bus::{BusKind, SignalItem, call, signals};
+use hytte_reactive::{Service, registry, shared, spawn_supervised};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
+use crate::handshake::{Handshake, subscribe_then_snapshot};
 use crate::retry;
 use crate::wifi_backend::BackendChoice;
 
@@ -166,7 +201,9 @@ pub enum LinkSource {
     /// spirit of [`crate::wifi_backend::BackendChoice::None`] and
     /// [`crate::geoclue::LocationState::Unavailable`] — though note it is a fact
     /// about the *managers*, not about the kernel's interfaces, which may well
-    /// be up and routing.
+    /// be up and routing. It is a fact about the start-up probe's moment: a
+    /// systemd-networkd that starts later replaces it with
+    /// [`Self::Networkd`] (#1680).
     Unavailable,
 }
 
@@ -208,7 +245,9 @@ impl Default for NetworkdHandles {
 ///
 /// Probed once at startup. systemd-networkd is preferred when it is actually
 /// managing links (its `ListLinks` returns a non-empty list); otherwise, if
-/// `NetworkManager` is present, NM provides the list (issue #80).
+/// `NetworkManager` is present, NM provides the list (issue #80). A
+/// `NetworkManager` or `None` verdict is revisited when networkd starts later
+/// (#1680, [`until_networkd_takes_over`]); a `Networkd` one never is.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum LinkBackend {
     /// systemd-networkd (`org.freedesktop.network1`) is the active manager.
@@ -216,7 +255,7 @@ pub(crate) enum LinkBackend {
     /// `NetworkManager` (`org.freedesktop.NetworkManager`) sources the links.
     NetworkManager,
     /// Neither is usable; the link list stays empty (panel shows nothing, as
-    /// it does today).
+    /// it does today) until systemd-networkd starts (#1680).
     None,
 }
 
@@ -262,9 +301,10 @@ async fn probe_link_backend() -> LinkBackend {
     // started by the probe: an error like any other, so it takes the same
     // `Err` arm a networkd that is not enabled always took. With no
     // NetworkManager either, the verdict is then `LinkBackend::None`, as for
-    // a networkd that is not enabled, and the probe is not made again: a
-    // networkd started after the shell is picked up on the shell's next
-    // start, not before.
+    // a networkd that is not enabled. The probe is not made again, but a
+    // networkd that starts after it is still picked up: the service watches
+    // for its owner on either of those verdicts (#1680,
+    // `until_networkd_takes_over`).
     let networkd_has_links = match read_networkd_links().await {
         Ok(links) if !links.is_empty() => return LinkBackend::Networkd,
         Ok(_) => {
@@ -457,119 +497,335 @@ impl Service for NetworkdService {
             primary: handles.primary.clone(),
         });
 
-        // Bounded (#1174): this body returns by design on a host with no link
-        // backend at all — the `LinkBackend::None` arm below publishes
-        // `LinkSource::Unavailable`, says so at `info!`, and falls off the end,
-        // which is the documented steady state rather than a loop that fell
-        // out from under itself. Its two other arms never return: the
-        // NetworkManager watcher and the networkd reconnect loop are both
-        // infinite, and `seed_links`' `return` is unreachable under
-        // `STARTUP_REFRESH_RETRY` (`max_attempts: None`, so `Step::GiveUp` —
-        // the only verdict that makes it answer `false` — cannot be reached).
-        spawn_supervised_bounded("networkd", move || {
-            let links_writer = links_writer.clone();
-            let primary_writer = primary_writer.clone();
-            let source_writer = source_writer.clone();
-            async move {
-                let backend = probe_link_backend().await;
-                // Publish what the verdict alone establishes — for the two named
-                // backends that is nothing at all, since one of them is an
-                // optimistic fallback. See `LinkBackend::initial_source`.
-                source_writer.set_neq(backend.initial_source());
-                match backend {
-                    LinkBackend::NetworkManager => {
-                        tracing::info!(
-                            "networkd: sourcing link list from NetworkManager (networkd not managing)"
-                        );
-                        crate::networkd_nm::run_nm_links_watcher(
-                            links_writer,
-                            primary_writer,
-                            source_writer,
-                        )
-                        .await;
-                    }
-                    LinkBackend::Networkd => {
-                        // Seed the list, retrying until networkd answers. A failure
-                        // here is NOT evidence that networkd is absent: this arm is
-                        // reached only after `probe_link_backend` established that
-                        // networkd IS the backend, so a refresh failing microseconds
-                        // later is transient by construction — networkd restarting, a
-                        // D-Bus hiccup, `ServiceUnknown` mid `systemctl restart
-                        // systemd-networkd`. The genuinely-absent case is
-                        // `LinkBackend::None`, handled below.
-                        //
-                        // This used to `return` on the first failure, which latched
-                        // `LinkSource::Unknown` — "no link manager has answered yet" —
-                        // for the rest of the process lifetime, curable only by
-                        // restarting the shell (#621). See `STARTUP_REFRESH_RETRY` for
-                        // why the retry is unbounded and why it stays audible.
-                        if !seed_links(
-                            STARTUP_REFRESH_RETRY,
-                            &links_writer,
-                            &primary_writer,
-                            &source_writer,
-                        )
-                        .await
-                        {
-                            return;
-                        }
-                        // The 2s retry below is untouched, but not for the reason
-                        // this comment used to give (#665): it does *not* only
-                        // cover a `listen` that had been established and dropped.
-                        // `listen` opens with its own initial `refresh`, so this
-                        // loop also covers a `listen` that was never established
-                        // — i.e. a networkd that died between the seed above and
-                        // the subscription below.
-                        //
-                        // That is still a milder failure than #621: the seed has
-                        // already published `LinkSource::Networkd`, so a later
-                        // death leaves the link list *stale*, not indeterminate,
-                        // and it self-heals when networkd returns. The
-                        // observability gap is real though — a post-seed recovery
-                        // shows up as this loop's `warn!` going quiet, **not** as
-                        // a `startup refresh RECOVERED` line, so grepping for
-                        // that line will not evidence a real self-heal. This
-                        // used to be an uncapped flat 2s cadence; #646's second
-                        // half moved it onto `retry::RECONNECT_RETRY`, resetting
-                        // the attempt count after a `listen` that stayed up at
-                        // least `retry::RECONNECT_RESET_AFTER` so a merely-flaky
-                        // networkd doesn't ratchet to the 30s ceiling and stay
-                        // there. #806 moved the counter itself into
-                        // `retry::ReconnectBackoff`: the reset/read/advance
-                        // ordering it encodes was hand-rolled here (and in three
-                        // sibling loops), and hand-rolled wrong — the reset
-                        // landed a cycle late, so a run that stayed healthy for
-                        // hours still reconnected at the ratcheted delay. All
-                        // this loop owns now is the clock and the `warn!`.
-                        let mut backoff = retry::ReconnectBackoff::new();
-                        loop {
-                            let started = std::time::Instant::now();
-                            let outcome =
-                                listen(&links_writer, &primary_writer, &source_writer).await;
-                            let delay = backoff.delay_after_run(started.elapsed());
-                            match outcome {
-                                Ok(()) => {
-                                    tracing::warn!(?delay, "networkd stream ended, reconnecting");
-                                }
-                                Err(e) => {
-                                    tracing::warn!(?delay, error = ?e, "networkd error, reconnecting");
-                                }
-                            }
-                            tokio::time::sleep(delay).await;
-                        }
-                    }
-                    LinkBackend::None => {
-                        // A positive finding, already published above as
-                        // `LinkSource::Unavailable`: consumers can say "no link
-                        // manager" instead of rendering the empty list as "Offline".
-                        tracing::info!("networkd: no link backend available; service inert");
-                    }
-                }
-            }
+        // Plain `spawn_supervised` since #1680: no arm returns any more. The
+        // `LinkBackend::None` arm used to fall off the end, and was spawned
+        // bounded (#1174) for that; it now waits for a networkd that starts
+        // later. The one `return` left, `seed_links` answering `false`, is
+        // unreachable under `STARTUP_REFRESH_RETRY` (`max_attempts: None`, so
+        // `Step::GiveUp` cannot be reached), and if it ever were reached it
+        // should be the `warn!` an unbounded spawn gives it.
+        spawn_supervised("networkd", move || {
+            run(
+                links_writer.clone(),
+                primary_writer.clone(),
+                source_writer.clone(),
+            )
         });
 
         handles
     }
+}
+
+/// The service's task: probe, source the links from the backend the probe
+/// picked, and switch to networkd if it starts later (#1680).
+async fn run(
+    links_out: Mutable<Vec<Link>>,
+    primary_out: Mutable<Option<Link>>,
+    source_out: Mutable<LinkSource>,
+) {
+    let backend = probe_link_backend().await;
+    // Publish what the verdict alone establishes — for the two named
+    // backends that is nothing at all, since one of them is an optimistic
+    // fallback. See `LinkBackend::initial_source`.
+    source_out.set_neq(backend.initial_source());
+    match backend {
+        LinkBackend::Networkd => {
+            // Seed the list, retrying until networkd answers. A failure here
+            // is NOT evidence that networkd is absent: this arm is reached
+            // only after `probe_link_backend` established that networkd IS
+            // the backend, so a refresh failing microseconds later is
+            // transient by construction — networkd restarting, a D-Bus
+            // hiccup, `ServiceUnknown` mid `systemctl restart
+            // systemd-networkd`. The genuinely-absent case is
+            // `LinkBackend::None`, handled below.
+            //
+            // This used to `return` on the first failure, which latched
+            // `LinkSource::Unknown` — "no link manager has answered yet" —
+            // for the rest of the process lifetime, curable only by
+            // restarting the shell (#621). See `STARTUP_REFRESH_RETRY` for
+            // why the retry is unbounded and why it stays audible.
+            if !seed_links(STARTUP_REFRESH_RETRY, &links_out, &primary_out, &source_out).await {
+                return;
+            }
+        }
+        LinkBackend::NetworkManager => {
+            tracing::info!(
+                "networkd: sourcing link list from NetworkManager (networkd not managing); \
+                 switching to systemd-networkd if it starts with links"
+            );
+            let links = until_networkd_takes_over(
+                LinkBackend::NetworkManager,
+                crate::networkd_nm::run_nm_links_watcher(
+                    links_out.clone(),
+                    primary_out.clone(),
+                    source_out.clone(),
+                ),
+            )
+            .await;
+            take_over(
+                LinkBackend::NetworkManager,
+                links,
+                &links_out,
+                &primary_out,
+                &source_out,
+            );
+        }
+        LinkBackend::None => {
+            // A positive finding, already published above as
+            // `LinkSource::Unavailable`: consumers can say "no link manager"
+            // instead of rendering the empty list as "Offline".
+            tracing::info!(
+                "networkd: no link backend available; waiting for systemd-networkd to start"
+            );
+            let links = until_networkd_takes_over(LinkBackend::None, std::future::pending()).await;
+            take_over(
+                LinkBackend::None,
+                links,
+                &links_out,
+                &primary_out,
+                &source_out,
+            );
+        }
+    }
+    listen_forever(&links_out, &primary_out, &source_out).await;
+}
+
+/// networkd's `listen`, reconnected for the life of the task.
+///
+/// The 2s retry below is untouched, but not for the reason this comment used
+/// to give (#665): it does *not* only cover a `listen` that had been
+/// established and dropped. `listen` opens with its own initial `refresh`,
+/// so this loop also covers a `listen` that was never established — i.e. a
+/// networkd that died between the seed (or the switch, #1680) and the
+/// subscription.
+///
+/// That is still a milder failure than #621: the seed has already published
+/// `LinkSource::Networkd`, so a later death leaves the link list *stale*, not
+/// indeterminate, and it self-heals when networkd returns. The observability
+/// gap is real though — a post-seed recovery shows up as this loop's `warn!`
+/// going quiet, **not** as a `startup refresh RECOVERED` line, so grepping
+/// for that line will not evidence a real self-heal. This used to be an
+/// uncapped flat 2s cadence; #646's second half moved it onto
+/// `retry::RECONNECT_RETRY`, resetting the attempt count after a `listen`
+/// that stayed up at least `retry::RECONNECT_RESET_AFTER` so a merely-flaky
+/// networkd doesn't ratchet to the 30s ceiling and stay there. #806 moved the
+/// counter itself into `retry::ReconnectBackoff`: the reset/read/advance
+/// ordering it encodes was hand-rolled here (and in three sibling loops), and
+/// hand-rolled wrong — the reset landed a cycle late, so a run that stayed
+/// healthy for hours still reconnected at the ratcheted delay. All this loop
+/// owns now is the clock and the `warn!`.
+async fn listen_forever(
+    links_out: &Mutable<Vec<Link>>,
+    primary_out: &Mutable<Option<Link>>,
+    source_out: &Mutable<LinkSource>,
+) {
+    let mut backoff = retry::ReconnectBackoff::new();
+    loop {
+        let started = std::time::Instant::now();
+        let outcome = listen(links_out, primary_out, source_out).await;
+        let delay = backoff.delay_after_run(started.elapsed());
+        match outcome {
+            Ok(()) => {
+                tracing::warn!(?delay, "networkd stream ended, reconnecting");
+            }
+            Err(e) => {
+                tracing::warn!(?delay, error = ?e, "networkd error, reconnecting");
+            }
+        }
+        tokio::time::sleep(delay).await;
+    }
+}
+
+// ── A networkd that starts after the shell (#1680) ───────────────────────────
+
+/// How often [`until_networkd_takes_over`] reads networkd's links again
+/// without having been woken, after a read that failed for a reason other
+/// than networkd not running. `bluetooth`'s `BLUEZ_RECHECK` and `wifi`'s
+/// `IWD_RECHECK` are the same number for their owner waits.
+const NETWORKD_RECHECK: Duration = Duration::from_secs(10);
+
+/// Run `source` until systemd-networkd is running with a reading that makes
+/// it the link source in place of `from` ([`takes_over`]), and return that
+/// reading. See the module doc's "A networkd that starts after the shell".
+///
+/// `source` is what publishes the links meanwhile: the `NetworkManager`
+/// watcher, or nothing (`pending`) when `from` is [`LinkBackend::None`]. It
+/// is polled beside the watch for networkd, not paused while networkd is
+/// read: a call of its own left in flight and unpolled while this task
+/// awaits another call on the same bus could deadlock the task (#1657). It is
+/// dropped when this returns, before the caller publishes networkd's reading,
+/// so no write of its own can follow that reading.
+async fn until_networkd_takes_over(
+    from: LinkBackend,
+    source: impl Future<Output = ()>,
+) -> Vec<Link> {
+    let takeover = takeover_reading(
+        from,
+        || {
+            let sub = name_owner_changed();
+            let items = sub.items();
+            (sub, items)
+        },
+        read_networkd_links,
+        NETWORKD_RECHECK,
+    );
+    let mut source = std::pin::pin!(source);
+    let mut takeover = std::pin::pin!(takeover);
+    let mut source_running = true;
+    loop {
+        tokio::select! {
+            links = &mut takeover => return links,
+            () = &mut source, if source_running => {
+                // The `NetworkManager` watcher runs forever; this is a
+                // backstop, not a path.
+                source_running = false;
+                tracing::warn!(
+                    ?from,
+                    "networkd: the link source returned; still watching for systemd-networkd"
+                );
+            }
+        }
+    }
+}
+
+/// [`until_networkd_takes_over`]'s watch for networkd, with the subscription,
+/// the read and the re-check interval injected, so a test can record the
+/// order and drive it without a bus under paused time.
+///
+/// Subscribes (`subscribe`, which takes the receiver too), waits for the bus
+/// to have the match rule, then reads (`read`), in that order
+/// ([`subscribe_then_snapshot`], #1551). That first read covers a networkd
+/// that started between the start-up probe and the rule. After a reading
+/// that does not take over, it waits for the next sign that networkd may
+/// have started ([`next_networkd_owner`]: its name gaining an owner, or a
+/// marker) and reads again. After a read that failed for any reason but
+/// networkd not running it also reads again after `recheck`: networkd may be
+/// there and have failed to answer, and no owner change is coming then.
+async fn takeover_reading<H, S, R, F>(
+    from: LinkBackend,
+    subscribe: impl FnOnce() -> (H, S),
+    read: R,
+    recheck: Duration,
+) -> Vec<Link>
+where
+    H: Handshake,
+    S: Stream<Item = SignalItem> + Unpin,
+    R: Fn() -> F,
+    F: Future<Output = Result<Vec<Link>>>,
+{
+    // The handle has to outlive the loop: its stream ends when the last
+    // handle goes.
+    let ((_owner_sub, mut items), mut reading) = subscribe_then_snapshot(subscribe, &read).await;
+    loop {
+        let paced = match reading {
+            Ok(links) if takes_over(from, &links) => return links,
+            Ok(links) => {
+                tracing::debug!(
+                    ?from,
+                    links = links.len(),
+                    "networkd answers with no links; keeping the link source"
+                );
+                false
+            }
+            Err(e) if networkd_not_running(&e) => {
+                tracing::debug!(?from, error = ?e, "networkd is not running");
+                false
+            }
+            Err(e) => {
+                tracing::debug!(
+                    ?from,
+                    error = ?e,
+                    "networkd did not answer; reading it again"
+                );
+                true
+            }
+        };
+        if paced {
+            let _ = tokio::time::timeout(recheck, next_networkd_owner(&mut items)).await;
+        } else {
+            next_networkd_owner(&mut items).await;
+        }
+        reading = read().await;
+    }
+}
+
+/// Whether a reading networkd answered makes it the link source in place of
+/// `from` (#1680): the start-up probe's own test for that verdict.
+///
+/// - From [`LinkBackend::NetworkManager`], networkd must have links. That is
+///   the probe's first arm, and the conservative test: `NetworkManager` is
+///   answering, and a networkd with nothing to show is not worth switching a
+///   working source for. A networkd that is installed and idle on a
+///   `NetworkManager` box answers with no links (or with the kernel's links,
+///   which is the case the probe resolves the same way at start-up).
+/// - From [`LinkBackend::None`], any answer: there is no `NetworkManager`,
+///   and the probe picks networkd then even with no links, so that its
+///   `listen` loop picks the links up as they enrol. The session has no
+///   reading to lose.
+/// - From [`LinkBackend::Networkd`] there is nothing to take over.
+fn takes_over(from: LinkBackend, links: &[Link]) -> bool {
+    match from {
+        LinkBackend::NetworkManager => !links.is_empty(),
+        LinkBackend::None => true,
+        LinkBackend::Networkd => false,
+    }
+}
+
+/// Switch the link source to networkd with the reading that decided it
+/// (#1680). The caller has already stopped the old source.
+fn take_over(
+    from: LinkBackend,
+    links: Vec<Link>,
+    links_out: &Mutable<Vec<Link>>,
+    primary_out: &Mutable<Option<Link>>,
+    source_out: &Mutable<LinkSource>,
+) {
+    tracing::info!(
+        ?from,
+        links = links.len(),
+        "networkd: systemd-networkd is running; sourcing the link list from it from now on"
+    );
+    publish(links, links_out, primary_out, source_out);
+}
+
+/// The bus's `NameOwnerChanged`, every name, filtered in code by
+/// [`networkd_owner_appeared`]. `bluetooth` and `wifi` watch their daemons
+/// the same way.
+fn name_owner_changed() -> hytte_bus::SignalSubscription {
+    signals(BusKind::System, "org.freedesktop.DBus")
+        .at_path("/org/freedesktop/DBus")
+        .iface("org.freedesktop.DBus")
+        .signal("NameOwnerChanged")
+        .start()
+}
+
+/// Whether one `NameOwnerChanged` body says `org.freedesktop.network1` has a
+/// new owner. `false` for any other name, for the name losing its owner, and
+/// for a body that does not parse.
+fn networkd_owner_appeared(body: &zbus::Message) -> bool {
+    body.body()
+        .deserialize::<(String, String, String)>()
+        .is_ok_and(|(name, _old, new)| name == NETWORKD_NAME && !new.is_empty())
+}
+
+/// Resolve on the next sign that networkd may have started: its name gaining
+/// an owner, or a marker, since an owner change may hide behind it. A stream
+/// that ends never resolves, so nothing spins on it.
+async fn next_networkd_owner<S>(items: &mut S)
+where
+    S: Stream<Item = SignalItem> + Unpin,
+{
+    while let Some(item) = items.next().await {
+        match item {
+            SignalItem::Event(evt) => {
+                if networkd_owner_appeared(&evt.body) {
+                    return;
+                }
+            }
+            SignalItem::Resubscribed | SignalItem::Lagged { .. } => return,
+        }
+    }
+    std::future::pending::<()>().await;
 }
 
 async fn listen(
@@ -635,6 +891,20 @@ async fn refresh(
             return Err(e);
         }
     };
+    publish(links, links_out, primary_out, source_out);
+    Ok(())
+}
+
+/// Publish one reading networkd answered: the links, the primary link picked
+/// from them, and [`LinkSource::Networkd`], in that order and with nothing
+/// awaited in between. [`refresh`] and the switch from another source
+/// ([`take_over`], #1680) both publish through here.
+fn publish(
+    links: Vec<Link>,
+    links_out: &Mutable<Vec<Link>>,
+    primary_out: &Mutable<Option<Link>>,
+    source_out: &Mutable<LinkSource>,
+) {
     let primary = links
         .iter()
         .max_by_key(|l| l.operational.priority())
@@ -644,7 +914,6 @@ async fn refresh(
     links_out.set(links);
     primary_out.set(primary);
     source_out.set_neq(LinkSource::Networkd);
-    Ok(())
 }
 
 /// Read the link list from systemd-networkd's `ListLinks` + per-link
@@ -669,8 +938,12 @@ async fn refresh(
 ///
 /// That answer to a `Describe` or an `OperationalState` read is an error
 /// for the whole read, not a link without addresses or state: networkd left
-/// after answering `ListLinks`, and a list of every link address-less and
-/// `Missing` is not what it had.
+/// after answering `ListLinks`, and a list of every link address-less and in
+/// state [`OperationalState::Unknown`] (what an unread state parses to) is
+/// not what it had. So is the bus's `NoReply` to either call (#1680,
+/// [`ends_the_read`]): networkd left while that call was in flight. Any
+/// other error there is about that one link and costs only its addresses or
+/// its state, as before.
 async fn read_networkd_links() -> Result<Vec<Link>> {
     // ListLinks returns array of (idx: i32, name: String, path: ObjectPath).
     let list: Vec<(i32, String, zbus::OwnedObjectPath)> = call(BusKind::System, NETWORKD_NAME)
@@ -697,7 +970,7 @@ async fn read_networkd_links() -> Result<Vec<Link>> {
             .await
         {
             Ok(json) => json,
-            Err(e) if is_no_owner(&e) => return Err(e).context("Describe"),
+            Err(e) if ends_the_read(&e) => return Err(e).context("Describe"),
             Err(e) => {
                 tracing::warn!(error = ?e, link = %name, "networkd Describe failed; treating link as address-less");
                 String::new()
@@ -716,7 +989,7 @@ async fn read_networkd_links() -> Result<Vec<Link>> {
             .await
         {
             Ok(v) => String::try_from(v).unwrap_or_default(),
-            Err(e) if is_no_owner(&e) => return Err(e).context("Get OperationalState"),
+            Err(e) if ends_the_read(&e) => return Err(e).context("Get OperationalState"),
             Err(_) => String::new(),
         };
 
@@ -753,6 +1026,39 @@ fn is_no_owner(e: &hytte_bus::BusError) -> bool {
                     | "org.freedesktop.DBus.Error.ServiceUnknown"
             )
     )
+}
+
+/// Does this answer to one link's call (`Describe`, the state read) end the
+/// whole of [`read_networkd_links`], rather than cost that link its addresses
+/// or its state? Only when it says nothing about the link:
+///
+/// - the bus's no-owner answer ([`is_no_owner`], #1652): networkd left after
+///   answering `ListLinks`;
+/// - `org.freedesktop.DBus.Error.NoReply` (#1680): the bus's answer to a
+///   call whose recipient disconnected before replying ("Message recipient
+///   disconnected from message bus without replying", measured on
+///   `dbus-daemon` 1.16.4 against a networkd that exits mid-call). The
+///   no-owner answer covers only the calls sent after networkd left; this is
+///   the one that was in flight when it did. Read link by link, it published
+///   that link in state [`OperationalState::Unknown`], labelled
+///   [`LinkSource::Networkd`], until the next poll.
+///
+/// `NoReply` ends the read but is **not** networkd not running
+/// ([`networkd_not_running`] stays the no-owner answer alone). Its name does
+/// not say why the reply did not come: `dbus-daemon` answers it as well when
+/// a reply timeout it is configured with (`reply_timeout`) runs out on a
+/// networkd that is still there. So a refresh it ends is logged as the
+/// failure it is ([`log_refresh`]), and the next poll's `ListLinks` says
+/// whether networkd is gone. `hytte-bus`'s own deadline is
+/// [`hytte_bus::BusError::Timeout`], which this does not match: a link whose
+/// call ran out of time is still read as before.
+fn ends_the_read(e: &hytte_bus::BusError) -> bool {
+    is_no_owner(e)
+        || matches!(
+            e,
+            hytte_bus::BusError::Permanent { dbus_name: Some(name), .. }
+                if name == "org.freedesktop.DBus.Error.NoReply"
+        )
 }
 
 /// Did [`read_networkd_links`] fail because networkd is not running
@@ -1202,6 +1508,361 @@ mod tests {
         });
         assert!(!networkd_not_running(&in_reason_only));
         assert!(!networkd_not_running(&anyhow::anyhow!("ListLinks")));
+    }
+
+    // --- the per-link calls that end the read (#1680) ---
+
+    /// The bus's no-owner answer and its `NoReply` end the whole read; any
+    /// other answer to a per-link call costs that link only, and so does
+    /// `hytte-bus`'s own deadline. `NoReply` is not networkd not running:
+    /// that stays the no-owner answer alone.
+    ///
+    /// **Falsification:** drop the `NoReply` arm of `ends_the_read` and its
+    /// row fails; match any `org.freedesktop.DBus.Error.*` and the
+    /// `UnknownObject` row does; let `networkd_not_running` accept `NoReply`
+    /// and the last assertion does.
+    #[test]
+    fn only_no_owner_and_no_reply_end_the_read() {
+        for name in [
+            "org.freedesktop.DBus.Error.NameHasNoOwner",
+            "org.freedesktop.DBus.Error.ServiceUnknown",
+            "org.freedesktop.DBus.Error.NoReply",
+        ] {
+            assert!(ends_the_read(&refused(name)), "{name}");
+        }
+        for name in [
+            "org.freedesktop.DBus.Error.UnknownObject",
+            "org.freedesktop.DBus.Error.AccessDenied",
+            "org.freedesktop.DBus.Error.Timeout",
+        ] {
+            assert!(!ends_the_read(&refused(name)), "{name}");
+        }
+        assert!(!ends_the_read(&hytte_bus::BusError::Timeout {
+            reason: "call timeout".to_owned(),
+        }));
+        let no_reply = Err::<(), _>(refused("org.freedesktop.DBus.Error.NoReply"))
+            .context("Get OperationalState")
+            .unwrap_err();
+        assert!(
+            !networkd_not_running(&no_reply),
+            "NoReply must not read as networkd not running"
+        );
+    }
+
+    // --- what a refresh logs (#1652, #1680 item 4) ---
+
+    /// The refresh loop says networkd not running once, at `info!`, and its
+    /// return once; every other failure is a `warn!` each time. The rule the
+    /// #1679 review found nothing pinned: sending every failure down the
+    /// not-running arm kept all 452 networkd, bluetooth and wifi tests green.
+    ///
+    /// **Falsification:** send every `Err` down the not-running arm of
+    /// `log_refresh` and the real failures log no `warn!`; log the not-running
+    /// arm at `warn!` and the refused rows do; drop the latch (log it every
+    /// time at `info!`) and the `info!` count is wrong.
+    #[test]
+    fn a_real_refresh_failure_warns_and_networkd_not_running_does_not() {
+        let failed = "networkd periodic refresh failed";
+        let not_running = || {
+            Err::<(), _>(refused("org.freedesktop.DBus.Error.NameHasNoOwner")).context("ListLinks")
+        };
+        let real = [
+            Err::<(), _>(refused("org.freedesktop.DBus.Error.AccessDenied")).context("ListLinks"),
+            Err::<(), _>(refused("org.freedesktop.DBus.Error.NoReply"))
+                .context("Get OperationalState"),
+            Err(anyhow::anyhow!("networkd answered something else")),
+        ];
+        let (captured, _guard) = hytte_config::test_support::capture();
+        let mut latch = retry::FailureLatch::new();
+
+        log_refresh(&not_running(), &mut latch, failed);
+        log_refresh(&not_running(), &mut latch, failed);
+        assert!(
+            captured.warnings().is_empty(),
+            "networkd not running warned: {:?}",
+            captured.warnings()
+        );
+        for outcome in &real {
+            log_refresh(outcome, &mut latch, failed);
+        }
+        assert_eq!(
+            captured.warnings(),
+            vec![failed; real.len()],
+            "every real failure warns, each time"
+        );
+        log_refresh(&Ok(()), &mut latch, failed);
+
+        let infos = captured.messages_at(tracing::Level::INFO);
+        assert_eq!(
+            infos.iter().filter(|m| m.contains("not running")).count(),
+            1,
+            "networkd not running is said once: {infos:?}"
+        );
+        assert_eq!(
+            infos.iter().filter(|m| m.contains("answers again")).count(),
+            1,
+            "its end is said once: {infos:?}"
+        );
+    }
+
+    // --- a networkd that starts after the shell (#1680) ---
+
+    fn link(name: &str) -> Link {
+        Link {
+            name: name.to_owned(),
+            operational: OperationalState::Routable,
+            ..Link::default()
+        }
+    }
+
+    fn names(links: &[Link]) -> Vec<String> {
+        links.iter().map(|l| l.name.clone()).collect()
+    }
+
+    fn noc_item(name: &str, old: &str, new: &str) -> SignalItem {
+        let body = zbus::Message::signal(
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "NameOwnerChanged",
+        )
+        .build(&(name, old, new))
+        .expect("build NameOwnerChanged");
+        SignalItem::Event(hytte_bus::SignalEvent {
+            body,
+            sender: None,
+            timestamp: std::time::SystemTime::now(),
+        })
+    }
+
+    fn not_running() -> Result<Vec<Link>> {
+        Err::<Vec<Link>, _>(refused("org.freedesktop.DBus.Error.NameHasNoOwner"))
+            .context("ListLinks")
+    }
+
+    /// A subscription whose handshake is not ready until polled twice, so a
+    /// wait that is created but not awaited to the end is caught. It logs
+    /// into the same record as the reads.
+    struct Recording<'a>(&'a std::cell::RefCell<Vec<String>>);
+
+    impl Handshake for Recording<'_> {
+        fn subscribed(&self) -> impl Future<Output = ()> {
+            let log = self.0;
+            async move {
+                tokio::task::yield_now().await;
+                log.borrow_mut().push("rule installed".to_owned());
+            }
+        }
+    }
+
+    /// Run [`takeover_reading`] from `from` over `items` and the scripted
+    /// `reads`, recording the subscription, each item the watch takes off the
+    /// stream (by the name it is about) and each read. Returns the reading it
+    /// took over with and the record, or `None` if it did not end within
+    /// `budget` (paused time).
+    async fn drive_takeover(
+        from: LinkBackend,
+        items: Vec<SignalItem>,
+        reads: Vec<Result<Vec<Link>>>,
+        budget: Duration,
+    ) -> (Option<Vec<String>>, Vec<String>) {
+        let log = std::cell::RefCell::new(Vec::new());
+        let reads = std::cell::RefCell::new(std::collections::VecDeque::from(reads));
+        let items = futures_util::stream::iter(items)
+            .chain(futures_util::stream::pending())
+            .inspect(|item| {
+                log.borrow_mut().push(match item {
+                    SignalItem::Event(evt) => {
+                        let (name, _, new) = evt
+                            .body
+                            .body()
+                            .deserialize::<(String, String, String)>()
+                            .expect("a NameOwnerChanged body");
+                        format!("{name} {}", if new.is_empty() { "lost" } else { "owned" })
+                    }
+                    SignalItem::Resubscribed | SignalItem::Lagged { .. } => "marker".to_owned(),
+                });
+            });
+        let taken = tokio::time::timeout(
+            budget,
+            takeover_reading(
+                from,
+                || {
+                    log.borrow_mut().push("subscribe".to_owned());
+                    (Recording(&log), Box::pin(items))
+                },
+                || {
+                    log.borrow_mut().push("read".to_owned());
+                    let reading = reads.borrow_mut().pop_front().expect("a scripted read");
+                    async move { reading }
+                },
+                NETWORKD_RECHECK,
+            ),
+        )
+        .await
+        .ok()
+        .map(|links| names(&links));
+        (taken, log.into_inner())
+    }
+
+    /// The watch subscribes, waits for the bus to have the rule, and only
+    /// then reads: a networkd already running by then is taken over at once,
+    /// with nothing awaited from the stream (#1551's order).
+    ///
+    /// **Falsification:** read before `subscribe_then_snapshot` (the order
+    /// #1551 fixed) and the record changes.
+    #[tokio::test(start_paused = true)]
+    async fn the_watch_reads_networkd_only_once_its_rule_is_in_place() {
+        let (taken, log) = drive_takeover(
+            LinkBackend::NetworkManager,
+            Vec::new(),
+            vec![Ok(vec![link("eth0")])],
+            NETWORKD_RECHECK,
+        )
+        .await;
+        assert_eq!(taken, Some(vec!["eth0".to_owned()]));
+        assert_eq!(log, ["subscribe", "rule installed", "read"]);
+    }
+
+    /// networkd is read again when its name gains an owner, and on nothing
+    /// else on the stream: not another name changing hands, and not networkd
+    /// losing its owner.
+    ///
+    /// **Falsification:** wake `next_networkd_owner` on any event, or on
+    /// networkd losing its owner, and a read moves up the record; never read
+    /// again after the first, and the watch does not end.
+    #[tokio::test(start_paused = true)]
+    async fn networkd_is_read_again_when_it_gains_an_owner() {
+        let (taken, log) = drive_takeover(
+            LinkBackend::NetworkManager,
+            vec![
+                noc_item("org.bluez", "", ":1.3"),
+                noc_item(NETWORKD_NAME, ":1.4", ""),
+                noc_item(NETWORKD_NAME, "", ":1.9"),
+            ],
+            vec![not_running(), Ok(vec![link("eth0"), link("wlan0")])],
+            NETWORKD_RECHECK * 3,
+        )
+        .await;
+        assert_eq!(taken, Some(vec!["eth0".to_owned(), "wlan0".to_owned()]));
+        assert_eq!(
+            log,
+            [
+                "subscribe",
+                "rule installed",
+                "read",
+                "org.bluez owned",
+                "org.freedesktop.network1 lost",
+                "org.freedesktop.network1 owned",
+                "read",
+            ]
+        );
+    }
+
+    /// A marker is read as an owner change that may have gone missing: the
+    /// watch reads again.
+    ///
+    /// **Falsification:** ignore markers in `next_networkd_owner` and the
+    /// watch does not end.
+    #[tokio::test(start_paused = true)]
+    async fn a_marker_reads_networkd_again() {
+        for marker in [SignalItem::Resubscribed, SignalItem::Lagged { skipped: 3 }] {
+            let (taken, log) = drive_takeover(
+                LinkBackend::None,
+                vec![marker],
+                vec![not_running(), Ok(vec![link("eth0")])],
+                NETWORKD_RECHECK * 3,
+            )
+            .await;
+            assert_eq!(taken, Some(vec!["eth0".to_owned()]));
+            assert_eq!(
+                log,
+                ["subscribe", "rule installed", "read", "marker", "read"]
+            );
+        }
+    }
+
+    /// From `NetworkManager`, a networkd with no links is not taken over, and
+    /// the watch goes on to the next owner; from no source at all, it is.
+    ///
+    /// **Falsification:** take over from `NetworkManager` on any answer and
+    /// the first case ends on the empty reading; require links from `None`
+    /// and the second does not end.
+    #[tokio::test(start_paused = true)]
+    async fn only_a_networkd_with_links_replaces_networkmanager() {
+        let (taken, log) = drive_takeover(
+            LinkBackend::NetworkManager,
+            vec![noc_item(NETWORKD_NAME, "", ":1.9")],
+            vec![Ok(Vec::new()), Ok(vec![link("eth0")])],
+            NETWORKD_RECHECK * 3,
+        )
+        .await;
+        assert_eq!(taken, Some(vec!["eth0".to_owned()]));
+        assert_eq!(
+            log,
+            [
+                "subscribe",
+                "rule installed",
+                "read",
+                "org.freedesktop.network1 owned",
+                "read"
+            ]
+        );
+
+        let (taken, _) = drive_takeover(
+            LinkBackend::None,
+            Vec::new(),
+            vec![Ok(Vec::new())],
+            NETWORKD_RECHECK,
+        )
+        .await;
+        assert_eq!(taken, Some(Vec::new()), "from no source, any answer");
+    }
+
+    /// A read that fails for a reason other than networkd not running is
+    /// read again after the re-check interval, with no owner change to wake
+    /// it: networkd may be there. One that finds networkd not running waits
+    /// for its owner, however long.
+    ///
+    /// **Falsification:** wait for an owner after every failure and the
+    /// first case does not end; re-check after every failure and the second
+    /// ends.
+    #[tokio::test(start_paused = true)]
+    async fn only_a_failure_of_a_running_networkd_is_read_again_on_a_timer() {
+        let started = tokio::time::Instant::now();
+        let (taken, log) = drive_takeover(
+            LinkBackend::NetworkManager,
+            Vec::new(),
+            vec![
+                Err(anyhow::anyhow!("ListLinks: call timeout")),
+                Ok(vec![link("eth0")]),
+            ],
+            NETWORKD_RECHECK * 3,
+        )
+        .await;
+        assert_eq!(taken, Some(vec!["eth0".to_owned()]));
+        assert_eq!(log, ["subscribe", "rule installed", "read", "read"]);
+        assert_eq!(started.elapsed(), NETWORKD_RECHECK);
+
+        let (taken, log) = drive_takeover(
+            LinkBackend::NetworkManager,
+            Vec::new(),
+            vec![not_running(), Ok(vec![link("eth0")])],
+            NETWORKD_RECHECK * 10,
+        )
+        .await;
+        assert_eq!(taken, None, "networkd not running is not polled");
+        assert_eq!(log, ["subscribe", "rule installed", "read"]);
+    }
+
+    /// Which backends a reading networkd answered replaces, as a table.
+    #[test]
+    fn the_takeover_rule() {
+        let some = [link("eth0")];
+        assert!(takes_over(LinkBackend::NetworkManager, &some));
+        assert!(!takes_over(LinkBackend::NetworkManager, &[]));
+        assert!(takes_over(LinkBackend::None, &some));
+        assert!(takes_over(LinkBackend::None, &[]));
+        assert!(!takes_over(LinkBackend::Networkd, &some));
     }
 }
 

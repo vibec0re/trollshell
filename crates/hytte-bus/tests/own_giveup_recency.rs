@@ -107,7 +107,6 @@ async fn a_release_buffered_during_a_retry_does_not_short_circuit_the_cooldown()
 
     // ── The squatter takes the name and refuses replacement ───────────────
     let squatter = Builder::address(address.as_str())
-        .expect("parse ephemeral bus address")
         .build()
         .await
         .expect("squatter connection to ephemeral bus");
@@ -117,7 +116,7 @@ async fn a_release_buffered_during_a_retry_does_not_short_circuit_the_cooldown()
     let reply = squatter_dbus
         .request_name(
             NAME.try_into().expect("well-known name"),
-            RequestNameFlags::DoNotQueue.into(),
+            RequestNameFlags::DO_NOT_QUEUE,
         )
         .await
         .expect("squatter RequestName");
@@ -153,7 +152,7 @@ async fn a_release_buffered_during_a_retry_does_not_short_circuit_the_cooldown()
     let retaken = squatter_dbus
         .request_name(
             NAME.try_into().expect("well-known name"),
-            RequestNameFlags::DoNotQueue.into(),
+            RequestNameFlags::DO_NOT_QUEUE,
         )
         .await
         .expect("squatter re-RequestName");
@@ -219,7 +218,6 @@ async fn a_release_buffered_during_a_retry_does_not_short_circuit_the_cooldown()
 /// message on the wire whether or not any state it produced was observable.
 async fn count_request_names(address: &str) -> (Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
     let monitor = Builder::address(address)
-        .expect("parse ephemeral bus address")
         .build()
         .await
         .expect("monitor connection to ephemeral bus");
@@ -231,12 +229,10 @@ async fn count_request_names(address: &str) -> (Arc<AtomicUsize>, tokio::task::J
     let rule = zbus::MatchRule::builder()
         .msg_type(zbus::message::Type::MethodCall)
         .interface("org.freedesktop.DBus")
-        .expect("match rule interface")
         .member("RequestName")
-        .expect("match rule member")
         .arg(0, NAME)
-        .expect("match rule arg0")
-        .build();
+        .build()
+        .expect("a valid match rule");
     zbus::fdo::MonitoringProxy::new(&monitor)
         .await
         .expect("MonitoringProxy")

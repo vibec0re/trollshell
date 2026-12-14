@@ -35,11 +35,8 @@ async fn cold_start_emits_loading_then_loaded() {
 
     // Stand up a server that exposes the Counter interface.
     let _server = zbus::connection::Builder::address(address.as_str())
-        .unwrap()
         .name("mov.vibec0re.test.Counter")
-        .unwrap()
         .serve_at("/mov/vibec0re/test/Counter", Counter { value: 7 })
-        .unwrap()
         .build()
         .await
         .unwrap();
@@ -78,11 +75,8 @@ async fn properties_changed_emits_loaded_with_new_value() {
     let address = guard.address.clone();
 
     let server = zbus::connection::Builder::address(address.as_str())
-        .unwrap()
         .name("mov.vibec0re.test.Counter")
-        .unwrap()
         .serve_at("/mov/vibec0re/test/Counter", Counter { value: 1 })
-        .unwrap()
         .build()
         .await
         .unwrap();
@@ -152,11 +146,8 @@ async fn reconnect_emits_stale_then_loaded() {
 
     // Stand up a server exposing the Counter interface (value = 42).
     let _server = zbus::connection::Builder::address(address.as_str())
-        .unwrap()
         .name("mov.vibec0re.test.Counter")
-        .unwrap()
         .serve_at("/mov/vibec0re/test/Counter", Counter { value: 42 })
-        .unwrap()
         .build()
         .await
         .unwrap();
@@ -306,9 +297,9 @@ impl SlowCounter {
 async fn change_during_initial_get_window_is_not_lost() {
     use std::borrow::Cow;
     use std::collections::HashMap;
+    use zbus::Variant;
     use zbus::names::InterfaceName;
     use zbus::object_server::SignalEmitter;
-    use zbus::zvariant::Value;
 
     const PATH: &str = "/mov/vibec0re/test/SlowCounter";
     const IFACE: &str = "mov.vibec0re.test.SlowCounter";
@@ -318,16 +309,13 @@ async fn change_during_initial_get_window_is_not_lost() {
 
     let get_started = Arc::new(Notify::new());
     let server = zbus::connection::Builder::address(address.as_str())
-        .unwrap()
         .name(IFACE)
-        .unwrap()
         .serve_at(
             PATH,
             SlowCounter {
                 get_started: get_started.clone(),
             },
         )
-        .unwrap()
         .build()
         .await
         .unwrap();
@@ -357,8 +345,8 @@ async fn change_during_initial_get_window_is_not_lost() {
     // and the wait below must time out, not quietly succeed via post-Get live
     // delivery.
     let emitter = SignalEmitter::new(&server, PATH).unwrap();
-    let mut changed: HashMap<&str, Value> = HashMap::new();
-    changed.insert("Value", Value::from(99u32));
+    let mut changed: HashMap<&str, Variant> = HashMap::new();
+    changed.insert("Value", Variant::from(99u32));
     zbus::fdo::Properties::properties_changed(
         &emitter,
         InterfaceName::try_from(IFACE).unwrap(),
@@ -506,9 +494,7 @@ async fn get_in_flight_when_the_daemon_dies_recovers_to_loaded_after_restart() {
 
     let get_started = Arc::new(Notify::new());
     let _server_a = zbus::connection::Builder::address(address_a.as_str())
-        .unwrap()
         .name(IFACE)
-        .unwrap()
         .serve_at(
             PATH,
             WithholdingCounter {
@@ -516,7 +502,6 @@ async fn get_in_flight_when_the_daemon_dies_recovers_to_loaded_after_restart() {
                 get_started: get_started.clone(),
             },
         )
-        .unwrap()
         .build()
         .await
         .unwrap();
@@ -543,11 +528,8 @@ async fn get_in_flight_when_the_daemon_dies_recovers_to_loaded_after_restart() {
     let (conn_b, guard_b) = ephemeral_bus().await;
     let address_b = guard_b.address.clone();
     let _server_b = zbus::connection::Builder::address(address_b.as_str())
-        .unwrap()
         .name(IFACE)
-        .unwrap()
         .serve_at(PATH, FreshCounter { value: FRESH })
-        .unwrap()
         .build()
         .await
         .unwrap();

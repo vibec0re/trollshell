@@ -4,7 +4,7 @@
 use futures_signals::signal::Mutable;
 use hytte_bus::BusKind;
 use std::collections::HashMap;
-use zbus::zvariant::OwnedValue;
+use zbus::OwnedVariant;
 
 use super::parse::{
     Discovered, IWD_ADAPTER_IFACE, ManagedObjects, adapter_from_props, discovered, parse_state,
@@ -41,14 +41,14 @@ async fn read_networks(
     connected_network_path: Option<&str>,
 ) -> Option<Vec<WifiNetwork>> {
     // GetOrderedNetworks returns Vec<(ObjectPath, i16)>
-    let ordered: Vec<(zbus::zvariant::OwnedObjectPath, i16)> =
+    let ordered: Vec<(zbus::OwnedObjectPath, i16)> =
         match hytte_bus::call(BusKind::System, "net.connman.iwd")
             .at_path(station_path.to_string())
             .iface("net.connman.iwd.Station")
             .method("GetOrderedNetworks")
             .no_auto_start()
             .args(())
-            .send::<Vec<(zbus::zvariant::OwnedObjectPath, i16)>>()
+            .send::<Vec<(zbus::OwnedObjectPath, i16)>>()
             .await
         {
             Ok(v) => v,
@@ -65,7 +65,7 @@ async fn read_networks(
         let net_path_str = net_path.as_str();
 
         // Read per-network properties via Properties.GetAll
-        let props: HashMap<String, OwnedValue> = match hytte_bus::call(
+        let props: HashMap<String, OwnedVariant> = match hytte_bus::call(
             BusKind::System,
             "net.connman.iwd",
         )
@@ -74,7 +74,7 @@ async fn read_networks(
         .method("GetAll")
         .no_auto_start()
         .args(("net.connman.iwd.Network",))
-        .send::<HashMap<String, OwnedValue>>()
+        .send::<HashMap<String, OwnedVariant>>()
         .await
         {
             Ok(p) => p,
@@ -94,7 +94,7 @@ async fn read_networks(
         let known_network_path_raw = props
             .get("KnownNetwork")
             .and_then(|v| v.try_clone().ok())
-            .and_then(|v| zbus::zvariant::OwnedObjectPath::try_from(v).ok())
+            .and_then(|v| zbus::OwnedObjectPath::try_from(v).ok())
             .map(|p| p.as_str().to_string())
             .unwrap_or_default();
         let known_network_path: Option<String> =
@@ -141,7 +141,7 @@ pub(super) async fn read_network_metadata(path: &str) -> (String, String) {
         .iface("org.freedesktop.DBus.Properties")
         .method("GetAll")
         .args(("net.connman.iwd.Network",))
-        .send::<HashMap<String, OwnedValue>>()
+        .send::<HashMap<String, OwnedVariant>>()
         .await
     {
         Ok(props) => {
@@ -176,14 +176,14 @@ pub(super) async fn refresh_station(
     station_path: &str,
     station_mutable: &Mutable<Option<Station>>,
 ) {
-    let props: HashMap<String, OwnedValue> =
+    let props: HashMap<String, OwnedVariant> =
         match hytte_bus::call(BusKind::System, "net.connman.iwd")
             .at_path(station_path.to_string())
             .iface("org.freedesktop.DBus.Properties")
             .method("GetAll")
             .no_auto_start()
             .args(("net.connman.iwd.Station",))
-            .send::<HashMap<String, OwnedValue>>()
+            .send::<HashMap<String, OwnedVariant>>()
             .await
         {
             Ok(p) => p,
@@ -202,7 +202,7 @@ pub(super) async fn refresh_station(
     let connected_network = props
         .get("ConnectedNetwork")
         .and_then(|v| v.try_clone().ok())
-        .and_then(|v| zbus::zvariant::OwnedObjectPath::try_from(v).ok())
+        .and_then(|v| zbus::OwnedObjectPath::try_from(v).ok())
         .map(|p| p.as_str().to_string())
         .filter(|p| !p.is_empty() && p != "/");
 
@@ -305,7 +305,7 @@ pub(super) fn network_call_deadline(method: &str) -> Option<std::time::Duration>
 /// (`register_agent_until_accepted`). The registration never has to start
 /// iwd: it runs only after a snapshot iwd answered.
 pub(super) async fn register_iwd_agent(agent_path: &str) -> Result<(), hytte_bus::BusError> {
-    let agent_obj_path = zbus::zvariant::ObjectPath::try_from(agent_path)
+    let agent_obj_path = zbus::ObjectPath::try_from(agent_path)
         .map_err(|e| hytte_bus::BusError::Permanent {
             reason: format!("invalid agent path: {e}"),
             dbus_name: None,
@@ -408,14 +408,14 @@ pub(super) async fn refresh_adapter(
     adapter_path: &str,
     adapter_mutable: &Mutable<Option<Adapter>>,
 ) {
-    let props: HashMap<String, OwnedValue> =
+    let props: HashMap<String, OwnedVariant> =
         match hytte_bus::call(BusKind::System, "net.connman.iwd")
             .at_path(adapter_path.to_string())
             .iface("org.freedesktop.DBus.Properties")
             .method("GetAll")
             .no_auto_start()
             .args((IWD_ADAPTER_IFACE,))
-            .send::<HashMap<String, OwnedValue>>()
+            .send::<HashMap<String, OwnedVariant>>()
             .await
         {
             Ok(p) => p,

@@ -147,11 +147,8 @@ impl Counter {
 /// must stay reachable.
 async fn serve_counter(address: &str, value: u32) -> zbus::Connection {
     zbus::connection::Builder::address(address)
-        .expect("parse bus address")
         .name("mov.vibec0re.test.Counter")
-        .expect("request Counter well-known name")
         .serve_at("/mov/vibec0re/test/Counter", Counter { value })
-        .expect("serve Counter interface")
         .build()
         .await
         .expect("build Counter server connection")

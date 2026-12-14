@@ -682,10 +682,7 @@ async fn collect_failure(unit: &systemd::UserUnit) -> String {
 
 /// One `org.freedesktop.systemd1.Service` property of `unit`, or `None` (with
 /// a debug line) when it cannot be read.
-async fn service_property(
-    unit: &systemd::UserUnit,
-    property: &str,
-) -> Option<zbus::zvariant::OwnedValue> {
+async fn service_property(unit: &systemd::UserUnit, property: &str) -> Option<zbus::OwnedVariant> {
     bounded(systemd::user_unit_property(
         &unit.object_path,
         "org.freedesktop.systemd1.Service",

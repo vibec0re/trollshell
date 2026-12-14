@@ -3,7 +3,7 @@
 //! See spec section 3.5.
 
 use crate::connection::{Generation, SharedConnection};
-use crate::error::BusError;
+use crate::error::{BusError, reply_error};
 use crate::handle::HandleTracker;
 use futures_signals::signal::{Mutable, Signal, SignalExt};
 use futures_util::StreamExt;
@@ -11,7 +11,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
-use zbus::zvariant::Type;
+use zbus::Type;
 
 /// Default per-call timeout, matching `call()`'s default and D-Bus
 /// conventions. A call that receives no reply within this window surfaces
@@ -172,7 +172,9 @@ impl BusProxy {
         };
         let (outcome, built_on) = attempt?;
 
-        match outcome.map_err(BusError::from_zbus) {
+        // `reply_error` first, as `call()` does: an `fdo`-named error reply keeps
+        // its name and is never mistaken for a lost connection (#1469).
+        match outcome.map_err(reply_error).map_err(BusError::from_zbus) {
             Ok(v) => Ok(v),
             Err(e) => {
                 if e.is_transient() {
@@ -345,16 +347,14 @@ fn build_noc_match_rule(dest: &str) -> Result<zbus::OwnedMatchRule, zbus::Error>
     let rule = zbus::MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
         .sender("org.freedesktop.DBus")
-        .map_err(|e| zbus::Error::Failure(e.to_string()))?
         .path("/org/freedesktop/DBus")
-        .map_err(|e| zbus::Error::Failure(e.to_string()))?
         .interface("org.freedesktop.DBus")
-        .map_err(|e| zbus::Error::Failure(e.to_string()))?
         .member("NameOwnerChanged")
-        .map_err(|e| zbus::Error::Failure(e.to_string()))?
         .arg(0, dest)
-        .map_err(|e| zbus::Error::Failure(e.to_string()))?
-        .build();
+        // zbus 6 defers a setter's error to `build()` (#1469); it is the same
+        // error, mapped the same way.
+        .build()
+        .map_err(|e| zbus::Error::Failure(e.to_string()))?;
     Ok(rule.into())
 }
 
@@ -443,8 +443,10 @@ async fn subscribe_noc(
         .with_conn(|conn| {
             let rule = inner.noc_rule.clone();
             async move {
-                let stream = zbus::MessageStream::for_match_rule(rule, &conn, None).await?;
-                Ok(stream)
+                // `AddMatch` is a method call; see `reply_error` (#1469).
+                zbus::MessageStream::for_match_rule(rule, &conn, None)
+                    .await
+                    .map_err(reply_error)
             }
         })
         .await;

@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::task::AbortHandle;
 use zbus::object_server::SignalEmitter;
-use zbus::zvariant::{OwnedValue, Value};
+use zbus::{OwnedVariant, Variant};
 
 // ── Cross-thread shared handle ────────────────────────────────────────────────
 //
@@ -1449,7 +1449,7 @@ impl NotificationsIface {
         summary: &str,
         body: &str,
         actions: Vec<String>,
-        hints: HashMap<String, OwnedValue>,
+        hints: HashMap<String, OwnedVariant>,
         expire_timeout: i32,
     ) -> u32 {
         // Parse urgency from hints (key "urgency"; see `parse_urgency`).
@@ -1709,15 +1709,15 @@ fn resolve_timeout(urgency: Urgency, expire_timeout: i32) -> Option<Duration> {
 /// as a byte `3` always has. Clamping would turn a malformed hint into
 /// `Critical`, which bypasses DND and mute and never expires. (mako does not
 /// clamp either; it keeps the raw number, which then matches no urgency.)
-fn parse_urgency(hints: &HashMap<String, OwnedValue>) -> Urgency {
+fn parse_urgency(hints: &HashMap<String, OwnedVariant>) -> Urgency {
     let level = hints.get("urgency").and_then(|v| match &**v {
-        Value::U8(n) => Some(i64::from(*n)),
-        Value::I16(n) => Some(i64::from(*n)),
-        Value::U16(n) => Some(i64::from(*n)),
-        Value::I32(n) => Some(i64::from(*n)),
-        Value::U32(n) => Some(i64::from(*n)),
-        Value::I64(n) => Some(*n),
-        Value::U64(n) => i64::try_from(*n).ok(),
+        Variant::U8(n) => Some(i64::from(*n)),
+        Variant::I16(n) => Some(i64::from(*n)),
+        Variant::U16(n) => Some(i64::from(*n)),
+        Variant::I32(n) => Some(i64::from(*n)),
+        Variant::U32(n) => Some(i64::from(*n)),
+        Variant::I64(n) => Some(*n),
+        Variant::U64(n) => i64::try_from(*n).ok(),
         _ => None,
     });
     match level {
@@ -1763,7 +1763,7 @@ fn parse_actions(raw: &[String]) -> Vec<Action> {
 /// empty or non-string path) falls through to the next one. Spec 1.2 lets
 /// `image-path` name a themed icon as well as a file, so it takes the same
 /// path-or-icon-name rule as `app_icon` ([`app_icon_image`]).
-fn parse_image(hints: &HashMap<String, OwnedValue>, app_icon: &str) -> Option<NotificationImage> {
+fn parse_image(hints: &HashMap<String, OwnedVariant>, app_icon: &str) -> Option<NotificationImage> {
     let raw = |key: &str| hints.get(key).and_then(decode_image_data);
     let path = |key: &str| {
         hints
@@ -1832,14 +1832,14 @@ fn image_data_consistent(
     i64::try_from(data_len).is_ok_and(|len| len >= needed)
 }
 
-/// Decode an `image-data` / `image_data` / `icon_data` `OwnedValue` of type
+/// Decode an `image-data` / `image_data` / `icon_data` `OwnedVariant` of type
 /// `(iiibiiay)`.
 ///
 /// Returns `None` for a malformed payload (bad dimensions/stride or a buffer too
 /// short for the declared geometry) so `parse_image` falls through to the next
 /// hint in its order rather than the shell panicking when the widget builds
 /// the texture.
-fn decode_image_data(val: &OwnedValue) -> Option<NotificationImage> {
+fn decode_image_data(val: &OwnedVariant) -> Option<NotificationImage> {
     // The spec defines image-data as (iiibiiay):
     //   width: i32, height: i32, rowstride: i32, has_alpha: bool,
     //   bits_per_sample: i32, channels: i32, data: Vec<u8>
@@ -1991,34 +1991,34 @@ fn char_reference(s: &str) -> Option<(char, usize)> {
 mod tests {
     use super::{
         DEFAULT_TIMEOUT, HashMap, HashSet, HistoryEntry, LocalActionMap, MIN_RESUME, Mutable,
-        Notification, NotificationImage, NotificationsIface, OwnedValue, RateLimitMap, TimerAction,
-        TimerEntry, TimerMap, TimerState, Urgency, apply_expiry, apply_pause, clear_local_actions,
-        clear_timer, closable, forget_replaced_local_actions, image_data_consistent,
-        mount_live_set, notify_id, parse_image, parse_urgency, rate_limit_check,
-        register_local_action, resolve_timeout, strip_markup, take_local_action,
+        Notification, NotificationImage, NotificationsIface, OwnedVariant, RateLimitMap,
+        TimerAction, TimerEntry, TimerMap, TimerState, Urgency, apply_expiry, apply_pause,
+        clear_local_actions, clear_timer, closable, forget_replaced_local_actions,
+        image_data_consistent, mount_live_set, notify_id, parse_image, parse_urgency,
+        rate_limit_check, register_local_action, resolve_timeout, strip_markup, take_local_action,
     };
     use std::cell::Cell;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
-    use zbus::zvariant::{Str, Structure, Value};
+    use zbus::{Str, Structure, Variant};
 
     // ── Image hint precedence ────────────────────────────────────────────────
 
     /// An `(iiibiiay)` raw-image hint: `side`×`side` RGBA, tightly packed. The
     /// side length is how a test tells which hint won; `side = 0` is a
     /// malformed payload `decode_image_data` rejects.
-    fn raw_hint(side: i32) -> OwnedValue {
+    fn raw_hint(side: i32) -> OwnedVariant {
         let len = usize::try_from(side * side * 4).expect("non-negative side");
         let tuple = (side, side, side * 4, true, 8_i32, 4_i32, vec![0_u8; len]);
-        OwnedValue::try_from(Value::from(Structure::from(tuple))).expect("no fds in an image")
+        OwnedVariant::try_from(Variant::from(Structure::from(tuple))).expect("no fds in an image")
     }
 
-    fn str_hint(s: &str) -> OwnedValue {
-        OwnedValue::from(Str::from(s))
+    fn str_hint(s: &str) -> OwnedVariant {
+        OwnedVariant::from(Str::from(s))
     }
 
-    fn hints(pairs: &[(&str, OwnedValue)]) -> HashMap<String, OwnedValue> {
+    fn hints(pairs: &[(&str, OwnedVariant)]) -> HashMap<String, OwnedVariant> {
         pairs
             .iter()
             .map(|(k, v)| ((*k).to_string(), v.try_clone().expect("no fds")))
@@ -2026,7 +2026,7 @@ mod tests {
     }
 
     /// Which hint `parse_image` picked, as something `assert_eq!` can print.
-    fn picked(hints: &HashMap<String, OwnedValue>, app_icon: &str) -> String {
+    fn picked(hints: &HashMap<String, OwnedVariant>, app_icon: &str) -> String {
         match parse_image(hints, app_icon) {
             None => "none".to_string(),
             Some(NotificationImage::Raw { width, .. }) => format!("raw {width}"),
@@ -2093,7 +2093,7 @@ mod tests {
         assert_eq!(picked(&h, ""), "raw 2");
         let h = hints(&[
             ("image-path", str_hint("")),
-            ("image_path", OwnedValue::from(7_u32)),
+            ("image_path", OwnedVariant::from(7_u32)),
         ]);
         assert_eq!(picked(&h, "/usr/share/a.svg"), "path /usr/share/a.svg");
     }
@@ -2584,7 +2584,7 @@ mod tests {
     fn post_notify(
         iface: &NotificationsIface,
         replaces_id: u32,
-        urgency: Option<OwnedValue>,
+        urgency: Option<OwnedVariant>,
         expire_timeout: i32,
     ) -> u32 {
         let hint_map = urgency
@@ -2620,7 +2620,7 @@ mod tests {
     fn notify_arms_the_timer_at_the_hinted_urgency() {
         let iface = NotificationsIface::new();
 
-        let critical = post_notify(&iface, 0, Some(OwnedValue::from(2_u8)), -1);
+        let critical = post_notify(&iface, 0, Some(OwnedVariant::from(2_u8)), -1);
         assert_eq!(urgency_of(&iface, critical), Urgency::Critical);
         assert_eq!(
             Posted::of(&iface, critical),
@@ -2628,20 +2628,20 @@ mod tests {
             "a critical with the default timeout arms no timer"
         );
 
-        let critical_3s = post_notify(&iface, 0, Some(OwnedValue::from(2_u8)), 3000);
+        let critical_3s = post_notify(&iface, 0, Some(OwnedVariant::from(2_u8)), 3000);
         assert_eq!(Posted::of(&iface, critical_3s), Posted::expires_after(3));
 
         let normal = post_notify(&iface, 0, None, -1);
         assert_eq!(urgency_of(&iface, normal), Urgency::Normal);
         assert_eq!(Posted::of(&iface, normal), Posted::expires_after(5));
 
-        let low_sticky = post_notify(&iface, 0, Some(OwnedValue::from(0_u8)), 0);
+        let low_sticky = post_notify(&iface, 0, Some(OwnedVariant::from(0_u8)), 0);
         assert_eq!(urgency_of(&iface, low_sticky), Urgency::Low);
         assert_eq!(Posted::of(&iface, low_sticky), Posted::STAYS);
 
         // The client replaces the normal toast with a critical one: the 5 s
         // sleep it had armed is stood down, and nothing counts down.
-        let id = post_notify(&iface, normal, Some(OwnedValue::from(2_u8)), -1);
+        let id = post_notify(&iface, normal, Some(OwnedVariant::from(2_u8)), -1);
         assert_eq!(id, normal, "a replace of a live id keeps the id");
         assert_eq!(
             Posted::of(&iface, normal),
@@ -2650,7 +2650,7 @@ mod tests {
         );
 
         // And the sticky critical replaced by a normal one expires again.
-        let id = post_notify(&iface, critical, Some(OwnedValue::from(1_u8)), -1);
+        let id = post_notify(&iface, critical, Some(OwnedVariant::from(1_u8)), -1);
         assert_eq!(id, critical, "a replace of a live id keeps the id");
         assert_eq!(
             Posted::of(&iface, critical),
@@ -2665,7 +2665,7 @@ mod tests {
     #[test]
     fn notify_reads_a_uint32_or_int32_urgency() {
         let iface = NotificationsIface::new();
-        for hint in [OwnedValue::from(2_u32), OwnedValue::from(2_i32)] {
+        for hint in [OwnedVariant::from(2_u32), OwnedVariant::from(2_i32)] {
             let shown = format!("{hint:?}");
             let id = post_notify(&iface, 0, Some(hint), -1);
             assert_eq!(urgency_of(&iface, id), Urgency::Critical, "{shown}");
@@ -2676,29 +2676,29 @@ mod tests {
     #[test]
     fn parse_urgency_reads_every_integer_width_by_value() {
         let cases = [
-            (OwnedValue::from(2_u8), Urgency::Critical),
-            (OwnedValue::from(2_i16), Urgency::Critical),
-            (OwnedValue::from(2_u16), Urgency::Critical),
-            (OwnedValue::from(2_i32), Urgency::Critical),
-            (OwnedValue::from(2_u32), Urgency::Critical),
-            (OwnedValue::from(2_i64), Urgency::Critical),
-            (OwnedValue::from(2_u64), Urgency::Critical),
-            (OwnedValue::from(0_u8), Urgency::Low),
-            (OwnedValue::from(0_u32), Urgency::Low),
-            (OwnedValue::from(0_i32), Urgency::Low),
-            (OwnedValue::from(1_u8), Urgency::Normal),
-            (OwnedValue::from(1_u32), Urgency::Normal),
+            (OwnedVariant::from(2_u8), Urgency::Critical),
+            (OwnedVariant::from(2_i16), Urgency::Critical),
+            (OwnedVariant::from(2_u16), Urgency::Critical),
+            (OwnedVariant::from(2_i32), Urgency::Critical),
+            (OwnedVariant::from(2_u32), Urgency::Critical),
+            (OwnedVariant::from(2_i64), Urgency::Critical),
+            (OwnedVariant::from(2_u64), Urgency::Critical),
+            (OwnedVariant::from(0_u8), Urgency::Low),
+            (OwnedVariant::from(0_u32), Urgency::Low),
+            (OwnedVariant::from(0_i32), Urgency::Low),
+            (OwnedVariant::from(1_u8), Urgency::Normal),
+            (OwnedVariant::from(1_u32), Urgency::Normal),
             // Out of range is Normal, not clamped into Critical or Low.
-            (OwnedValue::from(3_u8), Urgency::Normal),
-            (OwnedValue::from(255_u8), Urgency::Normal),
-            (OwnedValue::from(3_u32), Urgency::Normal),
-            (OwnedValue::from(u32::MAX), Urgency::Normal),
-            (OwnedValue::from(-1_i32), Urgency::Normal),
-            (OwnedValue::from(i64::MIN), Urgency::Normal),
-            (OwnedValue::from(u64::MAX), Urgency::Normal),
+            (OwnedVariant::from(3_u8), Urgency::Normal),
+            (OwnedVariant::from(255_u8), Urgency::Normal),
+            (OwnedVariant::from(3_u32), Urgency::Normal),
+            (OwnedVariant::from(u32::MAX), Urgency::Normal),
+            (OwnedVariant::from(-1_i32), Urgency::Normal),
+            (OwnedVariant::from(i64::MIN), Urgency::Normal),
+            (OwnedVariant::from(u64::MAX), Urgency::Normal),
             // Not an integer at all.
             (str_hint("2"), Urgency::Normal),
-            (OwnedValue::from(true), Urgency::Normal),
+            (OwnedVariant::from(true), Urgency::Normal),
         ];
         for (value, want) in cases {
             let shown = format!("{value:?}");
@@ -3836,7 +3836,7 @@ mod system_tests {
     use tokio::io::{AsyncBufReadExt, BufReader};
     use tokio::process::{Child, Command};
     use zbus::Connection;
-    use zbus::zvariant::OwnedValue;
+    use zbus::OwnedVariant;
 
     /// Upper bound on any single round trip, or on owning the name. A
     /// liveness guard, not a latency assertion: the same number and reasoning
@@ -3969,7 +3969,7 @@ mod system_tests {
                     summary,
                     "",
                     Vec::<String>::new(),
-                    HashMap::<String, OwnedValue>::new(),
+                    HashMap::<String, OwnedVariant>::new(),
                     -1_i32,
                 ),
             ),

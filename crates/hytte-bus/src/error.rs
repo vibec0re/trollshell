@@ -6,6 +6,7 @@
 //! `BusError` lives here as the single source of truth.
 
 use thiserror::Error;
+use zbus::DBusError as _;
 
 /// Outcome of a bus operation that the consumer might want to handle
 /// differently depending on whether the failure is transient (retry will
@@ -79,6 +80,10 @@ impl BusError {
     ///
     /// Note: `zbus` 5.x removed the top-level `Disconnected` variant; the
     /// equivalent is `zbus::Error::FDO(Box<fdo::Error::Disconnected>)`.
+    ///
+    /// An error **reply** to a method call this crate made itself does not
+    /// come here as zbus hands it over: `reply_error` re-tags it first,
+    /// which is what keeps its `dbus_name` (see there, #1469).
     #[must_use]
     pub fn from_zbus(err: zbus::Error) -> Self {
         if is_transient_zbus_error(&err) {
@@ -93,6 +98,18 @@ impl BusError {
                 reason: msg.clone().unwrap_or_else(|| name.to_string()),
                 dbus_name: Some(name.to_string()),
             },
+            // An error reply `reply_error` re-tagged, or any other D-Bus
+            // error zbus carries by name: the shape a `MethodError` maps to.
+            zbus::Error::DBus(dbus_err) => {
+                let name = dbus_err.name().to_string();
+                Self::Permanent {
+                    reason: dbus_err
+                        .description()
+                        .filter(|description| !description.is_empty())
+                        .map_or_else(|| name.clone(), str::to_owned),
+                    dbus_name: Some(name),
+                }
+            }
             _ => Self::Permanent {
                 reason: err.to_string(),
                 dbus_name: None,
@@ -146,6 +163,57 @@ pub(crate) fn is_transient_zbus_error(err: &zbus::Error) -> bool {
         zbus::Error::InputOutput(_) => true,
         zbus::Error::FDO(fdo_err) => matches!(**fdo_err, zbus::fdo::Error::Disconnected(_)),
         _ => false,
+    }
+}
+
+/// Re-tag the error a **method call** this crate sent came back with, so it
+/// maps as zbus 5 mapped it (#1469). Apply it to the outcome of
+/// `Connection::call_method` / `Proxy::call` / `Proxy::call_with_flags`:
+/// `call()`, [`BusProxy::call`](crate::BusProxy::call) and
+/// [`CallerCheck`](crate::CallerCheck)'s `GetNameOwner`; and to every
+/// subscription, whose `AddMatch` zbus sends through `call_method` too
+/// (`connection/mod.rs:1380-1388`): `signals()`, `property()`'s
+/// `PropertiesChanged`, and the `NameOwnerChanged` streams of `BusProxy` and
+/// `own_name`. Not to anything that answers through an `fdo::Result`
+/// (`property()`'s `Get`, `own_name`'s `RequestName`): zbus 5 turned an
+/// `fdo`-named reply into `Error::FDO` there as well, so its shape is
+/// unchanged and re-tagging it would change it.
+///
+/// zbus 5 reported every error reply to such a call as
+/// `Error::MethodError(name, detail, reply)`, which [`BusError::from_zbus`]
+/// maps to `Permanent` with `dbus_name: Some(name)`, the shape every caller in
+/// the workspace matches on (`NameHasNoOwner`, `ServiceUnknown`,
+/// `UnknownObject`, `AccessDenied`, `NoReply`, …). zbus 6 reports a reply
+/// whose name [`zbus::fdo::Error`] defines as `Error::FDO` instead: the
+/// conversion runs through `fdo::Error` and only an unknown name falls back
+/// to `MethodError` (`zbus-6.6.0/src/error.rs:407-436`, `From<Message> for
+/// Error`). Left alone, those replies would reach the `FDO` arm, lose their
+/// `dbus_name`, and every one of those matches would silently stop matching.
+/// A reply named `org.freedesktop.DBus.Error.Disconnected` would even turn
+/// transient and clear the pooled connection, which an answer from a live
+/// peer never did.
+///
+/// So an `FDO` here is wrapped as `Error::DBus`, which `from_zbus` maps to
+/// the `MethodError` shape. Only an error reply can be an `FDO` on this path:
+/// zbus 6 builds no `fdo::Error` of its own on the way through
+/// `call_method`, the transport failures being `InputOutput`: the reader's
+/// read error and its drop fail every pending call
+/// (`connection/socket_reader.rs:134-136`, `:355-360`), a call registered after
+/// that fails with the same error (`connection/pending_method_calls.rs:25-32`),
+/// and a reply channel that closes is `BrokenPipe` (`:112-124`).
+/// The name is the reply's own, since `fdo::Error` is chosen by it and names
+/// itself back with it (`fdo/error.rs:5`, `prefix = "org.freedesktop.DBus.Error"`).
+///
+/// One thing does not round-trip. zbus 6 turns a reply that had no string body
+/// into an `fdo::Error` holding `""`, so "no detail" and "an empty detail"
+/// are the same by the time they arrive; `from_zbus` takes both as no detail
+/// and uses the name for `reason`, as zbus 5 did for a reply with no body. A
+/// reply whose name `fdo::Error` does not define is still a `MethodError` and
+/// keeps the difference.
+pub(crate) fn reply_error(err: zbus::Error) -> zbus::Error {
+    match err {
+        zbus::Error::FDO(fdo_err) => zbus::Error::DBus(std::sync::Arc::new(*fdo_err)),
+        other => other,
     }
 }
 
@@ -211,10 +279,7 @@ mod tests {
         // Build a minimal method-call Message to satisfy the MethodError variant's
         // third field.  The message contents are not examined by from_zbus; only
         // the error name and detail string matter.
-        let msg = zbus::Message::method_call("/", "Foo")
-            .unwrap()
-            .build(&())
-            .unwrap();
+        let msg = zbus::Message::method_call("/", "Foo").build(&()).unwrap();
 
         let raw = zbus::Error::MethodError(
             "org.freedesktop.DBus.Error.UnknownMethod"
@@ -233,6 +298,136 @@ mod tests {
                 );
             }
             other => panic!("MethodError must be Permanent, got {other:?}"),
+        }
+    }
+
+    /// The error zbus 6 makes of an error reply named `name` with `body`,
+    /// through the same `From<Message>` a method call's reply goes through.
+    fn reply(name: &str, body: &str) -> zbus::Error {
+        let call = zbus::Message::method_call("/", "Foo")
+            .destination(":1.2")
+            .build(&())
+            .unwrap();
+        zbus::Message::error(&call.header(), name)
+            .build(&body)
+            .unwrap()
+            .into()
+    }
+
+    /// The same, for a reply with no body at all.
+    fn bodyless_reply(name: &str) -> zbus::Error {
+        let call = zbus::Message::method_call("/", "Foo")
+            .destination(":1.2")
+            .build(&())
+            .unwrap();
+        zbus::Message::error(&call.header(), name)
+            .build(&())
+            .unwrap()
+            .into()
+    }
+
+    /// The names the workspace matches `dbus_name` against, each one a name
+    /// `fdo::Error` defines, so each one is an `Error::FDO` in zbus 6. Through
+    /// `reply_error` every one keeps its name and its detail, the shape zbus 5's
+    /// `MethodError` mapped to (#1469).
+    ///
+    /// **Falsification:** make `reply_error` return its argument unchanged and
+    /// every name here maps to `dbus_name: None`.
+    #[test]
+    fn an_fdo_named_reply_keeps_its_name() {
+        for name in [
+            "org.freedesktop.DBus.Error.NameHasNoOwner",
+            "org.freedesktop.DBus.Error.ServiceUnknown",
+            "org.freedesktop.DBus.Error.NoReply",
+            "org.freedesktop.DBus.Error.UnknownObject",
+            "org.freedesktop.DBus.Error.UnknownMethod",
+            "org.freedesktop.DBus.Error.UnknownInterface",
+            "org.freedesktop.DBus.Error.InvalidArgs",
+            "org.freedesktop.DBus.Error.AccessDenied",
+            "org.freedesktop.DBus.Error.Failed",
+            "org.freedesktop.DBus.Error.Timeout",
+            "org.freedesktop.DBus.Error.Spawn.ServiceNotFound",
+        ] {
+            let raw = reply(name, "the detail");
+            assert!(
+                matches!(raw, zbus::Error::FDO(_)),
+                "zbus reports {name} as an FDO error: {raw:?}"
+            );
+            match BusError::from_zbus(reply_error(raw)) {
+                BusError::Permanent { reason, dbus_name } => {
+                    assert_eq!(dbus_name.as_deref(), Some(name));
+                    assert_eq!(reason, "the detail", "{name}");
+                }
+                other => panic!("{name} must be Permanent, got {other:?}"),
+            }
+        }
+    }
+
+    /// A reply named `Disconnected` is an answer from a live peer. zbus 5 had
+    /// it as a `MethodError`, which is not transient, so it never cleared the
+    /// pooled connection; zbus 6 makes it `FDO(Disconnected)`, which
+    /// `is_transient_zbus_error` reads as a lost connection unless
+    /// `reply_error` has re-tagged it.
+    #[test]
+    fn a_disconnected_reply_is_not_a_lost_connection() {
+        let raw = reply("org.freedesktop.DBus.Error.Disconnected", "from the peer");
+        let tagged = reply_error(raw);
+        assert!(!is_transient_zbus_error(&tagged), "{tagged:?}");
+        assert!(matches!(
+            BusError::from_zbus(tagged),
+            BusError::Permanent { dbus_name: Some(name), .. }
+                if name == "org.freedesktop.DBus.Error.Disconnected"
+        ));
+    }
+
+    /// An `fdo`-named reply with no body arrives holding `""`, so the name
+    /// stands in for the detail, as zbus 5 did for a reply with no body.
+    #[test]
+    fn an_fdo_named_reply_without_a_detail_reads_as_its_name() {
+        let name = "org.freedesktop.DBus.Error.ServiceUnknown";
+        match BusError::from_zbus(reply_error(bodyless_reply(name))) {
+            BusError::Permanent { reason, dbus_name } => {
+                assert_eq!(reason, name);
+                assert_eq!(dbus_name.as_deref(), Some(name));
+            }
+            other => panic!("expected Permanent, got {other:?}"),
+        }
+    }
+
+    /// A name `fdo::Error` does not define is still a `MethodError`, which
+    /// `reply_error` leaves alone, with the detail and its absence intact.
+    #[test]
+    fn a_reply_of_another_domain_is_untouched() {
+        let name = "org.bluez.Error.AlreadyExists";
+        let raw = reply_error(reply(name, "Already Exists"));
+        assert!(matches!(raw, zbus::Error::MethodError(..)), "{raw:?}");
+        match BusError::from_zbus(raw) {
+            BusError::Permanent { reason, dbus_name } => {
+                assert_eq!(reason, "Already Exists");
+                assert_eq!(dbus_name.as_deref(), Some(name));
+            }
+            other => panic!("expected Permanent, got {other:?}"),
+        }
+        match BusError::from_zbus(reply_error(bodyless_reply(name))) {
+            BusError::Permanent { reason, .. } => assert_eq!(reason, name),
+            other => panic!("expected Permanent, got {other:?}"),
+        }
+    }
+
+    /// Off the method-call paths an `FDO` keeps the shape it always had:
+    /// `property()`'s `Get` and `own_name`'s `RequestName` get theirs through
+    /// `fdo::Result` APIs (`PropertiesProxy::get`, `DBusProxy`), which zbus 5
+    /// turned into `Error::FDO` as well, with no `dbus_name` and `name: detail`
+    /// as the reason. `reply_error` is not applied there, so that does not
+    /// change.
+    #[test]
+    fn an_fdo_error_off_the_call_paths_keeps_its_shape() {
+        match BusError::from_zbus(reply("org.freedesktop.DBus.Error.ServiceUnknown", "gone")) {
+            BusError::Permanent { reason, dbus_name } => {
+                assert_eq!(reason, "org.freedesktop.DBus.Error.ServiceUnknown: gone");
+                assert_eq!(dbus_name, None);
+            }
+            other => panic!("expected Permanent, got {other:?}"),
         }
     }
 

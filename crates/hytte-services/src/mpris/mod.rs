@@ -57,7 +57,7 @@ use std::time::Duration;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::RwLock;
 use tokio::sync::watch;
-use zbus::zvariant::OwnedValue;
+use zbus::OwnedVariant;
 
 use crate::retry;
 
@@ -378,7 +378,7 @@ pub fn set_position(bus_name: &str, track_id: &str, position_us: i64) {
     let bus = bus_name.to_string();
     let track_id = track_id.to_string();
     runtime::handle().spawn(async move {
-        let Ok(path) = zbus::zvariant::OwnedObjectPath::try_from(track_id.as_str()) else {
+        let Ok(path) = zbus::OwnedObjectPath::try_from(track_id.as_str()) else {
             tracing::warn!(track = %track_id, "mpris::set_position: invalid track id");
             return;
         };
@@ -1049,7 +1049,7 @@ where
                     event
                         .body
                         .body()
-                        .deserialize::<(String, HashMap<String, OwnedValue>, Vec<String>)>()
+                        .deserialize::<(String, HashMap<String, OwnedVariant>, Vec<String>)>()
                 else {
                     continue;
                 };
@@ -1135,7 +1135,7 @@ async fn poll_position(state: State, bus_name: String, mut cancel: CancelRx) {
             .iface("org.freedesktop.DBus.Properties")
             .method("Get")
             .args((PLAYER_IFACE, "Position"))
-            .send::<OwnedValue>()
+            .send::<OwnedVariant>()
             .await;
 
         let pos_us = match pos_result {
@@ -1398,7 +1398,7 @@ const PLAYER_IFACE: &str = "org.mpris.MediaPlayer2.Player";
 /// Helper: read a single D-Bus property via `org.freedesktop.DBus.Properties.Get`.
 ///
 /// The reply body is always a `Variant` (signature `v`), so we deserialize as
-/// `OwnedValue` first and unwrap to the requested `T` via `TryFrom`. Asking
+/// `OwnedVariant` first and unwrap to the requested `T` via `TryFrom`. Asking
 /// zbus to deserialize the body directly as e.g. `bool` or `String` fails
 /// with `SignatureMismatch` because the wire signature is `v`, not `b`/`s`.
 async fn get_property<T>(
@@ -1407,14 +1407,14 @@ async fn get_property<T>(
     prop: &'static str,
 ) -> Result<T, hytte_bus::BusError>
 where
-    T: TryFrom<OwnedValue> + 'static,
+    T: TryFrom<OwnedVariant> + 'static,
 {
-    let v: OwnedValue = call(BusKind::Session, bus_name)
+    let v: OwnedVariant = call(BusKind::Session, bus_name)
         .at_path(MPRIS_PATH)
         .iface("org.freedesktop.DBus.Properties")
         .method("Get")
         .args((iface, prop))
-        .send::<OwnedValue>()
+        .send::<OwnedVariant>()
         .await?;
     T::try_from(v).map_err(|_| hytte_bus::BusError::Permanent {
         reason: format!("type mismatch reading {iface}.{prop}"),
@@ -1480,7 +1480,7 @@ async fn read_player_props(bus_name: &str, identity: Option<String>) -> Player {
 /// The (I/O-touching) bus fetch lives here; the pure field extraction is
 /// delegated to [`parse::parse_metadata`].
 async fn read_metadata(bus_name: &str) -> (String, String, String, String, u64, Option<String>) {
-    match get_property::<OwnedValue>(bus_name, PLAYER_IFACE, "Metadata").await {
+    match get_property::<OwnedVariant>(bus_name, PLAYER_IFACE, "Metadata").await {
         Ok(raw) => parse::parse_metadata(raw),
         Err(_) => (
             String::new(),
@@ -1800,7 +1800,6 @@ mod tests {
             "org.freedesktop.DBus",
             "NameOwnerChanged",
         )
-        .expect("signal builder")
         .build(&(name.to_owned(), String::new(), new_owner.to_owned()))
         .expect("build NameOwnerChanged message");
         SignalItem::Event(SignalEvent {

@@ -38,8 +38,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
+use zbus::OwnedObjectPath;
 use zbus::connection::Builder;
-use zbus::zvariant::OwnedObjectPath;
 
 /// Upper bound on any one wait. A liveness guard, not a latency assertion:
 /// the same number as this crate's other broker tests.
@@ -328,11 +328,8 @@ async fn fake_upower(
     let marker_at = laptop.marker.then_some(1_000);
     let history = || Some(rows(3, 57.0, DISCHARGING, None));
     Builder::address(bus.address.as_str())
-        .expect("parse ephemeral bus address")
         .name(UPOWER_NAME)
-        .expect("a well-known name")
         .serve_at(MANAGER_PATH, manager)
-        .expect("stage the manager")
         .serve_at(
             DISPLAY_DEVICE_PATH,
             device(
@@ -344,7 +341,6 @@ async fn fake_upower(
                 history(),
             ),
         )
-        .expect("stage the display device")
         .serve_at(
             BAT0,
             device(
@@ -356,14 +352,11 @@ async fn fake_upower(
                 Some(rows(3, 8.5, DISCHARGING, None)),
             ),
         )
-        .expect("stage BAT0")
         .serve_at(AC, device(AC, KIND_LINE_POWER, true, false, None, None))
-        .expect("stage the AC adapter")
         .serve_at(
             MOUSE,
             device(MOUSE, KIND_BATTERY, false, true, history(), history()),
         )
-        .expect("stage the mouse")
         .serve_at(
             BAT1,
             device(
@@ -375,7 +368,6 @@ async fn fake_upower(
                 None,
             ),
         )
-        .expect("stage BAT1")
         .build()
         .await
         .expect("the scripted upower connects")
@@ -712,16 +704,13 @@ async fn a_week_old_plateau_draws_the_live_percentage_over_a_real_bus() {
     let asked: Asked = Arc::default();
     let path = |p: &str| OwnedObjectPath::try_from(p).expect("an object path");
     let upower = Builder::address(bus.address.as_str())
-        .expect("parse ephemeral bus address")
         .name(UPOWER_NAME)
-        .expect("a well-known name")
         .serve_at(
             MANAGER_PATH,
             FakeManager {
                 devices: vec![path(BAT0)],
             },
         )
-        .expect("stage the manager")
         .serve_at(
             BAT0,
             FakeDevice {
@@ -736,7 +725,6 @@ async fn a_week_old_plateau_draws_the_live_percentage_over_a_real_bus() {
                 leave: Leave::default(),
             },
         )
-        .expect("stage BAT0")
         .build()
         .await
         .expect("the scripted upower connects");

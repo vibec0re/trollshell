@@ -37,7 +37,7 @@ impl FdVendor {
     /// Create a fresh `socketpair`, stash the peer end for the test to use, and
     /// hand back the other end as a `UNIX_FD` — the same shape as logind's
     /// `Inhibit` reply (a single `h`).
-    fn get_fd(&self) -> zbus::fdo::Result<zbus::zvariant::OwnedFd> {
+    fn get_fd(&self) -> zbus::fdo::Result<zbus::OwnedFd> {
         let (peer, give) =
             UnixStream::pair().map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
         *self.peer.lock().expect("peer slot poisoned") = Some(peer);
@@ -49,11 +49,8 @@ impl FdVendor {
 /// the client will call, with the mock interface mounted.
 async fn serve_vendor(address: &str, peer: PeerSlot) -> zbus::Connection {
     Builder::address(address)
-        .expect("parse ephemeral bus address")
         .name("mov.vibec0re.test.fdvendor")
-        .expect("request well-known name")
         .serve_at("/mov/vibec0re/test/FdVendor", FdVendor { peer })
-        .expect("mount FdVendor")
         .build()
         .await
         .expect("build vendor connection")

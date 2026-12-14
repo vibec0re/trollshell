@@ -42,11 +42,8 @@ impl Counter {
 /// connection alive for as long as the interface must stay reachable.
 async fn serve_counter(address: &str, value: u32) -> zbus::Connection {
     zbus::connection::Builder::address(address)
-        .expect("parse bus address")
         .name(COUNTER_NAME)
-        .expect("request Counter well-known name")
         .serve_at(COUNTER_PATH, Counter { value })
-        .expect("serve Counter interface")
         .build()
         .await
         .expect("build Counter server connection")

@@ -47,9 +47,7 @@ async fn peer_gone_then_back() {
 
     // Stand up a peer that owns "mov.vibec0re.test.Vanishable".
     let peer = zbus::connection::Builder::address(address.as_str())
-        .unwrap()
         .name("mov.vibec0re.test.Vanishable")
-        .unwrap()
         .build()
         .await
         .unwrap();
@@ -115,11 +113,8 @@ async fn call_times_out_on_slow_peer() {
     let address = guard.address.clone();
 
     let _peer = zbus::connection::Builder::address(address.as_str())
-        .unwrap()
         .name("mov.vibec0re.test.Slowpoke")
-        .unwrap()
         .serve_at("/", Slowpoke)
-        .unwrap()
         .build()
         .await
         .unwrap();
@@ -240,11 +235,8 @@ async fn a_proxy_transport_error_is_settled_even_once_the_deadline_has_passed() 
 
     let (conn, guard) = ephemeral_bus().await;
     let peer = zbus::connection::Builder::address(guard.address.as_str())
-        .unwrap()
         .name("mov.vibec0re.test.Slowpoke")
-        .unwrap()
         .serve_at("/", Slowpoke)
-        .unwrap()
         .build()
         .await
         .unwrap();
@@ -288,4 +280,42 @@ async fn a_proxy_transport_error_is_settled_even_once_the_deadline_has_passed() 
     tokio::time::timeout(Duration::from_secs(1), woken.notified())
         .await
         .expect("the supervisor must be woken");
+}
+
+/// An error reply to a `BusProxy::call` keeps its D-Bus name (#1469). zbus 6
+/// reports a reply whose name `zbus::fdo::Error` defines, such as the bus's
+/// own `NameHasNoOwner`, as `zbus::Error::FDO` rather than the `MethodError`
+/// zbus 5 gave, and `BusProxy::call` re-tags it so `dbus_name` still carries
+/// the name every caller in the workspace matches on. It is an answer, not a
+/// lost connection, so the pooled connection stays installed.
+///
+/// **Falsification:** drop `.map_err(reply_error)` from `BusProxy::call` and
+/// `dbus_name` comes back `None`.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_error_reply_to_a_proxy_call_keeps_its_name() {
+    let (conn, _guard) = ephemeral_bus().await;
+    let shared = SharedConnection::for_test_session(conn);
+    shared.spawn_supervisor_for_test();
+
+    let proxy = proxy_with(&shared, "org.freedesktop.DBus")
+        .at_path("/org/freedesktop/DBus")
+        .iface("org.freedesktop.DBus")
+        .build()
+        .await
+        .expect("build proxy");
+
+    let answer: Result<String, hytte_bus::BusError> = proxy
+        .call("GetNameOwner", &("mov.vibec0re.test.NobodyOwnsThis",))
+        .await;
+    match answer {
+        Err(hytte_bus::BusError::Permanent { dbus_name, .. }) => assert_eq!(
+            dbus_name.as_deref(),
+            Some("org.freedesktop.DBus.Error.NameHasNoOwner")
+        ),
+        other => panic!("expected the bus's NameHasNoOwner, got {other:?}"),
+    }
+    assert!(
+        shared.is_connected_for_test().await,
+        "an error reply must not clear the pooled connection"
+    );
 }

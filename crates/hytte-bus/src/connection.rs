@@ -473,7 +473,7 @@ pub mod test_support {
     /// Whatever zbus returns for an address it cannot parse or a bus it
     /// cannot reach.
     pub async fn connect(address: &str) -> zbus::Result<Connection> {
-        super::build_pooled(Builder::address(address)?).await
+        super::build_pooled(Builder::address(address)).await
     }
 
     /// Test-only: the process-wide pooled connection for `kind` — the
@@ -921,19 +921,24 @@ async fn supervisor_loop(
 /// `clippy.toml` bans `Connection::session`/`system` and, since #1423, the
 /// `Builder::session`/`system` this calls, so the `allow` below marks the one
 /// place either may appear. It no longer calls `Connection::session`/`system`:
-/// those are `Builder::session()?.build()` and `Builder::system()?.build()`,
-/// which is exactly the shape that cannot stage an interface, so it takes the
-/// builders and hands them to [`build_pooled`] — and builds and mounts nothing
-/// itself, which `tests::open_connection_builds_only_through_build_pooled`
-/// pins.
+/// those are `Builder::session().build()` and `Builder::system().build()`
+/// (`zbus-6.6.0/src/connection/mod.rs:1577-1584`), which is exactly the shape
+/// that cannot stage an interface, so it takes the builders and hands them to
+/// [`build_pooled`] — and builds and mounts nothing itself, which
+/// `tests::open_connection_builds_only_through_build_pooled` pins.
+///
+/// Since zbus 6 the builders cannot fail (#1469): a bus address that cannot be
+/// found is recorded in the builder and reported by `build()`
+/// (`connection/builder.rs:133-151`, `:770-776`), so it reaches the supervisor
+/// as the same `Err` from the same `await`, through the same backoff.
 #[allow(
     clippy::disallowed_methods,
     reason = "the one production site that opens a pooled connection; the builder goes straight into build_pooled (#1423)"
 )]
 async fn open_connection(kind: BusKind) -> Result<Connection, zbus::Error> {
     let builder = match kind {
-        BusKind::Session => Builder::session()?,
-        BusKind::System => Builder::system()?,
+        BusKind::Session => Builder::session(),
+        BusKind::System => Builder::system(),
     };
     build_pooled(builder).await
 }
@@ -946,51 +951,57 @@ async fn open_connection(kind: BusKind) -> Result<Connection, zbus::Error> {
 /// supervisor's connect path, first connect and reconnect alike) and
 /// `test_support::connect` both come through here.
 ///
-/// All line numbers below are zbus 5.14.0, the version this workspace pins.
+/// All line numbers below are zbus 6.6.0, the version this workspace pins. They
+/// were re-read against it for #1469: the mechanism is the one #1423 found in
+/// zbus 5.14.0, at new places.
 ///
 /// ## The window this closes
 ///
 /// zbus creates its object server lazily, and the object server's dispatch task
 /// is the only consumer of inbound `MethodCall` messages: it subscribes by adding
 /// a `msg_type=MethodCall, destination=<our unique name>` rule to the
-/// connection's routing table (`connection/mod.rs:960-991`). The socket reader
+/// connection's routing table (`connection/mod.rs:1243-1292`). The socket reader
 /// hands each message to whichever rules exist at that instant and never replays
-/// it (`connection/socket_reader.rs:48-97`), and no arm anywhere answers an
+/// it (`connection/socket_reader.rs:103-176`), and no arm anywhere answers an
 /// unclaimed call with an error. So a call read before that rule exists is
 /// **dropped with no reply**, and its caller — a zbus call has no reply timeout
-/// unless its connection was built with one — waits forever. That is what #1011
-/// was.
+/// unless its connection was built with one (`connection/mod.rs:535-539`) —
+/// waits forever. That is what #1011 was.
 ///
-/// `Builder::build_` (`connection/builder.rs:447-498`) has a barrier against
+/// `Builder::build_` (`connection/builder.rs:786-877`) has a barrier against
 /// exactly this, and applies it only when the builder has at least one
-/// interface staged (`Builder::serve_at`, `:345`): it registers the interfaces,
+/// interface staged (`Builder::serve_at`, `:509`): it registers the interfaces,
 /// spawns the dispatch task with a `started_event`, awaits that event — which
-/// the task notifies on the line after its `add_match` returns
-/// (`connection/mod.rs:991`) — and only then starts the socket reader
-/// (`builder.rs:464-485`). With nothing staged it skips all of that and starts
+/// the task notifies once its `add_match` has returned
+/// (`connection/mod.rs:1264`, `:1290-1292`) — and only then starts the socket
+/// reader (`builder.rs:830-869`). With nothing staged it skips all of that and starts
 /// the reader at once. Staging [`Ready`] is what buys the barrier: by the time
 /// anything can be read from this connection, every inbound method call has a
 /// consumer. The wait cannot hang: `add_match`'s only early return is "the
-/// socket reader has errored out", read off a sender map `Connection::new`
-/// seeds before any of this (`connection/mod.rs:1053-1059`, `:1167-1181`).
+/// socket reader has ended", read off a sender map `Connection::new` seeds
+/// before any of this (`connection/mod.rs:1369-1371`, `:1393-1396`,
+/// `:1507-1510`). (zbus 6 has a third, the handover feature's stop check at
+/// `:1366-1367`; that feature is not enabled here.)
 ///
 /// Three things make that enough for everything mounted *later*, not just for
 /// [`Ready`]:
 ///
 /// - The rule is per connection, not per path. It matches every `MethodCall`
 ///   addressed to us — a well-known destination included
-///   (`match_rule/mod.rs:207-208`) — and `ObjectServer::dispatch_call` looks the
-///   path up only when the message is dispatched (`object_server/mod.rs:343-395`).
+///   (`match_rule/mod.rs:226-227`, `:272-280`) — and `ObjectServer::dispatch_call`
+///   looks the path up only when the message is dispatched
+///   (`object_server/mod.rs:605-660`, `:716-744`).
 ///   So an [`export_object`](crate::export_object) or
 ///   [`own_name`](crate::own_name) mounted after the build is served from its
 ///   first message.
 /// - A call that lands *before* that mount is not dropped either. It is
 ///   dispatched, finds no object, and is answered with
-///   `org.freedesktop.DBus.Error.UnknownObject` (`object_server/mod.rs:384`,
-///   `:440-449`): its caller hears "not there yet", which it can retry, rather
+///   `org.freedesktop.DBus.Error.UnknownObject` (`object_server/mod.rs:646-650`,
+///   `:739`): its caller hears "not there yet", which it can retry, rather
 ///   than nothing.
 /// - The unique name is known before the rule is built, because zbus pipelines
-///   `Hello` into the handshake (`connection/handshake/client.rs:203-206`). So
+///   `Hello` into the handshake (`connection/handshake/client.rs:88-89`,
+///   `:200-205`). So
 ///   the rule's `destination` is set, and the earliest moment a peer can learn
 ///   that name — the broker's `NameOwnerChanged` — is already behind the
 ///   barrier.
@@ -1014,7 +1025,7 @@ async fn open_connection(kind: BusKind) -> Result<Connection, zbus::Error> {
 ///
 /// A pooled connection is shared, and what is exported on it is decided later
 /// by its callers, so there is no real interface to stage. zbus's own `Peer`
-/// would do, but it is `pub(crate)` (`fdo/peer.rs:8`). The cost is one object
+/// would do, but it is `pub(crate)` (`fdo/peer.rs:9`). The cost is one object
 /// on the bus, [`READY_INTERFACE`](crate::READY_INTERFACE) at
 /// [`READY_PATH`], with no methods and no properties. It
 /// claims no name, so the system bus needs no policy for it.
@@ -1033,7 +1044,7 @@ async fn open_connection(kind: BusKind) -> Result<Connection, zbus::Error> {
 /// Staging [`Ready`] itself cannot fail: [`READY_PATH`] is a valid object path
 /// (`ready.rs`'s tests pin it).
 async fn build_pooled(builder: Builder<'_>) -> Result<Connection, zbus::Error> {
-    builder.serve_at(READY_PATH, Ready)?.build().await
+    builder.serve_at(READY_PATH, Ready).build().await
 }
 
 #[cfg(test)]

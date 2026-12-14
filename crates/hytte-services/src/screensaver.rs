@@ -1443,9 +1443,7 @@ mod system_tests {
     /// the zbus startup race that makes the difference (#756).
     async fn mount(guard: &BusGuard, iface: ScreenSaverIface) -> (Connection, String) {
         let server = Builder::address(guard.address.as_str())
-            .expect("parse ephemeral bus address")
             .serve_at(PATH_CANONICAL, iface)
-            .expect("stage ScreenSaverIface at PATH_CANONICAL")
             .build()
             .await
             .expect("connect screensaver host to ephemeral bus");
@@ -1467,14 +1465,11 @@ mod system_tests {
         let rule = zbus::MatchRule::builder()
             .msg_type(zbus::message::Type::Signal)
             .sender("org.freedesktop.DBus")
-            .expect("valid sender")
             .path("/org/freedesktop/DBus")
-            .expect("valid path")
             .interface("org.freedesktop.DBus")
-            .expect("valid interface")
             .member("NameOwnerChanged")
-            .expect("valid member")
-            .build();
+            .build()
+            .expect("a valid match rule");
         let stream = zbus::MessageStream::for_match_rule(rule, conn, None)
             .await
             .expect("subscribe to NameOwnerChanged on the ephemeral bus");
@@ -1485,7 +1480,6 @@ mod system_tests {
     /// value `#[zbus(header)]`'s `header.sender()` records against a cookie.
     async fn client(guard: &BusGuard) -> (Connection, String) {
         let conn = Builder::address(guard.address.as_str())
-            .expect("parse ephemeral bus address")
             .build()
             .await
             .expect("connect client to ephemeral bus");

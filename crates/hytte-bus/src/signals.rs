@@ -565,7 +565,12 @@ async fn run_subscription(ctx: RunCtx) {
                 let signal_name = signal_name.clone();
                 async move {
                     let proxy = zbus::Proxy::new_owned(conn, dest, path, iface).await?;
-                    proxy.receive_signal(signal_name).await
+                    // `AddMatch` is a method call answered straight into a
+                    // `zbus::Result`; see `reply_error` (#1469).
+                    proxy
+                        .receive_signal(signal_name)
+                        .await
+                        .map_err(crate::error::reply_error)
                 }
             })
             .await;
@@ -647,7 +652,6 @@ mod tests {
 
     fn event(value: u32) -> Arc<SignalItem> {
         let body = zbus::Message::signal("/t", "t.I", "Ping")
-            .expect("signal builder")
             .build(&value)
             .expect("build signal message");
         Arc::new(SignalItem::Event(SignalEvent {

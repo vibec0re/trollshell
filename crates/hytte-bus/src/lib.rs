@@ -8,11 +8,16 @@
 //! A task that starts a call on a pooled connection and then awaits a second
 //! call on the same bus, without polling the first, can deadlock itself. zbus's
 //! write lock is a fair tokio mutex, which hands the lock to the first waiter
-//! even if that waiter is never polled, and its method-return queue is 8 deep,
-//! so a reply nobody reads stalls the socket reader for every call on the
-//! connection. That is the hang #1657 fixed in the iwd watcher: an in-flight
-//! `RegisterAgent` held as one `select!` arm while another arm's handler
-//! awaited a read. It hung 3 runs in 60.
+//! even if that waiter is never polled (zbus 6.6.0 takes `tokio::sync::Mutex`
+//! under its `tokio` feature, `runtime/locks.rs:8-9`, and holds it across the
+//! write, `connection/mod.rs:344-346`). That is the hang #1657 fixed in the
+//! iwd watcher: an in-flight `RegisterAgent` held as one `select!` arm while
+//! another arm's handler awaited a read. It hung 3 runs in 60. Under zbus 5 a
+//! reply nobody read also stalled the socket reader once the connection's
+//! method-return queue (8 deep) filled; zbus 6 hands each reply to its own
+//! call's one-slot channel without waiting
+//! (`connection/pending_method_calls.rs:33`, `:160-162`), so that half is gone
+//! and the write lock is what is left (#1469).
 //!
 //! So never hold an in-flight call future unpolled while the same task awaits
 //! another call on the same bus: poll both (`join!`, or a `select!` that keeps
@@ -111,8 +116,8 @@ where
         + Send
         + Sync
         + 'static
-        + TryFrom<zbus::zvariant::OwnedValue, Error = zbus::zvariant::Error>
-        + for<'v> TryFrom<zbus::zvariant::Value<'v>, Error = zbus::zvariant::Error>,
+        + TryFrom<zbus::OwnedVariant, Error = zbus::Error>
+        + for<'v> TryFrom<zbus::Variant<'v>, Error = zbus::Error>,
 {
     property::property_with(connection::for_kind(bus), destination)
 }

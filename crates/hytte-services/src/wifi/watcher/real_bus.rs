@@ -28,7 +28,7 @@ use std::time::Duration;
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
-use zbus::zvariant::{OwnedObjectPath, OwnedValue};
+use zbus::{OwnedObjectPath, OwnedVariant};
 
 /// Set on a child to the test it is to run.
 const CHILD_ENV: &str = "HYTTE_IWD_REAL_BUS_CHILD";
@@ -42,10 +42,10 @@ const BUDGET: Duration = Duration::from_secs(30);
 /// Upper bound on a whole child process.
 const CHILD_BUDGET: Duration = Duration::from_mins(2);
 
-type Props = HashMap<String, OwnedValue>;
+type Props = HashMap<String, OwnedVariant>;
 type Ifaces = HashMap<String, Props>;
 
-fn v<T: Into<zbus::zvariant::Value<'static>>>(x: T) -> OwnedValue {
+fn v<T: Into<zbus::Variant<'static>>>(x: T) -> OwnedVariant {
     x.into().try_to_owned().expect("an owned value")
 }
 
@@ -56,8 +56,8 @@ fn clone_props(props: &Props) -> Props {
         .collect()
 }
 
-fn path(p: &str) -> OwnedValue {
-    v(zbus::zvariant::ObjectPath::try_from(p.to_owned()).expect("an object path"))
+fn path(p: &str) -> OwnedVariant {
+    v(zbus::ObjectPath::try_from(p.to_owned()).expect("an object path"))
 }
 
 // ── The broker and the re-exec ──────────────────────────────────────────────
@@ -324,7 +324,6 @@ async fn change_station(
 /// leaving) and the calls it answered, as `"<member> <path>"`.
 async fn fake_iwd(address: &str, script: Script) -> (zbus::Connection, Arc<Mutex<Vec<String>>>) {
     let conn = zbus::connection::Builder::address(address)
-        .expect("the broker's address")
         .build()
         .await
         .expect("the scripted iwd connects");
@@ -781,7 +780,6 @@ async fn w4_a_rediscovery_keeps_the_ssid_while_its_network_read_is_out() {
         return run_in_child(TEST, None).await;
     };
     let conn = zbus::connection::Builder::address(address.as_str())
-        .expect("the broker's address")
         .build()
         .await
         .expect("the scripted iwd connects");
@@ -1051,7 +1049,6 @@ async fn w6_start(
 ) -> (Watcher, tokio::task::JoinHandle<()>) {
     let connect = || async {
         zbus::connection::Builder::address(address)
-            .expect("the broker's address")
             .build()
             .await
             .expect("connect to the broker")
@@ -1394,7 +1391,7 @@ async fn w7_fake(
             "Set" if at == ADAPTER => {
                 let (iface, name, value) = msg
                     .body()
-                    .deserialize::<(String, String, OwnedValue)>()
+                    .deserialize::<(String, String, OwnedVariant)>()
                     .expect("Set's (s, s, v)");
                 assert_eq!(
                     (iface.as_str(), name.as_str()),
@@ -1429,7 +1426,6 @@ struct W7Fake {
 /// Start W7's iwd in `state`, then the watcher.
 async fn w7_start(address: &str, state: W7State) -> (W7Fake, Watcher) {
     let conn = zbus::connection::Builder::address(address)
-        .expect("the broker's address")
         .build()
         .await
         .expect("the scripted iwd connects");
@@ -2120,7 +2116,6 @@ async fn w7_a_new_iwd_gets_the_agent() {
     fake.task.abort();
 
     let conn = zbus::connection::Builder::address(address.as_str())
-        .expect("the broker's address")
         .build()
         .await
         .expect("the second iwd connects");
@@ -2363,7 +2358,6 @@ async fn w7_a_registration_iwd_left_behind_starts_nothing_and_the_next_iwd_gets_
     }
     let address = std::env::var("DBUS_SYSTEM_BUS_ADDRESS").expect("the broker's address");
     let conn = zbus::connection::Builder::address(address.as_str())
-        .expect("the broker's address")
         .build()
         .await
         .expect("the first iwd connects");
@@ -2404,7 +2398,6 @@ async fn w7_a_registration_iwd_left_behind_starts_nothing_and_the_next_iwd_gets_
     first_task.abort();
 
     let second = zbus::connection::Builder::address(address.as_str())
-        .expect("the broker's address")
         .build()
         .await
         .expect("the second iwd connects");
@@ -2526,7 +2519,6 @@ async fn w7_an_adapter_unplugged_during_the_pause_leaves_the_panel() {
         return run_in_child(TEST, None).await;
     };
     let conn = zbus::connection::Builder::address(address.as_str())
-        .expect("the broker's address")
         .build()
         .await
         .expect("the scripted iwd connects");
@@ -2840,7 +2832,6 @@ async fn w8_with_two_stations_a_rediscovery_keeps_the_published_one() {
         return run_in_child(TEST, None).await;
     };
     let conn = zbus::connection::Builder::address(address.as_str())
-        .expect("the broker's address")
         .build()
         .await
         .expect("the scripted iwd connects");

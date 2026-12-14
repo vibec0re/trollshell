@@ -245,8 +245,8 @@ where
         + Send
         + Sync
         + 'static
-        + TryFrom<zbus::zvariant::OwnedValue, Error = zbus::zvariant::Error>
-        + for<'v> TryFrom<zbus::zvariant::Value<'v>, Error = zbus::zvariant::Error>,
+        + TryFrom<zbus::OwnedVariant, Error = zbus::Error>
+        + for<'v> TryFrom<zbus::Variant<'v>, Error = zbus::Error>,
 {
     property::<T>(BusKind::System, UPOWER_NAME)
         .at_path(DISPLAY_DEVICE_PATH)
@@ -264,8 +264,8 @@ where
         + Send
         + Sync
         + 'static
-        + TryFrom<zbus::zvariant::OwnedValue, Error = zbus::zvariant::Error>
-        + for<'v> TryFrom<zbus::zvariant::Value<'v>, Error = zbus::zvariant::Error>,
+        + TryFrom<zbus::OwnedVariant, Error = zbus::Error>
+        + for<'v> TryFrom<zbus::Variant<'v>, Error = zbus::Error>,
 {
     property::<T>(BusKind::System, UPOWER_NAME)
         .at_path(MANAGER_PATH)
@@ -310,8 +310,8 @@ fn bind_prop_field<T>(
         + Send
         + Sync
         + 'static
-        + TryFrom<zbus::zvariant::OwnedValue, Error = zbus::zvariant::Error>
-        + for<'v> TryFrom<zbus::zvariant::Value<'v>, Error = zbus::zvariant::Error>,
+        + TryFrom<zbus::OwnedVariant, Error = zbus::Error>
+        + for<'v> TryFrom<zbus::Variant<'v>, Error = zbus::Error>,
 {
     spawn_supervised("upower", move || {
         let prop = prop.clone();

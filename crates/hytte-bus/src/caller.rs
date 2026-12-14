@@ -26,7 +26,7 @@
 //! D-Bus-activatable daemon. It reuses a connection zbus handed the method; it
 //! builds none.
 
-use crate::error::BusError;
+use crate::error::{BusError, reply_error};
 use std::time::Duration;
 
 /// How long the owner lookup may take before the call is refused. The bus
@@ -142,10 +142,13 @@ async fn name_owner(conn: &zbus::Connection, name: &str) -> Result<String, BusEr
         "GetNameOwner",
         &args,
     );
+    // `reply_error` before the mapping: zbus 6 reports the bus's
+    // `NameHasNoOwner` as an `Error::FDO`, which would otherwise lose the
+    // `dbus_name` the refusal carries (#1469).
     let reply = tokio::time::timeout(OWNER_LOOKUP_TIMEOUT, asked)
         .await
         .map_err(|_| zbus::Error::Failure("GetNameOwner timed out".into()))
-        .and_then(|reply| reply)
+        .and_then(|reply| reply.map_err(reply_error))
         .map_err(BusError::from_zbus)?;
     reply
         .body()

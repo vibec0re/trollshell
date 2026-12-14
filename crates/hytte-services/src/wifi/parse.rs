@@ -5,7 +5,7 @@
 
 use futures_signals::signal::Mutable;
 use std::collections::HashMap;
-use zbus::zvariant::OwnedValue;
+use zbus::OwnedVariant;
 
 use crate::wifi::types::{Adapter, Station, StationState};
 
@@ -18,13 +18,13 @@ pub(super) const IWD_ADAPTER_IFACE: &str = "net.connman.iwd.Adapter";
 pub(super) const IWD_STATION_IFACE: &str = "net.connman.iwd.Station";
 
 pub(super) type ManagedObjects =
-    HashMap<zbus::zvariant::OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>>;
+    HashMap<zbus::OwnedObjectPath, HashMap<String, HashMap<String, OwnedVariant>>>;
 
 // ── Generic property extractors ───────────────────────────────────────────────
 
-pub(super) fn property<T>(props: &HashMap<String, OwnedValue>, key: &str) -> Option<T>
+pub(super) fn property<T>(props: &HashMap<String, OwnedVariant>, key: &str) -> Option<T>
 where
-    T: TryFrom<OwnedValue>,
+    T: TryFrom<OwnedVariant>,
 {
     props
         .get(key)
@@ -32,24 +32,24 @@ where
         .and_then(|v| T::try_from(v).ok())
 }
 
-/// Extract a string property, falling back to `zvariant::Str` on type mismatch.
+/// Extract a string property, falling back to `zbus::Str` on type mismatch.
 ///
-/// This handles both `String` and `zvariant::Str` variants gracefully via
+/// This handles both `String` and `zbus::Str` variants gracefully via
 /// `try_clone().ok()`, so a malformed or uncloneable value from iwd just
 /// returns an empty string rather than aborting.
-pub(super) fn prop_str(props: &HashMap<String, OwnedValue>, key: &str) -> String {
+pub(super) fn prop_str(props: &HashMap<String, OwnedVariant>, key: &str) -> String {
     if let Some(s) = property::<String>(props, key) {
         return s;
     }
     props
         .get(key)
         .and_then(|v| v.try_clone().ok())
-        .and_then(|v| zbus::zvariant::Str::try_from(v).ok())
+        .and_then(|v| zbus::Str::try_from(v).ok())
         .map(|s| s.to_string())
         .unwrap_or_default()
 }
 
-pub(super) fn prop_bool(props: &HashMap<String, OwnedValue>, key: &str) -> bool {
+pub(super) fn prop_bool(props: &HashMap<String, OwnedVariant>, key: &str) -> bool {
     property::<bool>(props, key).unwrap_or(false)
 }
 
@@ -108,7 +108,7 @@ pub(super) fn removed_from_event(
 ) -> Removed {
     let Ok((path, removed_ifaces)) = msg
         .body()
-        .deserialize::<(zbus::zvariant::OwnedObjectPath, Vec<String>)>()
+        .deserialize::<(zbus::OwnedObjectPath, Vec<String>)>()
     else {
         return Removed::Other;
     };
@@ -131,8 +131,8 @@ pub(super) fn removed_from_event(
 /// (`station_netdev_watch`'s `NETDEV_WATCH_EVENT_UP`, `src/station.c:5936-5939`).
 pub(super) fn adds_station_or_adapter(msg: &zbus::Message) -> bool {
     type Added = (
-        zbus::zvariant::OwnedObjectPath,
-        HashMap<String, HashMap<String, OwnedValue>>,
+        zbus::OwnedObjectPath,
+        HashMap<String, HashMap<String, OwnedVariant>>,
     );
     msg.body()
         .deserialize::<Added>()
@@ -158,7 +158,7 @@ pub(super) fn adds_station_or_adapter(msg: &zbus::Message) -> bool {
 /// while the station stays on the same network, blank otherwise until the
 /// network read the caller makes next names the new one.
 pub(super) fn apply_station_props_delta(
-    changed: &HashMap<String, OwnedValue>,
+    changed: &HashMap<String, OwnedVariant>,
     invalidated: &[String],
     station_mutable: &Mutable<Option<Station>>,
 ) {
@@ -171,7 +171,7 @@ pub(super) fn apply_station_props_delta(
     for (key, value) in changed {
         match key.as_str() {
             "State" => {
-                // `prop_str` handles both `String` and `zvariant::Str`
+                // `prop_str` handles both `String` and `zbus::Str`
                 // variants gracefully via `try_clone().ok()`, so a
                 // malformed or uncloneable value from iwd just leaves the
                 // station state unchanged rather than aborting the shell.
@@ -185,7 +185,7 @@ pub(super) fn apply_station_props_delta(
                 let path = value
                     .try_clone()
                     .ok()
-                    .and_then(|v| zbus::zvariant::OwnedObjectPath::try_from(v).ok())
+                    .and_then(|v| zbus::OwnedObjectPath::try_from(v).ok())
                     .map(|p| p.as_str().to_string());
                 st.connected_network = path.filter(|p| !p.is_empty() && p != "/");
             }
@@ -208,7 +208,7 @@ pub(super) fn apply_station_props_delta(
 /// answer (iwd 3.12 `src/wiphy.c:2522-2533`, `:2594-2617`), so iwd never
 /// invalidates either.
 pub(super) fn apply_adapter_props_delta(
-    changed: &HashMap<String, OwnedValue>,
+    changed: &HashMap<String, OwnedVariant>,
     adapter_mutable: &Mutable<Option<Adapter>>,
 ) {
     let mut guard = adapter_mutable.lock_mut();
@@ -226,7 +226,7 @@ pub(super) fn apply_adapter_props_delta(
 
 /// The adapter at `path`, from its `net.connman.iwd.Adapter` properties: a
 /// snapshot's, or a re-read's ([`super::client::refresh_adapter`]).
-pub(super) fn adapter_from_props(path: &str, props: &HashMap<String, OwnedValue>) -> Adapter {
+pub(super) fn adapter_from_props(path: &str, props: &HashMap<String, OwnedVariant>) -> Adapter {
     Adapter {
         path: path.to_owned(),
         powered: prop_bool(props, "Powered"),
@@ -240,7 +240,7 @@ pub(super) struct Discovered {
     pub(super) managed: ManagedObjects,
     /// The station ([`station_in`]), `None` while iwd has none: the adapter
     /// is powered off, or iwd has no netdev up at all.
-    pub(super) station: Option<zbus::zvariant::OwnedObjectPath>,
+    pub(super) station: Option<zbus::OwnedObjectPath>,
     /// The adapter ([`adapter_in`]), `None` when iwd has none to publish.
     pub(super) adapter: Option<Adapter>,
 }
@@ -273,7 +273,7 @@ pub(super) fn discovered(
 pub(super) fn station_in(
     managed: &ManagedObjects,
     kept: Option<&str>,
-) -> Option<zbus::zvariant::OwnedObjectPath> {
+) -> Option<zbus::OwnedObjectPath> {
     let stations = managed
         .iter()
         .filter(|(_, ifaces)| ifaces.contains_key(IWD_STATION_IFACE))
@@ -396,7 +396,7 @@ pub(super) fn with_kept_ssid(previous: Option<&Station>, parsed: Station) -> Sta
 /// follows sets it either way.
 pub(super) fn refresh_station_from_managed(
     managed: &ManagedObjects,
-    station_path: &zbus::zvariant::OwnedObjectPath,
+    station_path: &zbus::OwnedObjectPath,
     station_mutable: &Mutable<Option<Station>>,
 ) {
     let path_str = station_path.as_str();
@@ -414,7 +414,7 @@ pub(super) fn refresh_station_from_managed(
     let connected_network = station_props
         .get("ConnectedNetwork")
         .and_then(|v| v.try_clone().ok())
-        .and_then(|v| zbus::zvariant::OwnedObjectPath::try_from(v).ok())
+        .and_then(|v| zbus::OwnedObjectPath::try_from(v).ok())
         .map(|p| p.as_str().to_string())
         .filter(|p| !p.is_empty() && p != "/");
 
@@ -499,12 +499,12 @@ mod tests {
             connected_network: None,
             connected_ssid: None,
         }));
-        let mut changed: HashMap<String, OwnedValue> = HashMap::new();
+        let mut changed: HashMap<String, OwnedVariant> = HashMap::new();
         // A value that cannot be decoded as a station state string: insert a
         // raw bool instead of the expected string type.
         changed.insert(
             "State".to_string(),
-            OwnedValue::try_from(zbus::zvariant::Value::from(true)).unwrap(),
+            OwnedVariant::try_from(zbus::Variant::from(true)).unwrap(),
         );
         // Must not panic; the unrecognised state falls back to Disconnected.
         apply_station_props_delta(&changed, &[], &station);
@@ -623,17 +623,17 @@ mod tests {
     /// iwd's `GetManagedObjects` answer with the station in `state` on
     /// `network`.
     fn managed_with_station(state: &str, network: Option<&str>) -> ManagedObjects {
-        let owned = |x: zbus::zvariant::Value<'_>| x.try_to_owned().expect("an owned value");
+        let owned = |x: zbus::Variant<'_>| x.try_to_owned().expect("an owned value");
         let mut props = HashMap::from([
             ("State".to_owned(), owned(state.into())),
             ("Scanning".to_owned(), owned(false.into())),
         ]);
         if let Some(network) = network {
-            let path = zbus::zvariant::ObjectPath::try_from(network).expect("an object path");
+            let path = zbus::ObjectPath::try_from(network).expect("an object path");
             props.insert("ConnectedNetwork".to_owned(), owned(path.into()));
         }
         HashMap::from([(
-            zbus::zvariant::OwnedObjectPath::try_from(STATION).expect("an object path"),
+            zbus::OwnedObjectPath::try_from(STATION).expect("an object path"),
             HashMap::from([("net.connman.iwd.Station".to_owned(), props)]),
         )])
     }
@@ -649,7 +649,7 @@ mod tests {
     /// the first assertion fails.
     #[test]
     fn rediscovery_keeps_the_published_ssid_on_the_same_network() {
-        let path = zbus::zvariant::OwnedObjectPath::try_from(STATION).expect("an object path");
+        let path = zbus::OwnedObjectPath::try_from(STATION).expect("an object path");
         let published = || {
             Mutable::new(Some(station(
                 STATION,
@@ -689,20 +689,20 @@ mod tests {
         assert_eq!(st.connected_ssid, None, "nothing was published to keep");
     }
 
-    fn owned<'a>(x: impl Into<zbus::zvariant::Value<'a>>) -> OwnedValue {
+    fn owned<'a>(x: impl Into<zbus::Variant<'a>>) -> OwnedVariant {
         x.into().try_to_owned().expect("an owned value")
     }
 
-    fn object_path(p: &str) -> OwnedValue {
-        owned(zbus::zvariant::ObjectPath::try_from(p).expect("an object path"))
+    fn object_path(p: &str) -> OwnedVariant {
+        owned(zbus::ObjectPath::try_from(p).expect("an object path"))
     }
 
     /// A `PropertiesChanged` delta's changed dict and invalidated list, as
     /// the watcher decodes them from iwd's `(s, a{sv}, as)`.
     fn delta(
-        changed: Vec<(&str, OwnedValue)>,
+        changed: Vec<(&str, OwnedVariant)>,
         invalidated: &[&str],
-    ) -> (HashMap<String, OwnedValue>, Vec<String>) {
+    ) -> (HashMap<String, OwnedVariant>, Vec<String>) {
         (
             changed
                 .into_iter()
@@ -821,15 +821,15 @@ mod tests {
 
     const ADAPTER: &str = "/net/connman/iwd/0";
 
-    fn opath(p: &str) -> zbus::zvariant::OwnedObjectPath {
-        zbus::zvariant::OwnedObjectPath::try_from(p).expect("an object path")
+    fn opath(p: &str) -> zbus::OwnedObjectPath {
+        zbus::OwnedObjectPath::try_from(p).expect("an object path")
     }
 
     /// An object with each of `ifaces`, with `props` on every one.
     fn object(
         ifaces: &[&str],
-        props: &[(&str, OwnedValue)],
-    ) -> HashMap<String, HashMap<String, OwnedValue>> {
+        props: &[(&str, OwnedVariant)],
+    ) -> HashMap<String, HashMap<String, OwnedVariant>> {
         ifaces
             .iter()
             .map(|iface| {
@@ -842,7 +842,7 @@ mod tests {
             .collect()
     }
 
-    fn adapter_object(powered: bool, name: &str) -> HashMap<String, HashMap<String, OwnedValue>> {
+    fn adapter_object(powered: bool, name: &str) -> HashMap<String, HashMap<String, OwnedVariant>> {
         object(
             &["net.connman.iwd.Adapter"],
             &[("Powered", owned(powered)), ("Name", owned(name))],
@@ -1061,13 +1061,12 @@ mod tests {
     }
 
     fn removed(path: &str, ifaces: &[&str]) -> zbus::Message {
-        let path = zbus::zvariant::ObjectPath::try_from(path).expect("an object path");
+        let path = zbus::ObjectPath::try_from(path).expect("an object path");
         zbus::Message::signal(
             "/",
             "org.freedesktop.DBus.ObjectManager",
             "InterfacesRemoved",
         )
-        .expect("signal builder")
         .build(&(path, ifaces))
         .expect("build InterfacesRemoved")
     }
@@ -1164,11 +1163,10 @@ mod tests {
     #[test]
     fn an_add_may_bring_a_station_or_an_adapter() {
         let added = |path: &str, ifaces: &[&str]| {
-            let path = zbus::zvariant::ObjectPath::try_from(path).expect("an object path");
-            let ifaces: HashMap<&str, HashMap<&str, zbus::zvariant::Value<'_>>> =
+            let path = zbus::ObjectPath::try_from(path).expect("an object path");
+            let ifaces: HashMap<&str, HashMap<&str, zbus::Variant<'_>>> =
                 ifaces.iter().map(|i| (*i, HashMap::new())).collect();
             zbus::Message::signal("/", "org.freedesktop.DBus.ObjectManager", "InterfacesAdded")
-                .expect("signal builder")
                 .build(&(path, ifaces))
                 .expect("build InterfacesAdded")
         };
@@ -1199,7 +1197,6 @@ mod tests {
             (
                 "a body that is not InterfacesAdded's",
                 zbus::Message::signal("/", "org.freedesktop.DBus.ObjectManager", "InterfacesAdded")
-                    .expect("signal builder")
                     .build(&(7_u32,))
                     .expect("build"),
                 true,

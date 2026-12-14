@@ -1,7 +1,7 @@
 //! Pure parsers for untrusted MPRIS `Metadata` (`a{sv}`) payloads.
 //!
 //! Everything here is free of I/O: each function takes an in-memory
-//! `zvariant` value fetched elsewhere (the `org.mpris.MediaPlayer2.Player`
+//! `zbus::Variant` value fetched elsewhere (the `org.mpris.MediaPlayer2.Player`
 //! `Metadata` map or one of its entries) and returns typed Rust data,
 //! defaulting rather than panicking on the malformed input arbitrary media
 //! players emit. That makes the whole module independently unit-testable in
@@ -12,7 +12,7 @@
 //! parsers it delegates to are here.
 
 use std::collections::HashMap;
-use zbus::zvariant::OwnedValue;
+use zbus::OwnedVariant;
 
 /// Extract track metadata from a raw `Metadata` property value.
 ///
@@ -24,9 +24,9 @@ use zbus::zvariant::OwnedValue;
 /// This is the pure map-extraction half of the service's `read_metadata`; the
 /// bus call that fetches `raw` is the (I/O-touching) orchestrator in [`super`].
 pub(super) fn parse_metadata(
-    raw: OwnedValue,
+    raw: OwnedVariant,
 ) -> (String, String, String, String, u64, Option<String>) {
-    let Ok(map) = HashMap::<String, OwnedValue>::try_from(raw) else {
+    let Ok(map) = HashMap::<String, OwnedVariant>::try_from(raw) else {
         return (
             String::new(),
             String::new(),
@@ -66,24 +66,24 @@ pub(super) fn parse_metadata(
     (title, artists, album, art_url, length_us, track_id)
 }
 
-/// Parse `xesam:artist` from an `OwnedValue`. The spec says `as` (array of
+/// Parse `xesam:artist` from an `OwnedVariant`. The spec says `as` (array of
 /// strings), but some players send a bare `s` instead, so fall back to reading
 /// the value as a plain String — the same widening the sibling parsers already
 /// do ([`parse_track_id`] accepts `ObjectPath` or `String`, [`parse_length`]
 /// `u64` or `i64`). Anything else yields the empty string.
-fn parse_artist_array(val: Option<&OwnedValue>) -> String {
+fn parse_artist_array(val: Option<&OwnedVariant>) -> String {
     let Some(v) = val else { return String::new() };
     let Ok(owned) = v.try_clone() else {
         return String::new();
     };
 
     // Spec-compliant `as` first.
-    if let Ok(arr) = zbus::zvariant::Array::try_from(owned.clone()) {
+    if let Ok(arr) = zbus::Array::try_from(owned.clone()) {
         let parts: Vec<String> = arr
             .iter()
             .filter_map(|item| {
                 let cloned = item.try_clone().ok()?;
-                String::try_from(OwnedValue::try_from(cloned).ok()?).ok()
+                String::try_from(OwnedVariant::try_from(cloned).ok()?).ok()
             })
             .collect();
         return parts.join(", ");
@@ -93,9 +93,9 @@ fn parse_artist_array(val: Option<&OwnedValue>) -> String {
     String::try_from(owned).unwrap_or_default()
 }
 
-/// Parse `mpris:length` from an `OwnedValue`. The spec says u64 but some
+/// Parse `mpris:length` from an `OwnedVariant`. The spec says u64 but some
 /// players send i64. Saturate negatives to 0.
-fn parse_length(val: Option<&OwnedValue>) -> u64 {
+fn parse_length(val: Option<&OwnedVariant>) -> u64 {
     let Some(v) = val else { return 0 };
     let Ok(owned) = v.try_clone() else { return 0 };
 
@@ -110,12 +110,12 @@ fn parse_length(val: Option<&OwnedValue>) -> u64 {
     0
 }
 
-/// Parse `mpris:trackid` from an `OwnedValue`. May be an `ObjectPath`, a plain
+/// Parse `mpris:trackid` from an `OwnedVariant`. May be an `ObjectPath`, a plain
 /// String, or a Variant wrapping one of those (some players double-wrap the
-/// entry in a nested `Value::Value` rather than sending a bare
+/// entry in a nested `Variant::Variant` rather than sending a bare
 /// `ObjectPath`/`String`). Returns the underlying path/string as a `String`,
 /// or `None` if absent or unparseable.
-fn parse_track_id(val: Option<&OwnedValue>) -> Option<String> {
+fn parse_track_id(val: Option<&OwnedVariant>) -> Option<String> {
     let v = val?;
     let Ok(owned) = v.try_clone() else {
         return None;
@@ -123,7 +123,7 @@ fn parse_track_id(val: Option<&OwnedValue>) -> Option<String> {
     let owned = unwrap_variant(owned)?;
 
     // Try ObjectPath first (most common).
-    if let Ok(path) = zbus::zvariant::OwnedObjectPath::try_from(owned.clone()) {
+    if let Ok(path) = zbus::OwnedObjectPath::try_from(owned.clone()) {
         return Some(path.as_str().to_string());
     }
     // Try plain String.
@@ -133,42 +133,42 @@ fn parse_track_id(val: Option<&OwnedValue>) -> Option<String> {
     None
 }
 
-/// Peel any `Value::Value` variant wrapping around `value`. Some MPRIS
+/// Peel any `Variant::Variant` variant wrapping around `value`. Some MPRIS
 /// players deliver `mpris:trackid` doubly-wrapped in a Variant rather than as
 /// a bare `ObjectPath`/`String`; without peeling, `OwnedObjectPath::try_from`
 /// / `String::try_from` see the wrapper type and fail. Mirrors tray parse's
 /// `unwrap_variant` (#259 / `crates/hytte-services/src/tray/parse.rs`), and
 /// loops to handle repeated wrapping. Returns `None` (rather than panicking)
 /// if re-owning the peeled value fails.
-fn unwrap_variant(value: OwnedValue) -> Option<OwnedValue> {
-    let mut inner: zbus::zvariant::Value<'static> = value.into();
-    while let zbus::zvariant::Value::Value(boxed) = inner {
+fn unwrap_variant(value: OwnedVariant) -> Option<OwnedVariant> {
+    let mut inner: zbus::Variant<'static> = value.into();
+    while let zbus::Variant::Variant(boxed) = inner {
         inner = *boxed;
     }
-    OwnedValue::try_from(inner).ok()
+    OwnedVariant::try_from(inner).ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zbus::zvariant::{ObjectPath, Value};
+    use zbus::{ObjectPath, Variant};
 
     // ── Fixture builders ──────────────────────────────────────────────────────
 
-    /// Serialise any `Into<Value>` into an `OwnedValue`, mirroring what zbus
+    /// Serialise any `Into<Variant>` into an `OwnedVariant`, mirroring what zbus
     /// hands back from a property read.
-    fn owned<T: Into<Value<'static>>>(v: T) -> OwnedValue {
+    fn owned<T: Into<Variant<'static>>>(v: T) -> OwnedVariant {
         v.into().try_to_owned().expect("fixture must serialise")
     }
 
     /// Build an `a{sv}` `Metadata` map from `(key, value)` entries — the exact
     /// shape zbus deserialises the `Metadata` property into.
-    fn metadata(entries: Vec<(&str, Value<'static>)>) -> OwnedValue {
-        let map: HashMap<String, Value<'static>> = entries
+    fn metadata(entries: Vec<(&str, Variant<'static>)>) -> OwnedVariant {
+        let map: HashMap<String, Variant<'static>> = entries
             .into_iter()
             .map(|(k, v)| (k.to_string(), v))
             .collect();
-        Value::from(map)
+        Variant::from(map)
             .try_to_owned()
             .expect("metadata dict must serialise")
     }
@@ -270,14 +270,14 @@ mod tests {
     }
 
     /// The doc comment promises a "Variant wrapping one of those" is handled;
-    /// `parse_track_id` now peels a nested `Value::Value` via `unwrap_variant`
+    /// `parse_track_id` now peels a nested `Variant::Variant` via `unwrap_variant`
     /// (mirroring tray parse's #259 fix) before trying `OwnedObjectPath`/
     /// `String`, so a variant-wrapped trackid resolves to the wrapped path —
     /// closing the doc-vs-code gap the #233 triage flagged.
     #[test]
     fn track_id_variant_wrapped_object_path_peeled() {
         let op = ObjectPath::try_from("/nested/track/1").expect("valid path");
-        let wrapped = Value::Value(Box::new(Value::from(op)));
+        let wrapped = Variant::Variant(Box::new(Variant::from(op)));
         let owned_wrapped = wrapped.try_to_owned().expect("variant serialises");
         assert_eq!(
             parse_track_id(Some(&owned_wrapped)).as_deref(),
@@ -286,12 +286,12 @@ mod tests {
     }
 
     /// `unwrap_variant` loops rather than peeling a single layer, so a
-    /// doubly-wrapped trackid (`Value::Value(Value::Value(ObjectPath))`) also
+    /// doubly-wrapped trackid (`Variant::Variant(Variant::Variant(ObjectPath))`) also
     /// resolves — some players/proxies nest the wrapper more than once.
     #[test]
     fn track_id_double_variant_wrapped_object_path_peeled() {
         let op = ObjectPath::try_from("/nested/track/2").expect("valid path");
-        let wrapped = Value::Value(Box::new(Value::Value(Box::new(Value::from(op)))));
+        let wrapped = Variant::Variant(Box::new(Variant::Variant(Box::new(Variant::from(op)))));
         let owned_wrapped = wrapped.try_to_owned().expect("variant serialises");
         assert_eq!(
             parse_track_id(Some(&owned_wrapped)).as_deref(),
@@ -316,12 +316,12 @@ mod tests {
     fn metadata_full_dict_extracts_all_fields() {
         let op = ObjectPath::try_from("/track/42").expect("valid path");
         let raw = metadata(vec![
-            ("xesam:title", Value::from("Song")),
-            ("xesam:album", Value::from("Album")),
-            ("xesam:artist", Value::from(vec!["Alice", "Bob"])),
-            ("xesam:artUrl", Value::from("file:///art.png")),
-            ("mpris:length", Value::from(180_000_000_u64)),
-            ("mpris:trackid", Value::from(op)),
+            ("xesam:title", Variant::from("Song")),
+            ("xesam:album", Variant::from("Album")),
+            ("xesam:artist", Variant::from(vec!["Alice", "Bob"])),
+            ("xesam:artUrl", Variant::from("file:///art.png")),
+            ("mpris:length", Variant::from(180_000_000_u64)),
+            ("mpris:trackid", Variant::from(op)),
         ]);
 
         let (title, artists, album, art_url, length_us, track_id) = parse_metadata(raw);
@@ -371,8 +371,8 @@ mod tests {
         // Only a title present, and a negative i64 length: title survives, the
         // rest default, length saturates to 0 — no panic on the mixed bag.
         let raw = metadata(vec![
-            ("xesam:title", Value::from("Only Title")),
-            ("mpris:length", Value::from(-1_i64)),
+            ("xesam:title", Variant::from("Only Title")),
+            ("mpris:length", Variant::from(-1_i64)),
         ]);
         let (title, artists, album, art_url, length_us, track_id) = parse_metadata(raw);
         assert_eq!(title, "Only Title");
@@ -388,8 +388,8 @@ mod tests {
         // The widening has to reach the field the service actually reads, not
         // just `parse_artist_array` in isolation.
         let raw = metadata(vec![
-            ("xesam:title", Value::from("Song")),
-            ("xesam:artist", Value::from("Lone Artist")),
+            ("xesam:title", Variant::from("Song")),
+            ("xesam:artist", Variant::from("Lone Artist")),
         ]);
         let (_, artists, ..) = parse_metadata(raw);
         assert_eq!(artists, "Lone Artist");

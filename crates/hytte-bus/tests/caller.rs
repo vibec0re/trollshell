@@ -8,7 +8,7 @@
 
 mod common;
 
-use common::{PROBE_BUDGET, ephemeral_bus};
+use common::{PROBE_BUDGET, ephemeral_bus, reply_error_name};
 use hytte_bus::{BusError, CallerCheck, CallerRefused, caller_check};
 use zbus::Connection;
 use zbus::connection::Builder;
@@ -20,9 +20,7 @@ const DAEMON: &str = "mov.vibec0re.test.Daemon";
 /// A peer that owns [`DAEMON`].
 async fn daemon(address: &str) -> Connection {
     Builder::address(address)
-        .expect("parse ephemeral bus address")
         .name(DAEMON)
-        .expect("a valid well-known name")
         .build()
         .await
         .expect("bring the daemon up")
@@ -31,7 +29,6 @@ async fn daemon(address: &str) -> Connection {
 /// A peer that owns nothing.
 async fn peer(address: &str) -> Connection {
     Builder::address(address)
-        .expect("parse ephemeral bus address")
         .build()
         .await
         .expect("connect a peer")
@@ -157,9 +154,7 @@ async fn check_reads_the_sender_off_a_real_call() {
     // Staged on the builder, so the object server dispatches before anything
     // can be read off the socket (see `common::CALL_BUDGET`).
     let server = Builder::address(guard.address.as_str())
-        .expect("parse ephemeral bus address")
         .serve_at("/mov/vibec0re/test/Gate", gate)
-        .expect("stage the gate")
         .build()
         .await
         .expect("serve the gate");
@@ -183,8 +178,11 @@ async fn check_reads_the_sender_off_a_real_call() {
 
     let intruder = peer(&guard.address).await;
     match knock(&intruder).await {
-        Err(zbus::Error::MethodError(name, _, _)) => {
-            assert_eq!(name.as_str(), "org.freedesktop.DBus.Error.AccessDenied");
+        Err(error) if reply_error_name(&error).is_some() => {
+            assert_eq!(
+                reply_error_name(&error).as_deref(),
+                Some("org.freedesktop.DBus.Error.AccessDenied")
+            );
         }
         other => panic!("expected the intruder to be refused, got {other:?}"),
     }

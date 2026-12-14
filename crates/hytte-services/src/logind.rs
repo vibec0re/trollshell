@@ -31,7 +31,7 @@ use futures_signals::signal::{Mutable, Signal, SignalExt as _};
 use futures_util::StreamExt as _;
 use hytte_bus::{BusError, BusKind, FdLease, PropState};
 use hytte_reactive::runtime;
-use zbus::zvariant::OwnedObjectPath;
+use zbus::OwnedObjectPath;
 
 const LOGIN1_DEST: &str = "org.freedesktop.login1";
 const LOGIN1_PATH: &str = "/org/freedesktop/login1";
@@ -241,7 +241,7 @@ async fn resolve_session_path_with_retry() -> String {
 /// Call a logind `Manager` method returning a single object path.
 async fn manager_object_path<A>(method: &'static str, args: A) -> Result<OwnedObjectPath, BusError>
 where
-    A: serde::Serialize + zbus::zvariant::Type + Send + Sync + Clone + 'static,
+    A: serde::Serialize + zbus::Type + Send + Sync + Clone + 'static,
 {
     hytte_bus::call(BusKind::System, LOGIN1_DEST)
         .at_path(LOGIN1_PATH)

@@ -673,16 +673,15 @@ async fn refresh(
 /// `Missing` is not what it had.
 async fn read_networkd_links() -> Result<Vec<Link>> {
     // ListLinks returns array of (idx: i32, name: String, path: ObjectPath).
-    let list: Vec<(i32, String, zbus::zvariant::OwnedObjectPath)> =
-        call(BusKind::System, NETWORKD_NAME)
-            .at_path(MANAGER_PATH)
-            .iface(MANAGER_IFACE)
-            .method("ListLinks")
-            .no_auto_start()
-            .args(())
-            .send()
-            .await
-            .context("ListLinks")?;
+    let list: Vec<(i32, String, zbus::OwnedObjectPath)> = call(BusKind::System, NETWORKD_NAME)
+        .at_path(MANAGER_PATH)
+        .iface(MANAGER_IFACE)
+        .method("ListLinks")
+        .no_auto_start()
+        .args(())
+        .send()
+        .await
+        .context("ListLinks")?;
 
     let mut out = Vec::with_capacity(list.len());
     for (idx, name, path) in list {
@@ -713,7 +712,7 @@ async fn read_networkd_links() -> Result<Vec<Link>> {
             .method("Get")
             .no_auto_start()
             .args((LINK_IFACE, "OperationalState"))
-            .send::<zbus::zvariant::OwnedValue>()
+            .send::<zbus::OwnedVariant>()
             .await
         {
             Ok(v) => String::try_from(v).unwrap_or_default(),

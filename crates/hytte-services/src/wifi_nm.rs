@@ -37,7 +37,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use tokio::sync::mpsc;
-use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+use zbus::{OwnedObjectPath, OwnedVariant, Variant};
 
 use crate::wifi::{Adapter, Station, StationState, WifiNetwork};
 
@@ -57,7 +57,7 @@ const NM_ACTIVE_CONNECTION_IFACE: &str = "org.freedesktop.NetworkManager.Connect
 
 /// A connection settings dict: `a{sa{sv}}` — setting name → (key → value).
 /// This is exactly the shape `Settings.Connection.GetSettings()` returns.
-type ConnectionSettings = HashMap<String, HashMap<String, OwnedValue>>;
+type ConnectionSettings = HashMap<String, HashMap<String, OwnedVariant>>;
 
 /// A saved `NetworkManager` wired (ethernet) connection profile, surfaced to the
 /// network panel so it can be activated / deactivated / forgotten.
@@ -323,11 +323,11 @@ fn new_wifi_connection_settings(
 ) -> ConnectionSettings {
     /// Wrap a value for the `sv` slot; the conversions here cannot fail for the
     /// concrete string/byte-array inputs this builder uses.
-    fn v(value: impl Into<Value<'static>>) -> OwnedValue {
+    fn v(value: impl Into<Variant<'static>>) -> OwnedVariant {
         value
             .into()
             .try_to_owned()
-            .expect("string/byte-array to OwnedValue is infallible")
+            .expect("string/byte-array to OwnedVariant is infallible")
     }
 
     let id = ssid_bytes_to_string(ssid_bytes).trim().to_string();
@@ -371,9 +371,9 @@ fn strength_to_dbm(strength: u8) -> i16 {
 
 // ── Generic D-Bus property helper ─────────────────────────────────────────────
 
-fn property<T>(props: &HashMap<String, OwnedValue>, key: &str) -> Option<T>
+fn property<T>(props: &HashMap<String, OwnedVariant>, key: &str) -> Option<T>
 where
-    T: TryFrom<OwnedValue>,
+    T: TryFrom<OwnedVariant>,
 {
     props
         .get(key)
@@ -381,7 +381,7 @@ where
         .and_then(|v| T::try_from(v).ok())
 }
 
-fn prop_bytes(props: &HashMap<String, OwnedValue>, key: &str) -> Option<Vec<u8>> {
+fn prop_bytes(props: &HashMap<String, OwnedVariant>, key: &str) -> Option<Vec<u8>> {
     let v = props.get(key)?.try_clone().ok()?;
     <Vec<u8>>::try_from(v).ok()
 }
@@ -400,45 +400,45 @@ async fn get_devices() -> Result<Vec<OwnedObjectPath>, hytte_bus::BusError> {
 
 async fn get_device_props(
     device: &str,
-) -> Result<HashMap<String, OwnedValue>, hytte_bus::BusError> {
+) -> Result<HashMap<String, OwnedVariant>, hytte_bus::BusError> {
     hytte_bus::call(BusKind::System, NM_NAME)
         .at_path(device.to_string())
         .iface(PROPS_IFACE)
         .method("GetAll")
         .args((NM_DEVICE_IFACE,))
-        .send::<HashMap<String, OwnedValue>>()
+        .send::<HashMap<String, OwnedVariant>>()
         .await
 }
 
 async fn get_wireless_props(
     device: &str,
-) -> Result<HashMap<String, OwnedValue>, hytte_bus::BusError> {
+) -> Result<HashMap<String, OwnedVariant>, hytte_bus::BusError> {
     hytte_bus::call(BusKind::System, NM_NAME)
         .at_path(device.to_string())
         .iface(PROPS_IFACE)
         .method("GetAll")
         .args((NM_WIRELESS_IFACE,))
-        .send::<HashMap<String, OwnedValue>>()
+        .send::<HashMap<String, OwnedVariant>>()
         .await
 }
 
-async fn get_manager_props() -> Result<HashMap<String, OwnedValue>, hytte_bus::BusError> {
+async fn get_manager_props() -> Result<HashMap<String, OwnedVariant>, hytte_bus::BusError> {
     hytte_bus::call(BusKind::System, NM_NAME)
         .at_path(NM_PATH)
         .iface(PROPS_IFACE)
         .method("GetAll")
         .args((NM_IFACE,))
-        .send::<HashMap<String, OwnedValue>>()
+        .send::<HashMap<String, OwnedVariant>>()
         .await
 }
 
-async fn get_ap_props(ap: &str) -> Result<HashMap<String, OwnedValue>, hytte_bus::BusError> {
+async fn get_ap_props(ap: &str) -> Result<HashMap<String, OwnedVariant>, hytte_bus::BusError> {
     hytte_bus::call(BusKind::System, NM_NAME)
         .at_path(ap.to_string())
         .iface(PROPS_IFACE)
         .method("GetAll")
         .args((NM_AP_IFACE,))
-        .send::<HashMap<String, OwnedValue>>()
+        .send::<HashMap<String, OwnedVariant>>()
         .await
 }
 
@@ -454,13 +454,13 @@ async fn get_all_access_points(device: &str) -> Result<Vec<OwnedObjectPath>, hyt
 
 async fn get_active_connection_props(
     active: &str,
-) -> Result<HashMap<String, OwnedValue>, hytte_bus::BusError> {
+) -> Result<HashMap<String, OwnedVariant>, hytte_bus::BusError> {
     hytte_bus::call(BusKind::System, NM_NAME)
         .at_path(active.to_string())
         .iface(PROPS_IFACE)
         .method("GetAll")
         .args((NM_ACTIVE_CONNECTION_IFACE,))
-        .send::<HashMap<String, OwnedValue>>()
+        .send::<HashMap<String, OwnedVariant>>()
         .await
 }
 
@@ -468,7 +468,7 @@ async fn get_active_connection_props(
 
 /// Read an object-path property out of a props dict, normalising NM's `"/"`
 /// (no-object) sentinel to `None`.
-fn prop_object_path(props: &HashMap<String, OwnedValue>, key: &str) -> Option<String> {
+fn prop_object_path(props: &HashMap<String, OwnedVariant>, key: &str) -> Option<String> {
     let path = props
         .get(key)
         .and_then(|v| v.try_clone().ok())
@@ -849,7 +849,7 @@ async fn find_wifi_device() -> Option<String> {
 /// connection path so [`crate::wifi::forget`] can `Delete` it.
 fn wifi_network_from_ap_props(
     ap_path: &str,
-    props: &HashMap<String, OwnedValue>,
+    props: &HashMap<String, OwnedVariant>,
     active_ap_path: &str,
     saved: &HashMap<String, String>,
 ) -> Option<WifiNetwork> {
@@ -1217,7 +1217,7 @@ where
             let removed_path = evt
                 .body
                 .body()
-                .deserialize::<zbus::zvariant::OwnedObjectPath>()
+                .deserialize::<zbus::OwnedObjectPath>()
                 .ok()
                 .map(|p| p.as_str().to_string())
                 .unwrap_or_default();
@@ -1362,7 +1362,7 @@ pub(crate) async fn run_nm_wifi_watcher(
 ///
 /// Returns a [`hytte_bus::BusError`] if the D-Bus call fails (e.g. NM is rate-limiting scans).
 pub(crate) async fn nm_scan(device_path: &str) -> Result<(), hytte_bus::BusError> {
-    let options: HashMap<String, Value<'static>> = HashMap::new();
+    let options: HashMap<String, Variant<'static>> = HashMap::new();
     hytte_bus::call(BusKind::System, NM_NAME)
         .at_path(device_path.to_string())
         .iface(NM_WIRELESS_IFACE)
@@ -1482,11 +1482,8 @@ async fn nm_add_and_activate(device_path: &str, ap_path: &str) -> Result<(), hyt
 
 /// Parse a string into an owned D-Bus `ObjectPath`, mapping a bad path to a
 /// permanent [`hytte_bus::BusError`] (so callers `?`-propagate it).
-fn owned_object_path(
-    path: &str,
-    what: &str,
-) -> Result<zbus::zvariant::OwnedObjectPath, hytte_bus::BusError> {
-    Ok(zbus::zvariant::ObjectPath::try_from(path)
+fn owned_object_path(path: &str, what: &str) -> Result<zbus::OwnedObjectPath, hytte_bus::BusError> {
+    Ok(zbus::ObjectPath::try_from(path)
         .map_err(|e| hytte_bus::BusError::Permanent {
             reason: format!("invalid {what}: {e}"),
             dbus_name: None,
@@ -1622,12 +1619,13 @@ pub(crate) async fn nm_forget(connection_path: &str) -> Result<(), hytte_bus::Bu
 ///
 /// Returns a [`hytte_bus::BusError`] if the D-Bus call fails.
 pub(crate) async fn nm_set_powered(on: bool) -> Result<(), hytte_bus::BusError> {
-    let value = zbus::zvariant::Value::from(on)
-        .try_to_owned()
-        .map_err(|e| hytte_bus::BusError::Permanent {
-            reason: e.to_string(),
-            dbus_name: None,
-        })?;
+    let value =
+        zbus::Variant::from(on)
+            .try_to_owned()
+            .map_err(|e| hytte_bus::BusError::Permanent {
+                reason: e.to_string(),
+                dbus_name: None,
+            })?;
     hytte_bus::call(BusKind::System, NM_NAME)
         .at_path(NM_PATH)
         .iface(PROPS_IFACE)
@@ -2080,15 +2078,15 @@ mod tests {
     //
     // Builds `a{sa{sv}}` connection-settings dicts (the GetSettings shape) and
     // checks the SSID-extraction / known-network-matching logic the watcher
-    // relies on. Mirrors the OwnedValue-dict construction in nm_agent.rs tests.
+    // relies on. Mirrors the OwnedVariant-dict construction in nm_agent.rs tests.
 
-    /// Wrap a value into an `OwnedValue`.
-    fn val(v: impl Into<Value<'static>>) -> OwnedValue {
-        v.into().try_to_owned().expect("to OwnedValue")
+    /// Wrap a value into an `OwnedVariant`.
+    fn val(v: impl Into<Variant<'static>>) -> OwnedVariant {
+        v.into().try_to_owned().expect("to OwnedVariant")
     }
 
     /// Build one setting sub-dict from `(key, value)` pairs.
-    fn setting(pairs: Vec<(&str, OwnedValue)>) -> HashMap<String, OwnedValue> {
+    fn setting(pairs: Vec<(&str, OwnedVariant)>) -> HashMap<String, OwnedVariant> {
         pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect()
     }
 
@@ -2155,7 +2153,7 @@ mod tests {
 
     /// Minimal AP props dict with just an SSID; enough to exercise the
     /// saved-connection lookup that decides `known` / `known_network_path`.
-    fn ap_props_with_ssid(ssid: &[u8]) -> HashMap<String, OwnedValue> {
+    fn ap_props_with_ssid(ssid: &[u8]) -> HashMap<String, OwnedVariant> {
         let mut props = HashMap::new();
         props.insert("Ssid".to_string(), val(ssid.to_vec()));
         props
@@ -2931,7 +2929,6 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn refresh_item_reacts_to_an_ordinary_emission_too() {
         let body = zbus::Message::signal("/t", "t.I", "Ping")
-            .expect("signal builder")
             .build(&42u32)
             .expect("build signal message");
         let item = SignalItem::Event(hytte_bus::SignalEvent {

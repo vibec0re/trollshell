@@ -3,13 +3,13 @@
 //! See spec section 3.3.
 
 use crate::connection::SharedConnection;
-use crate::error::BusError;
+use crate::error::{BusError, reply_error};
 use futures_signals::signal::SignalExt;
 use futures_util::StreamExt;
 use serde::{Serialize, de::DeserializeOwned};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use zbus::zvariant::Type;
+use zbus::Type;
 
 /// A leased file descriptor returned by a D-Bus method whose reply carries a
 /// `UNIX_FD` (`h`), wrapping an owned [`std::os::fd::OwnedFd`].
@@ -137,20 +137,24 @@ where
                     let proxy =
                         zbus::Proxy::new(&conn, dest.as_str(), path.as_str(), iface.as_str())
                             .await?;
-                    if auto_start {
+                    let answered = if auto_start {
                         proxy.call::<_, _, R>(method.as_str(), &args).await
                     } else {
                         // `call_with_flags` answers `None` only for a call
-                        // sent with `NoReplyExpected`, which this one is not.
+                        // sent with `NO_REPLY_EXPECTED`, which this one is not.
                         proxy
                             .call_with_flags::<_, _, R>(
                                 method.as_str(),
-                                zbus::proxy::MethodFlags::NoAutoStart.into(),
+                                zbus::proxy::MethodFlags::NO_AUTO_START,
                                 &args,
                             )
-                            .await?
-                            .ok_or(zbus::Error::InvalidReply)
-                    }
+                            .await
+                            .and_then(|reply| reply.ok_or(zbus::Error::InvalidReply))
+                    };
+                    // Before the pool's tail sees it: an `fdo`-named error
+                    // reply must neither lose its name nor, as `Disconnected`,
+                    // read as a lost connection (#1469).
+                    answered.map_err(reply_error)
                 }
             })
             .await?;
@@ -379,7 +383,7 @@ where
     /// Returns a [`BusError`] if the call fails: a transient bus error (subject
     /// to the configured [`RetryPolicy`]), a timeout, or a D-Bus error reply.
     pub async fn call_fd(self) -> Result<FdLease, BusError> {
-        let fd: zbus::zvariant::OwnedFd = self.into_owned().execute().await?;
+        let fd: zbus::OwnedFd = self.into_owned().execute().await?;
         Ok(FdLease { fd: fd.into() })
     }
 

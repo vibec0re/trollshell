@@ -77,11 +77,13 @@ icalendar = { version = "0.17", default-features = false, features = [
   "parser",
   "chrono-tz",
 ] }
-# Direct zbus dep retained for zvariant::{OwnedValue, Value, ObjectPath} types
-# used as data shapes (D-Bus Variants in property/signal payloads), for the
-# #[zbus::interface] / #[zbus::DBusError] macros, and for zbus::fdo::Error /
-# zbus::Message in interface impls. Connection and Proxy construction is
-# forbidden by the workspace clippy::disallowed_methods rule.
+# Direct zbus dep retained for the wire data types (`zbus::{OwnedVariant,
+# Variant, ObjectPath, OwnedObjectPath, …}`, at the crate root since zbus 6
+# merged zvariant into it, #1469) used as data shapes (D-Bus variants in
+# property/signal payloads), for the #[zbus::interface] / #[zbus::DBusError]
+# macros, and for zbus::fdo::Error / zbus::Message in interface impls.
+# Connection construction is forbidden by the workspace
+# clippy::disallowed_methods rule.
 zbus.workspace = true
 serde.workspace = true
 serde_json.workspace = true

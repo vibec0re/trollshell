@@ -38,7 +38,7 @@ jobs:
   deploy:
     environment:
       name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+      url: ${{ steps.deployment.outputs.page_url || steps.deployment-retry.outputs.page_url }}
     runs-on: ubuntu-latest
     # Bounded on the nix-flake-check.yml precedent (#1011): a pure `nix
     # build` of a docs derivation should be minutes, not hours, so a hang
@@ -67,6 +67,22 @@ jobs:
       - uses: actions/upload-pages-artifact@v5
         with:
           path: _site
+      # One retry after a pause. On 2026-12-13/14 the deploy step failed five
+      # times in twelve hours with "Fetching artifact metadata failed ... No
+      # artifacts named 'github-pages' were found", right after this job's
+      # own upload step had succeeded: GitHub's artifact API had not caught up
+      # with the upload yet, and a re-run passed every time. The first attempt
+      # is `continue-on-error` so its failure does not end the job; the retry
+      # carries no such flag, so two failures in a row still fail the run and
+      # a real Pages outage still shows up red.
       - name: Deploy to GitHub Pages
         id: deployment
+        continue-on-error: true
+        uses: actions/deploy-pages@v5
+      - name: Wait before retrying the deploy
+        if: steps.deployment.outcome == 'failure'
+        run: sleep 60
+      - name: Deploy to GitHub Pages (retry)
+        id: deployment-retry
+        if: steps.deployment.outcome == 'failure'
         uses: actions/deploy-pages@v5

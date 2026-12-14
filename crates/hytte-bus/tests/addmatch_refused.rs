@@ -42,8 +42,7 @@ use tracing::{Event, Metadata, Subscriber};
 /// The text of the quota refusal, once `reply_error` has made it a `Permanent`
 /// whose `reason` is the broker's own detail. `dbus_name` is not in a log line;
 /// this `reason` is what tells the re-tagged shape from the untagged one.
-const REFUSAL: &str =
-    "error=bus operation permanently failed: Connection \":1.0\" is not allowed to add more match rules";
+const REFUSAL: &str = "error=bus operation permanently failed: Connection \":1.0\" is not allowed to add more match rules";
 
 /// The broker config: no match rule at all per connection.
 const NO_RULES: &str = "<limit name=\"max_match_rules_per_connection\">0</limit>";

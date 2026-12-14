@@ -160,7 +160,13 @@ impl BusError {
 /// equivalent is `zbus::Error::FDO(Box<fdo::Error::Disconnected>)`.
 pub(crate) fn is_transient_zbus_error(err: &zbus::Error) -> bool {
     match err {
-        zbus::Error::InputOutput(_) => true,
+        // `InputOutput` is a transport failure on a live connection; zbus 6
+        // reports a failed *connect* as `Connection(io error, address)`, which
+        // zbus 5 had as `InputOutput` (#1683). zbus 6.6.0 builds it only from
+        // the transports' connect step (`address/transport/{unix,tcp,unixexec}.rs`),
+        // with the io error that made the socket unreachable, so a retry once
+        // the bus is back is the right answer.
+        zbus::Error::InputOutput(_) | zbus::Error::Connection(..) => true,
         zbus::Error::FDO(fdo_err) => matches!(**fdo_err, zbus::fdo::Error::Disconnected(_)),
         _ => false,
     }
@@ -227,6 +233,22 @@ mod tests {
         let io_err = std::io::Error::from(std::io::ErrorKind::BrokenPipe);
         let bus_err = BusError::from_zbus(zbus::Error::InputOutput(Arc::new(io_err)));
         assert!(bus_err.is_transient(), "InputOutput must be Transient");
+    }
+
+    /// zbus 6 reports a failed connect as `Error::Connection` (zbus 5: `InputOutput`),
+    /// so it must classify the same way: transient.
+    ///
+    /// **Falsification:** drop `zbus::Error::Connection(..)` from
+    /// `is_transient_zbus_error` and this goes red.
+    #[test]
+    fn a_failed_connect_is_transient() {
+        let address: zbus::address::Address = "unix:path=/nonexistent/hytte-bus-test"
+            .parse()
+            .expect("parse address");
+        let io_err = std::io::Error::from(std::io::ErrorKind::NotFound);
+        let raw = zbus::Error::Connection(Arc::new(io_err), Box::new(address));
+        assert!(is_transient_zbus_error(&raw));
+        assert!(BusError::from_zbus(raw).is_transient());
     }
 
     #[test]

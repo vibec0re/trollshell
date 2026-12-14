@@ -322,7 +322,12 @@ impl Drop for BusGuard {
 ///
 /// `servicedir`, when given, is where the broker looks for D-Bus activation
 /// files ([`ephemeral_bus_activating`]).
-fn write_session_conf(tmp: &TempDir, address: &str, servicedir: Option<&Path>) -> PathBuf {
+fn write_session_conf(
+    tmp: &TempDir,
+    address: &str,
+    servicedir: Option<&Path>,
+    extra: &str,
+) -> PathBuf {
     let config = tmp.path().join("session.conf");
     let servicedir = servicedir.map_or_else(String::new, |dir| {
         format!("<servicedir>{}</servicedir>", dir.display())
@@ -338,6 +343,7 @@ fn write_session_conf(tmp: &TempDir, address: &str, servicedir: Option<&Path>) -
   <listen>{address}</listen>
   <auth>EXTERNAL</auth>
   {servicedir}
+  {extra}
   <policy context="default">
     <allow send_destination="*" eavesdrop="true"/>
     <allow eavesdrop="true"/>
@@ -407,12 +413,36 @@ pub async fn connect(address: &str) -> Connection {
 
 /// Spawn a fresh dbus-daemon, return a connection to it plus a guard
 /// that kills the daemon on drop.
+#[allow(dead_code)] // not every test binary that pulls in `common` uses the plain bus
 pub async fn ephemeral_bus() -> (Connection, BusGuard) {
     let tmp = TempDir::new().expect("create tempdir for dbus-daemon");
     let socket: PathBuf = tmp.path().join("bus");
     let address = format!("unix:path={}", socket.display());
 
-    let config = write_session_conf(&tmp, &address, None);
+    let config = write_session_conf(&tmp, &address, None, "");
+    let child = spawn_daemon(&config).await;
+    let conn = connect(&address).await;
+
+    (
+        conn,
+        BusGuard {
+            child: Some(child),
+            tmp,
+            address,
+        },
+    )
+}
+
+/// [`ephemeral_bus`] whose broker config carries `extra` (raw `busconfig`
+/// children, e.g. a `<limit>`), for a test that needs the broker to refuse
+/// something.
+#[allow(dead_code)] // not every test binary that pulls in `common` reconfigures the broker
+pub async fn ephemeral_bus_configured(extra: &str) -> (Connection, BusGuard) {
+    let tmp = TempDir::new().expect("create tempdir for dbus-daemon");
+    let socket: PathBuf = tmp.path().join("bus");
+    let address = format!("unix:path={}", socket.display());
+
+    let config = write_session_conf(&tmp, &address, None, extra);
     let child = spawn_daemon(&config).await;
     let conn = connect(&address).await;
 
@@ -453,7 +483,7 @@ pub async fn ephemeral_bus_activating(name: &str) -> (Connection, BusGuard, Path
     )
     .expect("write the activation file");
 
-    let config = write_session_conf(&tmp, &address, Some(&services));
+    let config = write_session_conf(&tmp, &address, Some(&services), "");
     let child = spawn_daemon(&config).await;
     let conn = connect(&address).await;
 

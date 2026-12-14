@@ -735,12 +735,11 @@ async fn n2_networkd_leaving_mid_read_starts_nothing_and_keeps_the_links() {
 /// or mixes the two sources' links.
 ///
 /// **Falsification:** never read networkd again after the watch's first
-/// read (drop the owner wait's wake) and the list stays `nm0`; take over
-/// from `NetworkManager` on any answer and the idle networkd's empty list
-/// is published; drop `no_auto_start()` from `ListLinks` and the probe
-/// starts networkd; keep the `NetworkManager` watcher running after the
-/// switch (spawn it instead of racing it) and its next read puts `nm0`
-/// back.
+/// read (the owner wait replaced by `pending`) and the list stays `nm0`;
+/// take over from `NetworkManager` on any answer and the idle networkd's
+/// empty list is published; keep the `NetworkManager` watcher running after
+/// the switch (spawn it instead of racing it) and it reads the device
+/// `NetworkManager` adds.
 #[tokio::test(flavor = "multi_thread")]
 async fn n3_a_networkd_that_starts_later_takes_over_from_networkmanager() {
     const TEST: &str = "n3_a_networkd_that_starts_later_takes_over_from_networkmanager";
@@ -854,10 +853,11 @@ async fn n3_a_networkd_that_starts_later_takes_over_from_networkmanager() {
 /// session stayed at no source until the shell restarted. Nothing starts
 /// networkd on the way.
 ///
-/// **Falsification:** let the `None` arm return, or drop the owner wait's
-/// wake, and the source stays `Unavailable`. (Reading networkd before the
-/// subscription's rule is in place changes nothing here: that order is
-/// pinned by `the_watch_reads_networkd_only_once_its_rule_is_in_place`.)
+/// **Falsification:** never read networkd again after the watch's first
+/// read (the owner wait replaced by `pending`) and the source stays
+/// `Unavailable`. (Reading networkd before the subscription's rule is in
+/// place changes nothing here: that order is pinned by
+/// `the_watch_reads_networkd_only_once_its_rule_is_in_place`.)
 #[tokio::test(flavor = "multi_thread")]
 async fn n4_a_networkd_that_starts_later_takes_over_from_no_source() {
     const TEST: &str = "n4_a_networkd_that_starts_later_takes_over_from_no_source";

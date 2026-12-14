@@ -1518,9 +1518,8 @@ mod tests {
     /// that stays the no-owner answer alone.
     ///
     /// **Falsification:** drop the `NoReply` arm of `ends_the_read` and its
-    /// row fails; match any `org.freedesktop.DBus.Error.*` and the
-    /// `UnknownObject` row does; let `networkd_not_running` accept `NoReply`
-    /// and the last assertion does.
+    /// row fails; let `networkd_not_running` accept `NoReply` and the last
+    /// assertion does.
     #[test]
     fn only_no_owner_and_no_reply_end_the_read() {
         for name in [
@@ -1727,9 +1726,8 @@ mod tests {
     /// else on the stream: not another name changing hands, and not networkd
     /// losing its owner.
     ///
-    /// **Falsification:** wake `next_networkd_owner` on any event, or on
-    /// networkd losing its owner, and a read moves up the record; never read
-    /// again after the first, and the watch does not end.
+    /// **Falsification:** wake `next_networkd_owner` on any event and the
+    /// second read moves up the record, to right after the unrelated name.
     #[tokio::test(start_paused = true)]
     async fn networkd_is_read_again_when_it_gains_an_owner() {
         let (taken, log) = drive_takeover(
@@ -1855,6 +1853,10 @@ mod tests {
     }
 
     /// Which backends a reading networkd answered replaces, as a table.
+    ///
+    /// **Falsification:** take over from `NetworkManager` on any answer and
+    /// the empty-reading row fails; require links from no source and the
+    /// last `None` row does.
     #[test]
     fn the_takeover_rule() {
         let some = [link("eth0")];

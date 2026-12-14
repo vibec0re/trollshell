@@ -2130,8 +2130,8 @@ async fn w9_a_station_reread_with_no_iwd_logs_no_warning() {
 ///
 /// **Falsification:** drop `no_auto_start()` from `get_managed_objects` and
 /// the first discovery starts iwd (one activation, before the wait asks);
-/// go back to discovery without the wait (`first_discovery` never cleared)
-/// and the bus is never asked about iwd's owner.
+/// skip the wait on every pass (`open_discovery`'s first-pass test always
+/// true) and the bus is never asked about iwd's owner.
 #[tokio::test(flavor = "multi_thread")]
 async fn w10_a_shell_started_with_iwd_stopped_starts_nothing_and_picks_it_up() {
     const TEST: &str = "w10_a_shell_started_with_iwd_stopped_starts_nothing_and_picks_it_up";

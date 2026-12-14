@@ -252,12 +252,28 @@ const IWD_RECHECK: Duration = Duration::from_secs(10);
 /// iwd leave, but an iwd that leaves after a pump returned on a hole, or
 /// inside the hole, is seen by no pump: until #1654 the panel kept the old
 /// station while iwd was down.
-async fn wait_for_iwd<S, G>(owner: &mut S, gone: impl FnOnce() -> G)
+///
+/// `seen` is whether this watcher has had an answer from iwd before, which
+/// is all the wait's one log line says differently ([`wait_for_owner`]).
+async fn wait_for_iwd<S, G>(owner: &mut S, seen: Seen, gone: impl FnOnce() -> G)
 where
     S: Stream<Item = SignalItem> + Unpin,
     G: Future<Output = ()>,
 {
-    wait_for_owner(owner, iwd_has_owner, IWD_RECHECK, gone).await;
+    wait_for_owner(owner, iwd_has_owner, IWD_RECHECK, seen, gone).await;
+}
+
+/// Whether the watcher has had an answer from iwd before the wait it is
+/// passed to (#1688): what decides between "to start" and "to return" in
+/// [`wait_for_owner`]'s line. A type rather than a `bool` so the two calls
+/// read as what they are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Seen {
+    /// No snapshot of this watcher's has been answered: a shell started with
+    /// iwd stopped waits for an iwd it has never seen.
+    Never,
+    /// A snapshot was answered: iwd ran in this session and has stopped.
+    Before,
 }
 
 /// [`wait_for_iwd`] with the bus question and the re-check interval injected,
@@ -271,10 +287,19 @@ where
 /// `gone` runs on the first `Ok(false)`, before the wait, and never on a
 /// failed question: that one says nothing about iwd. An iwd that has an owner
 /// at the first question, the healthy rediscovery, never runs it.
+///
+/// That first `Ok(false)` is also said once, at `info!`, worded as
+/// `bluetooth`'s watcher words it (#1688): "waiting for iwd to return" when
+/// the watcher has had an answer from iwd before ([`Seen::Before`]: iwd
+/// stopped mid-session, which a clean stop reaches here after removing its
+/// station), and "iwd is not running; waiting for it to start" when it never
+/// has ([`Seen::Never`]: a shell started with iwd stopped, #1680). Until
+/// #1688 both said "to start".
 async fn wait_for_owner<S, H, F, G>(
     owner: &mut S,
     has_owner: H,
     recheck: Duration,
+    seen: Seen,
     gone: impl FnOnce() -> G,
 ) where
     S: Stream<Item = SignalItem> + Unpin,
@@ -288,10 +313,12 @@ async fn wait_for_owner<S, H, F, G>(
             Ok(true) => return,
             Ok(false) => {
                 if let Some(gone) = gone.take() {
-                    // "To start", not "to return": since #1680 this is also
-                    // where a shell started with iwd stopped first waits,
-                    // for an iwd it has never seen.
-                    tracing::info!("wifi: iwd is not running; waiting for it to start");
+                    match seen {
+                        Seen::Before => tracing::info!("wifi: waiting for iwd to return"),
+                        Seen::Never => {
+                            tracing::info!("wifi: iwd is not running; waiting for it to start");
+                        }
+                    }
                     gone().await;
                 }
             }
@@ -720,6 +747,9 @@ pub(super) async fn run_wifi_watcher(
     let removed_sub = object_manager_signal("InterfacesRemoved");
 
     let mut first_discovery = true;
+    // Whether a snapshot of this watcher's has been answered: the wait's
+    // "to start" or "to return" (#1688).
+    let mut seen = Seen::Never;
     let clear = || {
         clear_published(
             &station_mutable,
@@ -740,7 +770,7 @@ pub(super) async fn run_wifi_watcher(
             &mut first_discovery,
             || owner_sub.items(),
             |mut owner| async move {
-                wait_for_iwd(&mut owner, clear).await;
+                wait_for_iwd(&mut owner, seen, clear).await;
                 owner
             },
             || (added_sub.items(), removed_sub.items()),
@@ -754,17 +784,13 @@ pub(super) async fn run_wifi_watcher(
         // place. An iwd that is gone is cleared by that pass's wait, which
         // a no-owner answer goes to at once (`discovery_retry`).
         let pause = snapshot.as_ref().err().map(discovery_retry);
-        let Ok(Discovered {
-            managed,
-            station,
-            adapter,
-        }) = snapshot
-        else {
+        let Ok(discovered) = snapshot else {
             tokio::time::sleep(pause.unwrap_or_default()).await;
             continue 'discovery;
         };
-        let station_path = station.as_ref().map(|p| p.as_str().to_owned());
-        let adapter_path = adapter.as_ref().map(|a| a.path.clone());
+        seen = Seen::Before;
+        let station_path = discovered.station.as_ref().map(|p| p.as_str().to_owned());
+        let adapter_path = discovered.adapter.as_ref().map(|a| a.path.clone());
 
         // Each object's own properties, subscribed as soon as the snapshot
         // names it. Nothing here waits for the rules: the pump does, and
@@ -775,31 +801,18 @@ pub(super) async fn run_wifi_watcher(
         let mut station_items = station_sub.as_ref().map(SignalSubscription::items);
         let mut adapter_items = adapter_sub.as_ref().map(SignalSubscription::items);
 
-        // The power switch addresses the adapter this pass publishes, with a
-        // station or without one (#1656), and none when it publishes none
-        // (#1659).
-        paths.set_adapter_path(adapter_path.as_deref()).await;
-        adapter_mutable.set_neq(adapter);
-        if let Some(station) = &station {
-            let path = station.as_str();
-            paths.set_station_path(Some(path)).await;
-            tracing::info!(path, "wifi station found");
-            refresh_station_from_managed(&managed, station, &station_mutable);
-            refresh_networks(path, &station_mutable, &networks_mutable).await;
-        } else {
-            // iwd answered and has no station: the adapter is powered off, or
-            // iwd has no netdev up. Whatever station an earlier pass published
-            // is gone, whether the pump saw it go or not (#1654); the adapter
-            // is the snapshot's, published above (#1656).
-            tracing::info!(adapter = ?adapter_path, "wifi: iwd has no station");
-            clear_station_side(
-                &station_mutable,
-                &networks_mutable,
-                &prompts_mutable,
-                &paths,
-            )
-            .await;
-        }
+        publish_snapshot(
+            discovered,
+            adapter_path.as_deref(),
+            Published {
+                station: &station_mutable,
+                networks: &networks_mutable,
+                prompts: &prompts_mutable,
+                adapter: &adapter_mutable,
+                paths: &paths,
+            },
+        )
+        .await;
 
         // Returns when iwd changed hands, the station or the adapter was
         // removed, a pass with no station saw one (or an adapter) added, or a
@@ -837,6 +850,49 @@ pub(super) async fn run_wifi_watcher(
         .await;
         drop(station_sub);
         drop(adapter_sub);
+    }
+}
+
+/// Publish what a discovery pass's snapshot found, before its pump starts:
+/// the adapter and the path the power switch addresses it by, then the
+/// station and its networks, or the station's side cleared when the
+/// snapshot has none. `adapter_path` is the snapshot adapter's path.
+/// [`run_wifi_watcher`]'s loop did this inline until #1688 took it out,
+/// unchanged, to keep that loop under clippy's line limit.
+async fn publish_snapshot(
+    snapshot: Discovered,
+    adapter_path: Option<&str>,
+    published: Published<'_>,
+) {
+    let Discovered {
+        managed,
+        station,
+        adapter,
+    } = snapshot;
+    // The power switch addresses the adapter this pass publishes, with a
+    // station or without one (#1656), and none when it publishes none
+    // (#1659).
+    published.paths.set_adapter_path(adapter_path).await;
+    published.adapter.set_neq(adapter);
+    if let Some(station) = &station {
+        let path = station.as_str();
+        published.paths.set_station_path(Some(path)).await;
+        tracing::info!(path, "wifi station found");
+        refresh_station_from_managed(&managed, station, published.station);
+        refresh_networks(path, published.station, published.networks).await;
+    } else {
+        // iwd answered and has no station: the adapter is powered off, or
+        // iwd has no netdev up. Whatever station an earlier pass published
+        // is gone, whether the pump saw it go or not (#1654); the adapter
+        // is the snapshot's, published above (#1656).
+        tracing::info!(adapter = ?adapter_path, "wifi: iwd has no station");
+        clear_station_side(
+            published.station,
+            published.networks,
+            published.prompts,
+            published.paths,
+        )
+        .await;
     }
 }
 
@@ -1297,7 +1353,7 @@ fn apply_adapter_event(
 mod tests {
     use super::{
         Adapter, DISCOVERY_RETRY, IWD_RECHECK, IwdCalls, IwdOwner, IwdPaths, IwdStreams, Mutable,
-        OwnerReaction, PropsWatch, REMOVAL_PAUSE, Station, StationState, apply_adapter_event,
+        OwnerReaction, PropsWatch, REMOVAL_PAUSE, Seen, Station, StationState, apply_adapter_event,
         decode_properties_changed, discovery_retry, handle_station_props_event, iwd_owner_change,
         next_iwd_owner, open_discovery, owner_reaction, pump_iwd_events,
         register_agent_until_accepted, wait_for_owner,
@@ -1449,6 +1505,7 @@ mod tests {
                 async move { answer }
             },
             IWD_RECHECK,
+            Seen::Never,
             || async {},
         )
         .await;
@@ -1509,6 +1566,7 @@ mod tests {
                     async move { answer }
                 },
                 IWD_RECHECK,
+                Seen::Before,
                 || {
                     cleared.borrow_mut().push((asked.get(), started.elapsed()));
                     async {}
@@ -1522,6 +1580,55 @@ mod tests {
                 .into_iter()
                 .collect();
             assert_eq!(cleared.into_inner(), expected, "{case}");
+        }
+    }
+
+    /// The wait says iwd's absence once, worded by whether the watcher has
+    /// had an answer from iwd before (#1688), as `bluetooth`'s watcher words
+    /// it: "to return" after iwd ran, "to start" when it never has. An iwd
+    /// with an owner at once says nothing, and neither does a second "no".
+    ///
+    /// **Falsification:** ignore `seen` (always "to start", the wording
+    /// until #1688) and the `Before` row fails; always "to return" and the
+    /// `Never` row does; log on every "no" and the counts do.
+    #[tokio::test(start_paused = true)]
+    async fn waiting_for_iwd_says_to_start_or_to_return() {
+        const TO_START: &str = "wifi: iwd is not running; waiting for it to start";
+        const TO_RETURN: &str = "wifi: waiting for iwd to return";
+        for (seen, answers, said) in [
+            (
+                Seen::Never,
+                vec![Ok(false), Ok(false), Ok(true)],
+                Some(TO_START),
+            ),
+            (
+                Seen::Before,
+                vec![Ok(false), Ok(false), Ok(true)],
+                Some(TO_RETURN),
+            ),
+            (Seen::Before, vec![Ok(true)], None),
+        ] {
+            let answers = RefCell::new(VecDeque::from(answers));
+            let mut owner = futures_util::stream::pending::<SignalItem>();
+            let (captured, guard) = hytte_config::test_support::capture();
+            wait_for_owner(
+                &mut owner,
+                || {
+                    let answer = answers.borrow_mut().pop_front().expect("scripted");
+                    async move { answer }
+                },
+                IWD_RECHECK,
+                seen,
+                || async {},
+            )
+            .await;
+            drop(guard);
+            let lines: Vec<String> = captured
+                .messages_at(tracing::Level::INFO)
+                .into_iter()
+                .filter(|m| m.contains("waiting for"))
+                .collect();
+            assert_eq!(lines, said.into_iter().collect::<Vec<_>>(), "{seen:?}");
         }
     }
 

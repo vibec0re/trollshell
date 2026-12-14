@@ -3,7 +3,11 @@
 //! `org.freedesktop.network1`, and a scripted networkd (#1652). Since #1680
 //! also the whole service task, against a networkd that starts after the
 //! shell picked `NetworkManager` (with a scripted one) or no source (N3,
-//! N4), and a networkd that leaves with a call in flight (N5). A
+//! N4), and a networkd that leaves with a call in flight (N5). Since #1688
+//! the scripted networkd reports each link's `AdministrativeState`, and a
+//! networkd that lists only links it leaves alone is held to the rule that
+//! it manages nothing: at the start-up probe (N7) and mid-session (N3), with
+//! the watch's own subscription's markers pinned too (N6). A
 //! `BecomeMonitor` connection ([`monitor`]) shows the calls the bus answers
 //! itself.
 //!
@@ -207,16 +211,94 @@ async fn plain_list_links() -> Result<Vec<(i32, String, OwnedObjectPath)>, hytte
 
 // ── A scripted networkd ─────────────────────────────────────────────────────
 
-/// One `Describe` answer: an address and a default route
-/// (`networkd`'s own JSON shape, as `parse_describe` reads it).
-const DESCRIBE: &str = r#"{
+/// One `Describe` answer for a link in administrative state `state`: an
+/// address and a default route (`networkd`'s own JSON shape, as
+/// `parse_describe` reads it; the key is systemd 262.2's
+/// `src/network/networkd-json.c:1560`, #1688).
+fn describe(state: &str) -> String {
+    format!(
+        r#"{{
+    "AdministrativeState": "{state}",
     "OperationalState": "routable",
-    "Addresses": [{"Family": 2, "Address": [192, 168, 1, 42], "PrefixLength": 24}],
-    "RouteData": [{"Family": 2, "Destination": [0, 0, 0, 0], "DestinationPrefixLength": 0, "Gateway": [192, 168, 1, 1]}]
-}"#;
+    "Addresses": [{{"Family": 2, "Address": [192, 168, 1, 42], "PrefixLength": 24}}],
+    "RouteData": [{{"Family": 2, "Destination": [0, 0, 0, 0], "DestinationPrefixLength": 0, "Gateway": [192, 168, 1, 1]}}]
+}}"#
+    )
+}
 
-/// The links the scripted networkd has unless a test says otherwise.
-const TWO_LINKS: &[(i32, &str)] = &[(2, "eth0"), (3, "wlan0")];
+/// One link of the scripted networkd: its index, its name and its
+/// `AdministrativeState`.
+type FakeLink = (i32, &'static str, &'static str);
+
+/// The links the scripted networkd has unless a test says otherwise: two it
+/// has configured.
+const TWO_LINKS: &[FakeLink] = &[(2, "eth0", "configured"), (3, "wlan0", "configured")];
+
+/// What a networkd with no `.network` files lists (#1688): every kernel link,
+/// `lo` first, and each one `unmanaged`. On a `NetworkManager` box that is
+/// the networkd `systemctl start systemd-networkd` starts. Until #1688 the
+/// tests stood that networkd in with one that lists no links at all, which
+/// no running networkd does: it always lists `lo`.
+const UNMANAGED_LINKS: &[FakeLink] = &[
+    (1, "lo", "unmanaged"),
+    (2, "enp0s1", "unmanaged"),
+    (3, "wlan0", "unmanaged"),
+];
+
+/// [`UNMANAGED_LINKS`] once networkd has taken one of them on: a `.network`
+/// file for `enp0s1` added and `networkctl reload` run, or the same host's
+/// networkd restarted with that file in place.
+const ONE_MANAGED: &[FakeLink] = &[
+    (1, "lo", "unmanaged"),
+    (2, "enp0s1", "configured"),
+    (3, "wlan0", "unmanaged"),
+];
+
+/// The object path the scripted networkd gives the link with index `idx`.
+fn link_path(idx: i32) -> String {
+    format!("{}/link/_3{idx}", super::MANAGER_PATH)
+}
+
+/// A running scripted networkd.
+struct ScriptedNetworkd {
+    /// Its connection: release the name or drop it to stop it.
+    conn: zbus::Connection,
+    /// The members it was sent, in order.
+    calls: Arc<Mutex<Vec<String>>>,
+    /// The links it lists. A test can change them while it runs, which is
+    /// networkd reconfiguring its links without changing hands.
+    links: Arc<Mutex<Vec<FakeLink>>>,
+}
+
+impl ScriptedNetworkd {
+    /// How many times it was sent `member`.
+    fn sent(&self, member: &str) -> usize {
+        self.calls
+            .lock()
+            .expect("calls")
+            .iter()
+            .filter(|m| m.as_str() == member)
+            .count()
+    }
+
+    /// Wait until it has answered `n` whole reads: the last call of a read
+    /// is the last link's state read, so `n` reads of `links` links are
+    /// `n * links` of them.
+    async fn wait_read(&self, n: usize) {
+        let gets = n * self.links.lock().expect("links").len();
+        let waited = tokio::time::timeout(BUDGET, async {
+            while self.sent("Get") < gets {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(
+            waited.is_ok(),
+            "networkd was not read {n}× (it was sent {:?})",
+            self.calls.lock().expect("calls")
+        );
+    }
+}
 
 /// How the scripted networkd leaves in the middle of a read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -230,36 +312,38 @@ enum Leave {
 }
 
 /// A connection owning networkd's name with two links, `eth0` and `wlan0`,
-/// both routable. With `leave_on = Some((member, nth))`, it gives the name up
-/// when it is sent that member (`ListLinks`, `Describe` or `Get`) for the
-/// `nth` time (from 1), before it answers: networkd exiting in the middle of
-/// a read. Returns the connection and the members it was sent.
+/// both configured and routable. With `leave_on = Some((member, nth))`, it
+/// gives the name up when it is sent that member (`ListLinks`, `Describe` or
+/// `Get`) for the `nth` time (from 1), before it answers: networkd exiting in
+/// the middle of a read. Returns the connection and the members it was sent.
 async fn fake_networkd(
     address: &str,
     leave_on: Option<(&'static str, usize)>,
 ) -> (zbus::Connection, Arc<Mutex<Vec<String>>>) {
-    scripted_networkd(
+    let networkd = scripted_networkd(
         address,
         TWO_LINKS,
         leave_on.map(|(member, nth)| (member, nth, Leave::Release)),
     )
-    .await
+    .await;
+    (networkd.conn, networkd.calls)
 }
 
-/// [`fake_networkd`] with its links (`(index, name)`, each routable) and the
-/// way it leaves given.
+/// [`fake_networkd`] with its links (each routable, in the administrative
+/// state given) and the way it leaves given.
 async fn scripted_networkd(
     address: &str,
-    links: &'static [(i32, &'static str)],
+    links: &'static [FakeLink],
     leave_on: Option<(&'static str, usize, Leave)>,
-) -> (zbus::Connection, Arc<Mutex<Vec<String>>>) {
+) -> ScriptedNetworkd {
     let conn = zbus::connection::Builder::address(address)
         .build()
         .await
         .expect("the scripted networkd connects");
     let mut stream = zbus::MessageStream::from(&conn);
     let calls = Arc::new(Mutex::new(Vec::new()));
-    let (task_conn, task_calls) = (conn.clone(), calls.clone());
+    let links = Arc::new(Mutex::new(links.to_vec()));
+    let (task_conn, task_calls, task_links) = (conn.clone(), calls.clone(), links.clone());
     tokio::spawn(async move {
         let mut leave_on = leave_on;
         while let Some(Ok(msg)) = stream.next().await {
@@ -288,23 +372,29 @@ async fn scripted_networkd(
                     }
                 }
             }
+            let listed = task_links.lock().expect("links").clone();
             let _ = match member.as_str() {
                 "ListLinks" => {
-                    let links: Vec<(i32, String, OwnedObjectPath)> = links
+                    let links: Vec<(i32, String, OwnedObjectPath)> = listed
                         .iter()
-                        .copied()
-                        .map(|(idx, name)| {
-                            let path = format!("{}/link/_3{idx}", super::MANAGER_PATH);
+                        .map(|&(idx, name, _)| {
                             (
                                 idx,
                                 name.to_owned(),
-                                OwnedObjectPath::try_from(path).expect("a path"),
+                                OwnedObjectPath::try_from(link_path(idx)).expect("a path"),
                             )
                         })
                         .collect();
                     task_conn.reply(&hdr, &links).await
                 }
-                "Describe" => task_conn.reply(&hdr, &DESCRIBE).await,
+                "Describe" => {
+                    let at = hdr.path().map(ToString::to_string).unwrap_or_default();
+                    let state = listed
+                        .iter()
+                        .find(|&&(idx, _, _)| link_path(idx) == at)
+                        .map_or("", |&(_, _, state)| state);
+                    task_conn.reply(&hdr, &describe(state)).await
+                }
                 "Get" => {
                     task_conn
                         .reply(&hdr, &zbus::Variant::from("routable"))
@@ -321,7 +411,7 @@ async fn scripted_networkd(
     conn.request_name(NETWORKD_NAME)
         .await
         .expect("own org.freedesktop.network1");
-    (conn, calls)
+    ScriptedNetworkd { conn, calls, links }
 }
 
 // ── A monitor and a scripted NetworkManager (#1680) ─────────────────────────
@@ -721,25 +811,33 @@ async fn n2_networkd_leaving_mid_read_starts_nothing_and_keeps_the_links() {
 
 /// The shell starts with networkd stopped and `NetworkManager` running, so
 /// the probe picks `NetworkManager` and its watcher publishes `nm0`. Then a
-/// networkd starts that has no links: a working `NetworkManager` source is
-/// kept. Then a networkd starts that has links, and the link list moves to
-/// it (#1680): `eth0` and `wlan0` from `Networkd`. The `NetworkManager`
-/// watcher is stopped by then, so a device `NetworkManager` adds afterwards
-/// is never even read. Nothing starts networkd: the broker counts no
-/// activation until the positive control.
+/// networkd with no `.network` files starts (`systemctl start
+/// systemd-networkd` on a `NetworkManager` box): it lists `lo`, `enp0s1` and
+/// `wlan0`, every one `unmanaged`, and the working `NetworkManager` source is
+/// kept (#1688). Until #1688 that networkd took over, because it lists links;
+/// this step used to stand it in with a networkd listing none, which cannot
+/// exist. Then a networkd starts that manages its links, and the link list
+/// moves to it (#1680): `eth0` and `wlan0` from `Networkd`. The
+/// `NetworkManager` watcher is stopped by then, so a device `NetworkManager`
+/// adds afterwards is never even read. Nothing starts networkd: the broker
+/// counts no activation until the positive control.
 ///
 /// Each networkd starts only once the monitor has seen the watch read
 /// networkd (after the probe's own read), so the switch comes from the
 /// owner change, not from the read the subscription opens with. What the
-/// service published on the way is recorded, and no recorded list is empty
-/// or mixes the two sources' links.
+/// service published on the way is recorded, and no recorded list is empty,
+/// mixes the two sources' links, or is `NetworkManager`'s `nm0` labelled
+/// `Networkd` (#1688: until then, publishing the label before the list was
+/// green).
 ///
 /// **Falsification:** never read networkd again after the watch's first
 /// read (the owner wait replaced by `pending`) and the list stays `nm0`;
-/// take over from `NetworkManager` on any answer and the idle networkd's
-/// empty list is published; keep the `NetworkManager` watcher running after
-/// the switch (spawn it instead of racing it) and it reads the device
-/// `NetworkManager` adds.
+/// take over from `NetworkManager` on any answer, or on any listed link (the
+/// rule until #1688), and the unmanaged networkd's links are published;
+/// publish `LinkSource::Networkd` before networkd's list (300 ms before
+/// `take_over`) and `nm0` is recorded labelled `Networkd`; keep the
+/// `NetworkManager` watcher running after the switch (spawn it instead of
+/// racing it) and it reads the device `NetworkManager` adds.
 #[tokio::test(flavor = "multi_thread")]
 async fn n3_a_networkd_that_starts_later_takes_over_from_networkmanager() {
     const TEST: &str = "n3_a_networkd_that_starts_later_takes_over_from_networkmanager";
@@ -755,36 +853,23 @@ async fn n3_a_networkd_that_starts_later_takes_over_from_networkmanager() {
     assert_eq!(activations(), 0, "the probe or the watch started networkd");
     let published = record(&service);
 
-    // A networkd with no links: NetworkManager stays the source.
-    let (idle, idle_calls) = scripted_networkd(&address, &[], None).await;
-    let asked = tokio::time::timeout(BUDGET, async {
-        while !idle_calls
-            .lock()
-            .expect("calls")
-            .iter()
-            .any(|m| m == "ListLinks")
-        {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await;
-    assert!(
-        asked.is_ok(),
-        "the watch never read the networkd that started"
-    );
+    // A networkd that manages nothing: NetworkManager stays the source.
+    let idle = scripted_networkd(&address, UNMANAGED_LINKS, None).await;
+    idle.wait_read(1).await;
     // Let the service act on that answer before looking.
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(
         (link_names(&service.links), service.source.get()),
         (vec!["nm0".to_owned()], LinkSource::NetworkManager),
-        "a networkd with no links replaced a working NetworkManager source"
+        "a networkd that manages none of its links replaced a working NetworkManager source"
     );
-    idle.release_name(NETWORKD_NAME)
+    idle.conn
+        .release_name(NETWORKD_NAME)
         .await
         .expect("release org.freedesktop.network1");
 
-    // A networkd with links takes over.
-    let (networkd, _) = scripted_networkd(&address, TWO_LINKS, None).await;
+    // A networkd that manages its links takes over.
+    let networkd = scripted_networkd(&address, TWO_LINKS, None).await;
     wait_published(&service, LinkSource::Networkd, &["eth0", "wlan0"]).await;
     let nm_asked = nm_calls.lock().expect("calls").len();
 
@@ -824,16 +909,27 @@ async fn n3_a_networkd_that_starts_later_takes_over_from_networkmanager() {
             !(nm_links && networkd_links),
             "a list mixing both sources was published: {published:?}"
         );
+        assert!(
+            !(nm_links && *source == LinkSource::Networkd),
+            "NetworkManager's list was published labelled Networkd: {published:?}"
+        );
         assert_ne!(
             *source,
             LinkSource::Unknown,
             "the switch retracted the source on the way: {published:?}"
         );
     }
+    assert!(
+        published
+            .iter()
+            .any(|(links, source)| links == &["nm0"] && *source == LinkSource::NetworkManager),
+        "the recorder never saw the NetworkManager reading it started on: {published:?}"
+    );
     assert_eq!(activations(), 0, "nothing was started on the way");
 
     service.task.abort();
     networkd
+        .conn
         .release_name(NETWORKD_NAME)
         .await
         .expect("release org.freedesktop.network1");
@@ -869,12 +965,13 @@ async fn n4_a_networkd_that_starts_later_takes_over_from_no_source() {
     wait_published(&service, LinkSource::Unavailable, &[]).await;
     wait_seen(&seen, LIST_LINKS, 2).await;
 
-    let (networkd, _) = scripted_networkd(&address, TWO_LINKS, None).await;
+    let networkd = scripted_networkd(&address, TWO_LINKS, None).await;
     wait_published(&service, LinkSource::Networkd, &["eth0", "wlan0"]).await;
     assert_eq!(activations(), 0, "nothing was started on the way");
 
     service.task.abort();
     networkd
+        .conn
         .release_name(NETWORKD_NAME)
         .await
         .expect("release org.freedesktop.network1");
@@ -905,8 +1002,11 @@ async fn n5_networkd_leaving_with_a_call_in_flight_keeps_the_links() {
     let Some(address) = in_child(TEST) else {
         return run_in_child(TEST).await;
     };
-    let (_networkd, calls) =
-        scripted_networkd(&address, TWO_LINKS, Some(("Get", 2, Leave::Disconnect))).await;
+    let ScriptedNetworkd {
+        conn: _networkd,
+        calls,
+        ..
+    } = scripted_networkd(&address, TWO_LINKS, Some(("Get", 2, Leave::Disconnect))).await;
     let links = published_before();
     let primary = Mutable::new(None);
     let source = Mutable::new(LinkSource::Networkd);
@@ -944,6 +1044,149 @@ async fn n5_networkd_leaving_with_a_call_in_flight_keeps_the_links() {
         "NoReply was read as networkd not running"
     );
 
+    let plain = plain_list_links().await;
+    assert_eq!(
+        activations(),
+        1,
+        "the control: a plain ListLinks starts networkd ({:?})",
+        plain.err()
+    );
+    println!("{CHILD_OK} {}", test_name(TEST));
+}
+
+// ── #1688: listing a link is not managing it ────────────────────────────────
+
+/// A hole in the watch's own subscription reads networkd again (#1688). The
+/// shell starts with `NetworkManager` running and a networkd that manages
+/// nothing ([`UNMANAGED_LINKS`]), so the probe picks `NetworkManager` and the
+/// watch, reading networkd once, keeps it. Then networkd takes a link on
+/// without changing hands (a `.network` file added and reloaded,
+/// [`ONE_MANAGED`]): no owner change, so nothing reads it, which is checked.
+/// Then the shell's system-bus connection reconnects
+/// (`hytte_bus::test_support::pooled(..).reconnect_for_test()`), so the
+/// subscription is rebuilt and sends its `Resubscribed` marker: an owner
+/// change may have fallen into that hole. The watch reads networkd again on
+/// the marker and the link list moves to it.
+///
+/// The unit test `a_marker_reads_networkd_again` hands `takeover_reading` its
+/// markers itself, so it cannot see what `until_networkd_takes_over` does with
+/// the production subscription; here the marker is the bus's own.
+///
+/// **Falsification:** read the subscription as `sub.events().map(SignalItem::Event)`
+/// in `until_networkd_takes_over` (every marker mapped away) and the watch
+/// never reads networkd again: the list stays `nm0`.
+#[tokio::test(flavor = "multi_thread")]
+async fn n6_a_hole_in_the_watch_reads_networkd_again() {
+    const TEST: &str = "n6_a_hole_in_the_watch_reads_networkd_again";
+    let Some(address) = in_child(TEST) else {
+        return run_in_child(TEST).await;
+    };
+    let seen = monitor(&address).await;
+    let (_nm, _) = fake_networkmanager(&address).await;
+    let networkd = scripted_networkd(&address, UNMANAGED_LINKS, None).await;
+    let service = spawn_service();
+    wait_published(&service, LinkSource::NetworkManager, &["nm0"]).await;
+    // The probe's read, then the watch's first, both answered.
+    wait_seen(&seen, LIST_LINKS, 2).await;
+    networkd.wait_read(2).await;
+
+    // networkd takes `enp0s1` on: nothing reads it without a sign.
+    *networkd.links.lock().expect("links") = ONE_MANAGED.to_vec();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        count(&seen, LIST_LINKS),
+        2,
+        "networkd was read again with no owner change and no hole"
+    );
+    assert_eq!(
+        (link_names(&service.links), service.source.get()),
+        (vec!["nm0".to_owned()], LinkSource::NetworkManager)
+    );
+
+    // A hole: the shell's system bus connection is replaced.
+    hytte_bus::test_support::pooled(hytte_bus::BusKind::System)
+        .reconnect_for_test()
+        .await;
+    wait_published(&service, LinkSource::Networkd, &["lo", "enp0s1", "wlan0"]).await;
+    assert_eq!(activations(), 0, "nothing was started on the way");
+
+    service.task.abort();
+    networkd
+        .conn
+        .release_name(NETWORKD_NAME)
+        .await
+        .expect("release org.freedesktop.network1");
+    let plain = plain_list_links().await;
+    assert_eq!(
+        activations(),
+        1,
+        "the control: a plain ListLinks starts networkd ({:?})",
+        plain.err()
+    );
+    println!("{CHILD_OK} {}", test_name(TEST));
+}
+
+/// The start-up probe prefers networkd only when it manages a link (#1688).
+/// With `NetworkManager` running, a networkd that lists only links it leaves
+/// alone ([`UNMANAGED_LINKS`], what a `NetworkManager` box's networkd lists)
+/// gives `NetworkManager`; once it manages one of them ([`ONE_MANAGED`]) it
+/// gives networkd, `NetworkManager` or not, so a host networkd manages is
+/// unchanged. With no `NetworkManager`, the networkd that manages nothing is
+/// still picked, as before: it answered, and nothing else can. Nothing
+/// starts networkd.
+///
+/// **Falsification:** go back to "networkd lists a link" in
+/// `networkd_manages` (`Yes` for any non-empty reading) and the first probe
+/// picks networkd; drop `configured` from `AdministrativeState::is_managed`
+/// and the second picks `NetworkManager`.
+#[tokio::test(flavor = "multi_thread")]
+async fn n7_the_probe_prefers_networkd_only_when_it_manages_a_link() {
+    const TEST: &str = "n7_the_probe_prefers_networkd_only_when_it_manages_a_link";
+    let Some(address) = in_child(TEST) else {
+        return run_in_child(TEST).await;
+    };
+    let nm = zbus::connection::Builder::address(address.as_str())
+        .build()
+        .await
+        .expect("the scripted NetworkManager connects");
+    nm.request_name(NM_NAME)
+        .await
+        .expect("own org.freedesktop.NetworkManager");
+    let networkd = scripted_networkd(&address, UNMANAGED_LINKS, None).await;
+    let probe = || async {
+        tokio::time::timeout(BUDGET, probe_link_backend())
+            .await
+            .expect("the probe answered")
+    };
+
+    assert_eq!(
+        probe().await,
+        LinkBackend::NetworkManager,
+        "a networkd that manages nothing was preferred to NetworkManager"
+    );
+    *networkd.links.lock().expect("links") = ONE_MANAGED.to_vec();
+    assert_eq!(
+        probe().await,
+        LinkBackend::Networkd,
+        "a networkd that manages a link was not preferred"
+    );
+
+    *networkd.links.lock().expect("links") = UNMANAGED_LINKS.to_vec();
+    nm.release_name(NM_NAME)
+        .await
+        .expect("release org.freedesktop.NetworkManager");
+    assert_eq!(
+        probe().await,
+        LinkBackend::Networkd,
+        "with no NetworkManager, a networkd that answered was not picked"
+    );
+    assert_eq!(activations(), 0, "the probe started networkd");
+
+    networkd
+        .conn
+        .release_name(NETWORKD_NAME)
+        .await
+        .expect("release org.freedesktop.network1");
     let plain = plain_list_links().await;
     assert_eq!(
         activations(),

@@ -1429,6 +1429,30 @@ async fn monitor(address: &str) -> Arc<Mutex<Vec<String>>> {
     seen
 }
 
+/// How many `info!` lines `captured` holds that contain `line`.
+fn info_lines(captured: &hytte_config::test_support::Captured, line: &str) -> usize {
+    captured
+        .messages_at(tracing::Level::INFO)
+        .iter()
+        .filter(|m| m.contains(line))
+        .count()
+}
+
+/// Wait until `captured` holds an `info!` line containing `line`.
+async fn wait_said(captured: &hytte_config::test_support::Captured, line: &str) {
+    let said = tokio::time::timeout(BUDGET, async {
+        while info_lines(captured, line) == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(
+        said.is_ok(),
+        "the loop never said {line:?}: {:?}",
+        captured.messages_at(tracing::Level::INFO)
+    );
+}
+
 /// The production supervised loop (`watch_devices` in `mod.rs`), from a
 /// cold start with bluetoothd stopped. Its first watch is refused and starts
 /// nothing, and the loop then waits for `org.bluez` to have an owner,
@@ -1443,14 +1467,27 @@ async fn monitor(address: &str) -> Arc<Mutex<Vec<String>>> {
 /// `org.bluez`. Replaced by a sleep, the loop's next call is a second
 /// snapshot, and the bus is never asked.
 ///
+/// What the loop says while it waits is pinned too (#1688): the cold start's
+/// wait is for a bluetoothd "to start", since there is none it has seen
+/// (#1680 item 5), and the wait after the bluetoothd it watched leaves is
+/// for one "to return", the line `docs/live-verify.md` quotes. The loop's
+/// own log lines are captured by running it under the capture's dispatcher
+/// (`WithSubscriber`), on whichever worker thread polls it.
+///
 /// **Falsification:** replace `wait_for_bluez(delay)` in `watch_devices`
 /// with `tokio::time::sleep(delay)` and a second snapshot follows the first
-/// where the wait's question should.
+/// where the wait's question should; log "waiting for bluetoothd to return"
+/// on the `NotRunning` arm too (the line before #1680 item 5) and the cold
+/// start's line is wrong; log "to start" on the `DaemonExited` arm and the
+/// exit's is.
 #[tokio::test(flavor = "multi_thread")]
 async fn r8_the_supervised_loop_waits_for_bluetoothd_and_does_not_poll() {
+    use tracing::instrument::WithSubscriber;
     const TEST: &str = "r8_the_supervised_loop_waits_for_bluetoothd_and_does_not_poll";
     const SNAPSHOT: &str = "org.bluez GetManagedObjects";
     const ASK: &str = "org.freedesktop.DBus NameHasOwner org.bluez";
+    const TO_START: &str = "bluetoothd is not running; waiting for it to start";
+    const TO_RETURN: &str = "waiting for bluetoothd to return";
     let Some(address) = in_child(TEST) else {
         return run_in_child(
             TEST,
@@ -1462,14 +1499,19 @@ async fn r8_the_supervised_loop_waits_for_bluetoothd_and_does_not_poll() {
         .await;
     };
     let seen = monitor(&address).await;
+    let (captured, _guard) = hytte_config::test_support::capture();
+    let said = |line: &str| info_lines(&captured, line);
     let adapter_m = Mutable::new(None);
     let devices_m = Mutable::new(Vec::new());
     let supervised = {
         let (adapter_m, devices_m) = (adapter_m.clone(), devices_m.clone());
-        tokio::spawn(async move {
-            let store = Arc::new(tokio::sync::RwLock::new(String::new()));
-            super::super::watch_devices(&adapter_m, &devices_m, &store).await;
-        })
+        tokio::spawn(
+            async move {
+                let store = Arc::new(tokio::sync::RwLock::new(String::new()));
+                super::super::watch_devices(&adapter_m, &devices_m, &store).await;
+            }
+            .with_subscriber(tracing::Dispatch::new(captured.clone())),
+        )
     };
 
     // The loop's first two calls about bluetoothd.
@@ -1502,6 +1544,13 @@ async fn r8_the_supervised_loop_waits_for_bluetoothd_and_does_not_poll() {
         adapter_m.get_cloned().is_none() && devices_m.get_cloned().is_empty(),
         "a watch with no snapshot published something"
     );
+    // The line comes before the wait's question, which the monitor has seen.
+    assert_eq!(
+        (said(TO_START), said(TO_RETURN)),
+        (1, 0),
+        "the cold start's wait was not for a bluetoothd to start: {:?}",
+        captured.messages_at(tracing::Level::INFO)
+    );
 
     // bluetoothd starts while the loop waits.
     let fake = fake_bluez(&address, adapter_with_devices(4)).await;
@@ -1512,11 +1561,21 @@ async fn r8_the_supervised_loop_waits_for_bluetoothd_and_does_not_poll() {
     );
     assert_eq!(activations(), 0, "nothing was started on the way");
 
-    supervised.abort();
+    // The bluetoothd it watched leaves: the loop waits for it to return.
     fake.conn
         .release_name("org.bluez")
         .await
         .expect("release org.bluez");
+    wait_said(&captured, TO_RETURN).await;
+    assert_eq!(
+        said(TO_START),
+        1,
+        "an exit was logged as a cold start: {:?}",
+        captured.messages_at(tracing::Level::INFO)
+    );
+    assert_eq!(activations(), 0, "the exit started bluetoothd");
+
+    supervised.abort();
     let plain = plain_managed_objects().await;
     assert_eq!(
         activations(),

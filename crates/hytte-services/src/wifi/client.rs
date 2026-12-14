@@ -46,6 +46,15 @@ pub(super) async fn get_managed_objects() -> Result<ManagedObjects, hytte_bus::B
 /// while its pump handler runs, with its `Lost` queued unread behind the
 /// handler. A plain call to iwd's name with no owner D-Bus-activates the iwd
 /// that was just stopped.
+///
+/// `None` too when the bus answers one of those calls `NoReply`
+/// ([`is_no_reply`], #1688): iwd left with that call in flight, the answer
+/// the calls before the no-owner one get. Until #1688 that emptied the list
+/// (on `GetOrderedNetworks`) or published it without the row being read (on
+/// the last network's `GetAll`) until iwd's `Lost` cleared the panel. That
+/// answer is `warn!`ed, not passed over: it is also what a bus answers when a
+/// reply timeout it is configured with runs out on an iwd that is still
+/// there, and keeping the last list is then the panel's only change.
 async fn read_networks(
     station_path: &str,
     connected_network_path: Option<&str>,
@@ -63,6 +72,14 @@ async fn read_networks(
         {
             Ok(v) => v,
             Err(e) if e.is_no_owner() => return None,
+            Err(e) if is_no_reply(&e) => {
+                tracing::warn!(
+                    error = %e,
+                    "Station.GetOrderedNetworks got no reply (iwd left with it in flight?); \
+                     keeping the network list"
+                );
+                return None;
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "Station.GetOrderedNetworks failed");
                 return Some(Vec::new());
@@ -91,6 +108,18 @@ async fn read_networks(
             // iwd left mid-read: the rest of the list would be skipped one
             // row at a time, and what is left of it is not iwd's list.
             Err(e) if e.is_no_owner() => return None,
+            // iwd left with this call in flight (#1688): on the last network
+            // nothing after it meets the no-owner answer, and the list would
+            // be published without this row.
+            Err(e) if is_no_reply(&e) => {
+                tracing::warn!(
+                    path = net_path_str,
+                    error = %e,
+                    "a network's GetAll got no reply (iwd left with it in flight?); keeping the \
+                     network list"
+                );
+                return None;
+            }
             Err(e) => {
                 tracing::debug!(path = net_path_str, error = %e, "failed to read network props");
                 continue;
@@ -141,6 +170,22 @@ async fn read_networks(
     }
 
     Some(networks)
+}
+
+/// Is this the bus's `org.freedesktop.DBus.Error.NoReply`: the answer
+/// `dbus-daemon` sends a caller whose recipient disconnected without replying
+/// ("Message recipient disconnected from message bus without replying",
+/// measured for networkd in `networkd::real_bus`'s N5 and for iwd in
+/// `wifi::watcher::real_bus`'s W12)? Not `hytte-bus`'s own deadline
+/// ([`hytte_bus::BusError::Timeout`]), and not the bus's no-owner answer
+/// ([`BusError::is_no_owner`](hytte_bus::BusError::is_no_owner)), which a
+/// call sent after iwd left gets.
+fn is_no_reply(e: &hytte_bus::BusError) -> bool {
+    matches!(
+        e,
+        hytte_bus::BusError::Permanent { dbus_name: Some(name), .. }
+            if name == "org.freedesktop.DBus.Error.NoReply"
+    )
 }
 
 /// Read the Name and Type properties from a net.connman.iwd.Network object.
@@ -239,7 +284,8 @@ pub(super) async fn refresh_station(
 /// a `warn!`: iwd left, which says nothing about its networks, and iwd's
 /// `NameOwnerChanged` clears them. Read as any other failure of
 /// `GetOrderedNetworks`, that answer would empty the list, as if iwd saw no
-/// networks, and the SSID with it.
+/// networks, and the SSID with it. The bus's `NoReply` to one of them keeps
+/// them the same way, with a `warn!` (#1688, [`read_networks`]).
 pub(super) async fn refresh_networks(
     station_path: &str,
     station_mutable: &Mutable<Option<Station>>,
@@ -253,7 +299,7 @@ pub(super) async fn refresh_networks(
     let Some(nets) = read_networks(station_path, connected.as_deref()).await else {
         tracing::debug!(
             station = station_path,
-            "wifi: iwd left during the network read; keeping the list"
+            "wifi: iwd left during the network read (or it got no reply); keeping the list"
         );
         return;
     };

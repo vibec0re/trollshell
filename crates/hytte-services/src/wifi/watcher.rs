@@ -11,8 +11,8 @@ use std::time::Duration;
 use zbus::OwnedVariant;
 
 use super::client::{
-    discover_station, is_already_registered, iwd_has_owner, refresh_adapter,
-    refresh_networks, refresh_station, register_iwd_agent,
+    discover_station, is_already_registered, iwd_has_owner, refresh_adapter, refresh_networks,
+    refresh_station, register_iwd_agent,
 };
 use super::parse::{
     Discovered, IWD_ADAPTER_IFACE, IWD_STATION_IFACE, Removed, adds_station_or_adapter,

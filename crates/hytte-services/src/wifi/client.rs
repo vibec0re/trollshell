@@ -437,9 +437,7 @@ pub(super) async fn iwd_has_owner() -> Result<bool, hytte_bus::BusError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        IWD_AGENT_INPUT_TIMEOUT, is_already_registered, network_call_deadline,
-    };
+    use super::{IWD_AGENT_INPUT_TIMEOUT, is_already_registered, network_call_deadline};
     use hytte_bus::BusError;
 
     /// Only iwd's own `AlreadyExists` reads as "registered". Any other

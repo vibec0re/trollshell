@@ -11,7 +11,7 @@ use std::time::Duration;
 use zbus::OwnedVariant;
 
 use super::client::{
-    discover_station, is_already_registered, is_no_owner, iwd_has_owner, refresh_adapter,
+    discover_station, is_already_registered, iwd_has_owner, refresh_adapter,
     refresh_networks, refresh_station, register_iwd_agent,
 };
 use super::parse::{
@@ -123,7 +123,7 @@ const DISCOVERY_RETRY: Duration = Duration::from_secs(5);
 /// How long a pass whose snapshot failed with `error` sleeps before the next
 /// pass.
 ///
-/// After the bus's no-owner answer ([`is_no_owner`]), not at all: iwd is not
+/// After the bus's no-owner answer ([`BusError::is_no_owner`](hytte_bus::BusError::is_no_owner)), not at all: iwd is not
 /// running, and the next pass begins with the wait for its owner
 /// ([`wait_for_iwd`]), which returns only once iwd has one, so it paces
 /// itself and cannot spin. Since #1680 that is also how the watcher's first
@@ -132,7 +132,7 @@ const DISCOVERY_RETRY: Duration = Duration::from_secs(5);
 /// iwd started in the meantime. Any other failure says nothing about iwd's
 /// name, so the next pass waits [`DISCOVERY_RETRY`] first, as before.
 fn discovery_retry(error: &hytte_bus::BusError) -> Duration {
-    if is_no_owner(error) {
+    if error.is_no_owner() {
         Duration::ZERO
     } else {
         DISCOVERY_RETRY
@@ -337,7 +337,7 @@ where
 /// iwd's `AlreadyExists` counts as registered ([`is_already_registered`]):
 /// it is what iwd answers when it still holds this connection's agent.
 ///
-/// The bus's own no-owner answer ([`is_no_owner`]) ends the registration
+/// The bus's own no-owner answer ([`BusError::is_no_owner`](hytte_bus::BusError::is_no_owner)) ends the registration
 /// without a retry or a `warn!` (#1657 review). `RegisterAgent` is sent with
 /// `no_auto_start()` ([`register_iwd_agent`]), so that answer means iwd has
 /// left: its `Lost` reaches the pump, which clears and waits, and the pass
@@ -361,7 +361,7 @@ where
                 tracing::debug!("iwd already holds this connection's agent");
                 Ok(())
             }
-            Err(e) if is_no_owner(&e) => {
+            Err(e) if e.is_no_owner() => {
                 tracing::debug!(
                     attempt,
                     "iwd left before taking the agent; the next iwd's pass registers"

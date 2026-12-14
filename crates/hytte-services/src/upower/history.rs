@@ -576,15 +576,11 @@ impl Streaks {
 fn upower_did_not_answer(error: &BusError) -> bool {
     error.is_transient()
         || error.is_timeout()
+        || error.is_no_owner()
         || matches!(
             error,
             BusError::Permanent { dbus_name: Some(name), .. }
-                if matches!(
-                    name.as_str(),
-                    "org.freedesktop.DBus.Error.NameHasNoOwner"
-                        | "org.freedesktop.DBus.Error.ServiceUnknown"
-                        | "org.freedesktop.DBus.Error.NoReply"
-                )
+                if name == "org.freedesktop.DBus.Error.NoReply"
         )
 }
 

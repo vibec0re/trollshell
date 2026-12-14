@@ -20,7 +20,7 @@ use super::types::{Adapter, Station, WifiNetwork};
 /// Sent with `no_auto_start()`, the watcher's first discovery included
 /// (#1680). Until then the first discovery was a plain call (#1551's
 /// design), so an iwd stopped before the shell started was started by it.
-/// With nothing owning iwd's name the bus now answers [`is_no_owner`], and
+/// With nothing owning iwd's name the bus now answers [`BusError::is_no_owner`](hytte_bus::BusError::is_no_owner), and
 /// the watcher goes straight into its wait for an owner, which picks up an
 /// iwd that starts later.
 pub(super) async fn get_managed_objects() -> Result<ManagedObjects, hytte_bus::BusError> {
@@ -39,7 +39,7 @@ pub(super) async fn get_managed_objects() -> Result<ManagedObjects, hytte_bus::B
 /// Call `Station.GetOrderedNetworks()` and read per-network properties.
 ///
 /// `None` when the bus answered one of those calls that nothing owns iwd's
-/// name ([`is_no_owner`]): iwd left before or during the read, and what was
+/// name ([`BusError::is_no_owner`](hytte_bus::BusError::is_no_owner)): iwd left before or during the read, and what was
 /// read says nothing about its networks. Every call here is sent with
 /// `no_auto_start()` (#1652): the watcher reads the list on its own, after a
 /// station change, an object added or removed, or a re-read, and iwd can exit
@@ -62,7 +62,7 @@ async fn read_networks(
             .await
         {
             Ok(v) => v,
-            Err(e) if is_no_owner(&e) => return None,
+            Err(e) if e.is_no_owner() => return None,
             Err(e) => {
                 tracing::warn!(error = %e, "Station.GetOrderedNetworks failed");
                 return Some(Vec::new());
@@ -90,7 +90,7 @@ async fn read_networks(
             Ok(p) => p,
             // iwd left mid-read: the rest of the list would be skipped one
             // row at a time, and what is left of it is not iwd's list.
-            Err(e) if is_no_owner(&e) => return None,
+            Err(e) if e.is_no_owner() => return None,
             Err(e) => {
                 tracing::debug!(path = net_path_str, error = %e, "failed to read network props");
                 continue;
@@ -179,7 +179,7 @@ pub(super) async fn read_network_metadata(path: &str) -> (String, String) {
 /// Sent with `no_auto_start()` (#1652): the watcher sends it on its own, once
 /// the station's rule lands and when a station signal does not decode, and a
 /// call to an iwd that has just exited must not D-Bus-activate it. The bus
-/// then answers `NameHasNoOwner` ([`is_no_owner`]), which says nothing about
+/// then answers `NameHasNoOwner` ([`BusError::is_no_owner`](hytte_bus::BusError::is_no_owner)), which says nothing about
 /// the station: it is kept, without a `warn!`, and iwd's `NameOwnerChanged`
 /// clears it ([`refresh_adapter`]'s rule).
 pub(super) async fn refresh_station(
@@ -197,7 +197,7 @@ pub(super) async fn refresh_station(
             .await
         {
             Ok(p) => p,
-            Err(e) if is_no_owner(&e) => {
+            Err(e) if e.is_no_owner() => {
                 tracing::debug!(error = %e, "wifi: iwd left before the station re-read");
                 return;
             }
@@ -311,7 +311,7 @@ pub(super) fn network_call_deadline(method: &str) -> Option<std::time::Duration>
 /// awaits (a re-read, a network read, a removal's pause) with iwd's `Lost`
 /// queued unread behind it. A plain call to iwd's name with no owner
 /// D-Bus-activates the iwd that was just stopped (#1551, #1652). With the
-/// flag the bus answers [`is_no_owner`] instead, which ends the registration
+/// flag the bus answers [`BusError::is_no_owner`](hytte_bus::BusError::is_no_owner) instead, which ends the registration
 /// (`register_agent_until_accepted`). The registration never has to start
 /// iwd: it runs only after a snapshot iwd answered, and since #1680 no
 /// snapshot starts iwd either.
@@ -346,23 +346,6 @@ pub(super) fn is_already_registered(e: &hytte_bus::BusError) -> bool {
         e,
         hytte_bus::BusError::Permanent { dbus_name: Some(name), .. }
             if name == "net.connman.iwd.AlreadyExists"
-    )
-}
-
-/// Is this the bus's answer that nothing owns iwd's name, to a call sent
-/// `no_auto_start()`? `NameHasNoOwner` is what `dbus-daemon` and `dbus-broker`
-/// both answer; `ServiceUnknown` is accepted as the same answer from a bus
-/// that words it so, as `bluetooth`'s device fold does (#1651 review). Either
-/// is the bus's own and says nothing about iwd's objects.
-pub(super) fn is_no_owner(e: &hytte_bus::BusError) -> bool {
-    matches!(
-        e,
-        hytte_bus::BusError::Permanent { dbus_name: Some(name), .. }
-            if matches!(
-                name.as_str(),
-                "org.freedesktop.DBus.Error.NameHasNoOwner"
-                    | "org.freedesktop.DBus.Error.ServiceUnknown"
-            )
     )
 }
 
@@ -455,40 +438,9 @@ pub(super) async fn iwd_has_owner() -> Result<bool, hytte_bus::BusError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        IWD_AGENT_INPUT_TIMEOUT, is_already_registered, is_no_owner, network_call_deadline,
+        IWD_AGENT_INPUT_TIMEOUT, is_already_registered, network_call_deadline,
     };
     use hytte_bus::BusError;
-
-    /// Only the bus's own no-owner answers read as "iwd has no owner"; iwd's
-    /// refusals, and a failure with no D-Bus error name, do not (#1657
-    /// review).
-    ///
-    /// **Falsification:** match any `org.freedesktop.DBus.Error.*` and the
-    /// `NoReply` row reads as no owner.
-    #[test]
-    fn only_the_buss_no_owner_answers_read_as_no_owner() {
-        let named = |name: &str| BusError::Permanent {
-            reason: "x".to_owned(),
-            dbus_name: Some(name.to_owned()),
-        };
-        for name in [
-            "org.freedesktop.DBus.Error.NameHasNoOwner",
-            "org.freedesktop.DBus.Error.ServiceUnknown",
-        ] {
-            assert!(is_no_owner(&named(name)), "{name}");
-        }
-        for name in [
-            "org.freedesktop.DBus.Error.NoReply",
-            "org.freedesktop.DBus.Error.UnknownObject",
-            "net.connman.iwd.AlreadyExists",
-        ] {
-            assert!(!is_no_owner(&named(name)), "{name}");
-        }
-        assert!(!is_no_owner(&BusError::Permanent {
-            reason: "org.freedesktop.DBus.Error.NameHasNoOwner".to_owned(),
-            dbus_name: None,
-        }));
-    }
 
     /// Only iwd's own `AlreadyExists` reads as "registered". Any other
     /// refusal, and a failure with no D-Bus error name, is still a failure to

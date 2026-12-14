@@ -195,7 +195,7 @@ async fn plain_call_to_bluez() -> Result<String, hytte_bus::BusError> {
 }
 
 fn no_owner(answer: &Result<(), hytte_bus::BusError>) -> bool {
-    matches!(answer, Err(e) if crate::bluetooth::devices::bus_found_no_owner(e))
+    matches!(answer, Err(e) if e.is_no_owner())
 }
 
 // ── A scripted bluetoothd's AgentManager1 ───────────────────────────────────

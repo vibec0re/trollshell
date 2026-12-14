@@ -83,10 +83,9 @@
 //!   several existing supervised bodies actively rely on a clean return meaning
 //!   *stop, permanently*: `mpris-player` and `tray-item` (`hytte-services`)
 //!   each supervise one task per discovered player/item and return on purpose
-//!   once it disappears, `networkd` returns when the host has no link backend
-//!   at all, and the plugin host returns when another shell instance already
-//!   owns its socket. Auto-restarting on `Ok(())` would spin every one of those
-//!   back up forever.
+//!   once it disappears, and the plugin host returns when another shell
+//!   instance already owns its socket. Auto-restarting on `Ok(())` would spin
+//!   every one of those back up forever.
 //!
 //! What *does* change is visibility, and **who decides how loud it is**. Almost
 //! every factory in this tree is written as an infinite loop, so a return from
@@ -249,11 +248,12 @@ where
 /// shapes in this tree end by returning **on purpose**: the per-instance
 /// watchers (`mpris-player`, `tray-item` — one supervised task per discovered
 /// player/tray item, which returns when that player or item disappears) and the
-/// services that stand down when there is nothing to do (`networkd` on a host
-/// with no link backend, the plugin host when another shell instance already
-/// holds its socket). A browser closing media tabs walks through the first case
-/// dozens of times a day, and `warn!`-ing each one is how a `warn` level stops
-/// being read — which would defeat #1174 rather than serve it.
+/// service that stands down when there is nothing to do (the plugin host when
+/// another shell instance already holds its socket; `networkd` did the same on
+/// a host with no link backend until #1680 made it wait for networkd instead).
+/// A browser closing media tabs walks through the first case dozens of times a
+/// day, and `warn!`-ing each one is how a `warn` level stops being read —
+/// which would defeat #1174 rather than serve it.
 ///
 /// The supervisor cannot tell the two apart by looking, and guessing from the
 /// task's *name* would be a table of special cases maintained a long way from

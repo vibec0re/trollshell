@@ -284,12 +284,15 @@ impl LinkBackend {
 /// or returns an empty list, in which case we fall through to `NetworkManager` if
 /// the `org.freedesktop.NetworkManager` bus name is present (mirroring
 /// [`crate::wifi_backend::probe_backend`]). When the bus confirms neither is
-/// available we return [`LinkBackend::None`] and the service stays inert.
+/// available we return [`LinkBackend::None`]. The service then publishes no
+/// links and waits for networkd to take its name ([`until_networkd_takes_over`],
+/// #1680) instead of standing down.
 ///
 /// A probe that *fails* is not the same as one reporting no `NetworkManager`
-/// (#607): the selection is made once and never revisited, so an inconclusive
-/// probe falls back to whichever source can still recover on its own rather
-/// than to [`LinkBackend::None`], which would latch an empty link list.
+/// (#607): the selection is revisited only when networkd gains an owner, never
+/// in favour of `NetworkManager`, so an inconclusive probe falls back to
+/// whichever source can still recover on its own rather than to
+/// [`LinkBackend::None`], which would latch an empty link list.
 async fn probe_link_backend() -> LinkBackend {
     // Does networkd have any links to show? `read_networkd_links` errors when
     // the network1 name isn't on the bus; an Ok-but-empty result means networkd

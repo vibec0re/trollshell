@@ -1429,6 +1429,30 @@ async fn monitor(address: &str) -> Arc<Mutex<Vec<String>>> {
     seen
 }
 
+/// How many `info!` lines `captured` holds that contain `line`.
+fn info_lines(captured: &hytte_config::test_support::Captured, line: &str) -> usize {
+    captured
+        .messages_at(tracing::Level::INFO)
+        .iter()
+        .filter(|m| m.contains(line))
+        .count()
+}
+
+/// Wait until `captured` holds an `info!` line containing `line`.
+async fn wait_said(captured: &hytte_config::test_support::Captured, line: &str) {
+    let said = tokio::time::timeout(BUDGET, async {
+        while info_lines(captured, line) == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(
+        said.is_ok(),
+        "the loop never said {line:?}: {:?}",
+        captured.messages_at(tracing::Level::INFO)
+    );
+}
+
 /// The production supervised loop (`watch_devices` in `mod.rs`), from a
 /// cold start with bluetoothd stopped. Its first watch is refused and starts
 /// nothing, and the loop then waits for `org.bluez` to have an owner,
@@ -1476,13 +1500,7 @@ async fn r8_the_supervised_loop_waits_for_bluetoothd_and_does_not_poll() {
     };
     let seen = monitor(&address).await;
     let (captured, _guard) = hytte_config::test_support::capture();
-    let said = |line: &str| {
-        captured
-            .messages_at(tracing::Level::INFO)
-            .iter()
-            .filter(|m| m.contains(line))
-            .count()
-    };
+    let said = |line: &str| info_lines(&captured, line);
     let adapter_m = Mutable::new(None);
     let devices_m = Mutable::new(Vec::new());
     let supervised = {
@@ -1548,17 +1566,7 @@ async fn r8_the_supervised_loop_waits_for_bluetoothd_and_does_not_poll() {
         .release_name("org.bluez")
         .await
         .expect("release org.bluez");
-    let returned = tokio::time::timeout(BUDGET, async {
-        while said(TO_RETURN) == 0 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await;
-    assert!(
-        returned.is_ok(),
-        "the loop never said it waits for bluetoothd to return: {:?}",
-        captured.messages_at(tracing::Level::INFO)
-    );
+    wait_said(&captured, TO_RETURN).await;
     assert_eq!(
         said(TO_START),
         1,

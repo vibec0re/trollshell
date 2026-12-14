@@ -784,18 +784,13 @@ pub(super) async fn run_wifi_watcher(
         // place. An iwd that is gone is cleared by that pass's wait, which
         // a no-owner answer goes to at once (`discovery_retry`).
         let pause = snapshot.as_ref().err().map(discovery_retry);
-        let Ok(Discovered {
-            managed,
-            station,
-            adapter,
-        }) = snapshot
-        else {
+        let Ok(discovered) = snapshot else {
             tokio::time::sleep(pause.unwrap_or_default()).await;
             continue 'discovery;
         };
         seen = Seen::Before;
-        let station_path = station.as_ref().map(|p| p.as_str().to_owned());
-        let adapter_path = adapter.as_ref().map(|a| a.path.clone());
+        let station_path = discovered.station.as_ref().map(|p| p.as_str().to_owned());
+        let adapter_path = discovered.adapter.as_ref().map(|a| a.path.clone());
 
         // Each object's own properties, subscribed as soon as the snapshot
         // names it. Nothing here waits for the rules: the pump does, and
@@ -806,31 +801,18 @@ pub(super) async fn run_wifi_watcher(
         let mut station_items = station_sub.as_ref().map(SignalSubscription::items);
         let mut adapter_items = adapter_sub.as_ref().map(SignalSubscription::items);
 
-        // The power switch addresses the adapter this pass publishes, with a
-        // station or without one (#1656), and none when it publishes none
-        // (#1659).
-        paths.set_adapter_path(adapter_path.as_deref()).await;
-        adapter_mutable.set_neq(adapter);
-        if let Some(station) = &station {
-            let path = station.as_str();
-            paths.set_station_path(Some(path)).await;
-            tracing::info!(path, "wifi station found");
-            refresh_station_from_managed(&managed, station, &station_mutable);
-            refresh_networks(path, &station_mutable, &networks_mutable).await;
-        } else {
-            // iwd answered and has no station: the adapter is powered off, or
-            // iwd has no netdev up. Whatever station an earlier pass published
-            // is gone, whether the pump saw it go or not (#1654); the adapter
-            // is the snapshot's, published above (#1656).
-            tracing::info!(adapter = ?adapter_path, "wifi: iwd has no station");
-            clear_station_side(
-                &station_mutable,
-                &networks_mutable,
-                &prompts_mutable,
-                &paths,
-            )
-            .await;
-        }
+        publish_snapshot(
+            discovered,
+            adapter_path.as_deref(),
+            Published {
+                station: &station_mutable,
+                networks: &networks_mutable,
+                prompts: &prompts_mutable,
+                adapter: &adapter_mutable,
+                paths: &paths,
+            },
+        )
+        .await;
 
         // Returns when iwd changed hands, the station or the adapter was
         // removed, a pass with no station saw one (or an adapter) added, or a
@@ -868,6 +850,49 @@ pub(super) async fn run_wifi_watcher(
         .await;
         drop(station_sub);
         drop(adapter_sub);
+    }
+}
+
+/// Publish what a discovery pass's snapshot found, before its pump starts:
+/// the adapter and the path the power switch addresses it by, then the
+/// station and its networks, or the station's side cleared when the
+/// snapshot has none. `adapter_path` is the snapshot adapter's path.
+/// [`run_wifi_watcher`]'s loop did this inline until #1688 took it out,
+/// unchanged, to keep that loop under clippy's line limit.
+async fn publish_snapshot(
+    snapshot: Discovered,
+    adapter_path: Option<&str>,
+    published: Published<'_>,
+) {
+    let Discovered {
+        managed,
+        station,
+        adapter,
+    } = snapshot;
+    // The power switch addresses the adapter this pass publishes, with a
+    // station or without one (#1656), and none when it publishes none
+    // (#1659).
+    published.paths.set_adapter_path(adapter_path).await;
+    published.adapter.set_neq(adapter);
+    if let Some(station) = &station {
+        let path = station.as_str();
+        published.paths.set_station_path(Some(path)).await;
+        tracing::info!(path, "wifi station found");
+        refresh_station_from_managed(&managed, station, published.station);
+        refresh_networks(path, published.station, published.networks).await;
+    } else {
+        // iwd answered and has no station: the adapter is powered off, or
+        // iwd has no netdev up. Whatever station an earlier pass published
+        // is gone, whether the pump saw it go or not (#1654); the adapter
+        // is the snapshot's, published above (#1656).
+        tracing::info!(adapter = ?adapter_path, "wifi: iwd has no station");
+        clear_station_side(
+            published.station,
+            published.networks,
+            published.prompts,
+            published.paths,
+        )
+        .await;
     }
 }
 

@@ -26,9 +26,9 @@
 //! holds for any networkd that is running, including one that manages
 //! nothing on a `NetworkManager` box. What says whether a link is
 //! networkd's is its `AdministrativeState` in the link's `Describe` JSON
-//! ([`AdministrativeState`]). networkd counts as managing the host's
-//! network when at least one link it lists is its own
-//! ([`networkd_manages`]), and that one function is the test both the
+//! (the private `AdministrativeState`). networkd counts as managing the
+//! host's network when at least one link it lists is its own
+//! (`networkd_manages`), and that one function is the test both the
 //! start-up probe and the mid-session switch below apply, so the two
 //! cannot disagree about the same reading.
 //!

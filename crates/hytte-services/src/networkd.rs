@@ -1688,7 +1688,10 @@ mod tests {
             assert_eq!(state.is_managed(), managed, "{word:?} ({state:?})");
             assert_eq!(state.is_undecided(), undecided, "{word:?} ({state:?})");
         }
-        assert_eq!(AdministrativeState::parse("linger"), AdministrativeState::Linger);
+        assert_eq!(
+            AdministrativeState::parse("linger"),
+            AdministrativeState::Linger
+        );
         assert_eq!(
             AdministrativeState::parse("routable"),
             AdministrativeState::Unknown,
@@ -2106,7 +2109,11 @@ mod tests {
             LinkBackend::NetworkManager,
             vec![noc_item(NETWORKD_NAME, "", ":1.9")],
             vec![
-                Ok(vec![unmanaged("lo"), unmanaged("enp0s1"), unmanaged("wlan0")]),
+                Ok(vec![
+                    unmanaged("lo"),
+                    unmanaged("enp0s1"),
+                    unmanaged("wlan0"),
+                ]),
                 Ok(vec![unmanaged("lo"), managed("eth0")]),
             ],
             NETWORKD_RECHECK * 3,

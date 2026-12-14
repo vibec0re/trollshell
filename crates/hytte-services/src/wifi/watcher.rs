@@ -1571,8 +1571,16 @@ mod tests {
         const TO_START: &str = "wifi: iwd is not running; waiting for it to start";
         const TO_RETURN: &str = "wifi: waiting for iwd to return";
         for (seen, answers, said) in [
-            (Seen::Never, vec![Ok(false), Ok(false), Ok(true)], Some(TO_START)),
-            (Seen::Before, vec![Ok(false), Ok(false), Ok(true)], Some(TO_RETURN)),
+            (
+                Seen::Never,
+                vec![Ok(false), Ok(false), Ok(true)],
+                Some(TO_START),
+            ),
+            (
+                Seen::Before,
+                vec![Ok(false), Ok(false), Ok(true)],
+                Some(TO_RETURN),
+            ),
             (Seen::Before, vec![Ok(true)], None),
         ] {
             let answers = RefCell::new(VecDeque::from(answers));

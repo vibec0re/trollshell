@@ -1107,12 +1107,7 @@ async fn n6_a_hole_in_the_watch_reads_networkd_again() {
     hytte_bus::test_support::pooled(hytte_bus::BusKind::System)
         .reconnect_for_test()
         .await;
-    wait_published(
-        &service,
-        LinkSource::Networkd,
-        &["lo", "enp0s1", "wlan0"],
-    )
-    .await;
+    wait_published(&service, LinkSource::Networkd, &["lo", "enp0s1", "wlan0"]).await;
     assert_eq!(activations(), 0, "nothing was started on the way");
 
     service.task.abort();

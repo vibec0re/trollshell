@@ -131,10 +131,10 @@ type UnitTuple = (
     String,
     String,
     String,
-    zbus::zvariant::OwnedObjectPath,
+    zbus::OwnedObjectPath,
     u32,
     String,
-    zbus::zvariant::OwnedObjectPath,
+    zbus::OwnedObjectPath,
 );
 
 /// How long a burst of triggers is coalesced into one refresh.
@@ -557,7 +557,7 @@ pub async fn stop_plugin(id: &str) -> Result<()> {
 async fn manage_unit(id: &str, method: &'static str) -> Result<()> {
     anyhow::ensure!(is_valid_plugin_id(id), "invalid plugin id: {id:?}");
     let unit = plugin_unit_name(id);
-    let _job: zbus::zvariant::OwnedObjectPath = call(BusKind::Session, SYSTEMD_NAME)
+    let _job: zbus::OwnedObjectPath = call(BusKind::Session, SYSTEMD_NAME)
         .at_path(MANAGER_PATH)
         .iface(MANAGER_IFACE)
         .method(method)
@@ -727,7 +727,7 @@ pub fn workspace_unit_name(name: &str, index: usize) -> String {
 /// fallback (close the window through niri), so the lookup degrades to
 /// `Ok(None)` with a debug line rather than failing the caller.
 pub async fn unit_for_pid(pid: u32) -> Result<Option<String>> {
-    let path: zbus::zvariant::OwnedObjectPath = match call(BusKind::Session, SYSTEMD_NAME)
+    let path: zbus::OwnedObjectPath = match call(BusKind::Session, SYSTEMD_NAME)
         .at_path(MANAGER_PATH)
         .iface(MANAGER_IFACE)
         .method("GetUnitByPID")
@@ -753,7 +753,7 @@ pub async fn unit_for_pid(pid: u32) -> Result<Option<String>> {
         .iface("org.freedesktop.DBus.Properties")
         .method("Get")
         .args(("org.freedesktop.systemd1.Unit".to_owned(), "Id".to_owned()))
-        .send::<zbus::zvariant::OwnedValue>()
+        .send::<zbus::OwnedVariant>()
         .await
         .context("Unit.Id")
         .and_then(|v| String::try_from(v).context("Unit.Id is not a string"))?;
@@ -769,7 +769,7 @@ pub async fn unit_for_pid(pid: u32) -> Result<Option<String>> {
 /// # Errors
 /// Propagates a `hytte_bus` call error.
 pub async fn stop_unit(unit: &str) -> Result<()> {
-    let _job: zbus::zvariant::OwnedObjectPath = call(BusKind::Session, SYSTEMD_NAME)
+    let _job: zbus::OwnedObjectPath = call(BusKind::Session, SYSTEMD_NAME)
         .at_path(MANAGER_PATH)
         .iface(MANAGER_IFACE)
         .method("StopUnit")
@@ -950,7 +950,7 @@ pub(crate) async fn user_unit_property(
     object_path: &str,
     iface: &str,
     property: &str,
-) -> Result<zbus::zvariant::OwnedValue> {
+) -> Result<zbus::OwnedVariant> {
     call(BusKind::Session, SYSTEMD_NAME)
         .at_path(object_path)
         .iface("org.freedesktop.DBus.Properties")
@@ -965,8 +965,8 @@ pub(crate) async fn user_unit_property(
 mod tests {
     use super::*;
 
-    fn op(s: &str) -> zbus::zvariant::OwnedObjectPath {
-        zbus::zvariant::ObjectPath::try_from(s).unwrap().into()
+    fn op(s: &str) -> zbus::OwnedObjectPath {
+        zbus::ObjectPath::try_from(s).unwrap().into()
     }
 
     fn unit(name: &str, desc: &str, sub: &str) -> UnitTuple {
@@ -1194,7 +1194,6 @@ mod tests {
     #[test]
     fn job_removed_items_map_to_triggers() {
         let msg = zbus::Message::signal(MANAGER_PATH, MANAGER_IFACE, "JobRemoved")
-            .expect("a signal header")
             .build(&())
             .expect("a message");
         let event = hytte_bus::SignalItem::Event(hytte_bus::SignalEvent {

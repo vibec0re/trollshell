@@ -11,7 +11,7 @@ use hytte_reactive::runtime;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::Mutex as AsyncMutex;
-use zbus::zvariant::OwnedValue;
+use zbus::OwnedVariant;
 
 // ── Internal watcher state ────────────────────────────────────────────────────
 
@@ -47,7 +47,7 @@ impl State {
     }
 
     /// Apply a partial property update to an existing adapter snapshot.
-    pub(super) fn apply_adapter_props(&self, changed: &HashMap<String, OwnedValue>) {
+    pub(super) fn apply_adapter_props(&self, changed: &HashMap<String, OwnedVariant>) {
         let mut guard = self.adapter.lock_mut();
         if let Some(a) = guard.as_mut() {
             if changed.contains_key("Powered") {
@@ -72,7 +72,7 @@ impl State {
     pub(super) async fn apply_device_props(
         &self,
         path: &str,
-        changed: &HashMap<String, OwnedValue>,
+        changed: &HashMap<String, OwnedVariant>,
     ) {
         let mut map = self.devices_map.lock().await;
         if let Some(dev) = map.get_mut(path) {
@@ -98,11 +98,11 @@ impl State {
 // ── Main listen loop ──────────────────────────────────────────────────────────
 
 pub(super) type ManagedObjects =
-    HashMap<zbus::zvariant::OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>>;
+    HashMap<zbus::OwnedObjectPath, HashMap<String, HashMap<String, OwnedVariant>>>;
 
 /// One object's interfaces and their properties, as `GetManagedObjects` and
 /// `InterfacesAdded` carry them.
-type Interfaces = HashMap<String, HashMap<String, OwnedValue>>;
+type Interfaces = HashMap<String, HashMap<String, OwnedVariant>>;
 
 /// bluez's `GetManagedObjects`: [`listen`]'s snapshot and the fold's resync
 /// ([`SystemBluez`]).
@@ -163,14 +163,14 @@ fn managed_objects_call() -> hytte_bus::CallBuilder<()> {
 async fn get_all_props(
     path: &str,
     iface: &'static str,
-) -> Result<HashMap<String, OwnedValue>, hytte_bus::BusError> {
+) -> Result<HashMap<String, OwnedVariant>, hytte_bus::BusError> {
     hytte_bus::call(BusKind::System, "org.bluez")
         .at_path(path.to_string())
         .iface("org.freedesktop.DBus.Properties")
         .method("GetAll")
         .no_auto_start()
         .args((iface,))
-        .send::<HashMap<String, OwnedValue>>()
+        .send::<HashMap<String, OwnedVariant>>()
         .await
 }
 
@@ -182,8 +182,8 @@ pub(super) async fn set_adapter_path(path: &str, store: &Arc<tokio::sync::RwLock
 /// `Battery1` percentage when it has one.
 fn device_from(
     path: &str,
-    device: &HashMap<String, OwnedValue>,
-    battery: Option<&HashMap<String, OwnedValue>>,
+    device: &HashMap<String, OwnedVariant>,
+    battery: Option<&HashMap<String, OwnedVariant>>,
 ) -> Device {
     let mut dev = parse_device_props(path, device);
     if let Some(battery) = battery {
@@ -634,7 +634,7 @@ trait FoldBus {
         &self,
         path: &str,
         iface: &'static str,
-    ) -> impl Future<Output = Result<HashMap<String, OwnedValue>, BusError>>;
+    ) -> impl Future<Output = Result<HashMap<String, OwnedVariant>, BusError>>;
 }
 
 /// [`FoldBus`] on the system bus. Per-device subscriptions forward into the
@@ -667,7 +667,7 @@ impl FoldBus for SystemBluez {
         &self,
         path: &str,
         iface: &'static str,
-    ) -> impl Future<Output = Result<HashMap<String, OwnedValue>, BusError>> {
+    ) -> impl Future<Output = Result<HashMap<String, OwnedVariant>, BusError>> {
         get_all_props(path, iface)
     }
 }
@@ -1103,7 +1103,7 @@ async fn resync<B: FoldBus>(
         .map_err(|e| anyhow::anyhow!("GetManagedObjects (resync): {e}"))?;
 
     let Some(adapter_props) = managed
-        .get(&zbus::zvariant::OwnedObjectPath::try_from(adapter_path)?)
+        .get(&zbus::OwnedObjectPath::try_from(adapter_path)?)
         .and_then(|ifaces| ifaces.get("org.bluez.Adapter1"))
     else {
         tracing::warn!(
@@ -1343,7 +1343,7 @@ async fn handle_ifaces_added<B: FoldBus>(
 ) {
     let Ok((path, ifaces)) = msg
         .body()
-        .deserialize::<(zbus::zvariant::OwnedObjectPath, Interfaces)>()
+        .deserialize::<(zbus::OwnedObjectPath, Interfaces)>()
     else {
         return;
     };
@@ -1405,7 +1405,7 @@ async fn handle_ifaces_removed<D>(
 ) -> bool {
     let Ok((path, removed_ifaces)) = msg
         .body()
-        .deserialize::<(zbus::zvariant::OwnedObjectPath, Vec<String>)>()
+        .deserialize::<(zbus::OwnedObjectPath, Vec<String>)>()
     else {
         return false;
     };
@@ -1449,9 +1449,9 @@ enum DeviceRead {
     /// ones when the map knew of a battery and bluez answered for it.
     Found {
         /// `GetAll(org.bluez.Device1)`.
-        device: HashMap<String, OwnedValue>,
+        device: HashMap<String, OwnedVariant>,
         /// `GetAll(org.bluez.Battery1)`, when asked and answered.
-        battery: Option<HashMap<String, OwnedValue>>,
+        battery: Option<HashMap<String, OwnedVariant>>,
     },
     /// bluez answered that the device is not there ([`device_is_gone`]).
     Gone,
@@ -1611,7 +1611,7 @@ fn same_device(a: &Device, b: &Device) -> bool {
 fn handle_adapter_props_changed(state: &State, adapter_path: &str, msg: &zbus::Message) {
     let Ok((iface_name, changed, _)) = msg
         .body()
-        .deserialize::<(String, HashMap<String, OwnedValue>, Vec<String>)>()
+        .deserialize::<(String, HashMap<String, OwnedVariant>, Vec<String>)>()
     else {
         return;
     };
@@ -1625,7 +1625,7 @@ fn handle_adapter_props_changed(state: &State, adapter_path: &str, msg: &zbus::M
 async fn handle_device_props_changed(state: &State, path: &str, body: &zbus::Message) {
     let Ok((iface_name, changed, _)) =
         body.body()
-            .deserialize::<(String, HashMap<String, OwnedValue>, Vec<String>)>()
+            .deserialize::<(String, HashMap<String, OwnedVariant>, Vec<String>)>()
     else {
         return;
     };
@@ -1947,7 +1947,7 @@ mod tests {
         battery: Option<u8>,
     }
 
-    fn device_props(alias: &str, connected: bool) -> HashMap<String, OwnedValue> {
+    fn device_props(alias: &str, connected: bool) -> HashMap<String, OwnedVariant> {
         HashMap::from([
             ("Address".to_owned(), make_owned_value("AA:AA:AA:AA:AA:AA")),
             ("Alias".to_owned(), make_owned_value(alias.to_owned())),
@@ -1957,7 +1957,7 @@ mod tests {
         ])
     }
 
-    fn battery_props(percentage: u8) -> HashMap<String, OwnedValue> {
+    fn battery_props(percentage: u8) -> HashMap<String, OwnedVariant> {
         HashMap::from([("Percentage".to_owned(), make_owned_value(percentage))])
     }
 
@@ -1974,35 +1974,32 @@ mod tests {
 
     /// The `InterfacesAdded` bluez emits for `path`.
     fn interfaces_added(path: &str, ifaces: &Interfaces) -> zbus::Message {
-        let path = zbus::zvariant::ObjectPath::try_from(path).expect("object path");
+        let path = zbus::ObjectPath::try_from(path).expect("object path");
         zbus::Message::signal("/", "org.freedesktop.DBus.ObjectManager", "InterfacesAdded")
-            .expect("signal builder")
             .build(&(path, ifaces))
             .expect("build InterfacesAdded")
     }
 
     /// The `InterfacesRemoved` bluez emits for `path`.
     fn interfaces_removed(path: &str, ifaces: &[&str]) -> zbus::Message {
-        let path = zbus::zvariant::ObjectPath::try_from(path).expect("object path");
+        let path = zbus::ObjectPath::try_from(path).expect("object path");
         zbus::Message::signal(
             "/",
             "org.freedesktop.DBus.ObjectManager",
             "InterfacesRemoved",
         )
-        .expect("signal builder")
         .build(&(path, ifaces))
         .expect("build InterfacesRemoved")
     }
 
     /// A `PropertiesChanged` on a device's `Device1`.
-    fn device_changed(changed: &HashMap<String, OwnedValue>) -> zbus::Message {
+    fn device_changed(changed: &HashMap<String, OwnedVariant>) -> zbus::Message {
         let invalidated: Vec<String> = Vec::new();
         zbus::Message::signal(
             HEADPHONES,
             "org.freedesktop.DBus.Properties",
             "PropertiesChanged",
         )
-        .expect("signal builder")
         .build(&("org.bluez.Device1", changed, invalidated))
         .expect("build PropertiesChanged")
     }
@@ -2073,12 +2070,12 @@ mod tests {
         fn managed_objects(&self) -> impl Future<Output = Result<ManagedObjects, BusError>> {
             self.managed_reads.set(self.managed_reads.get() + 1);
             let mut managed: ManagedObjects = HashMap::from([(
-                zbus::zvariant::OwnedObjectPath::try_from(ADAPTER).expect("path"),
+                zbus::OwnedObjectPath::try_from(ADAPTER).expect("path"),
                 HashMap::from([("org.bluez.Adapter1".to_owned(), HashMap::new())]),
             )]);
             for (path, held) in self.held.borrow().iter() {
                 managed.insert(
-                    zbus::zvariant::OwnedObjectPath::try_from(*path).expect("path"),
+                    zbus::OwnedObjectPath::try_from(*path).expect("path"),
                     interfaces(held),
                 );
             }
@@ -2092,7 +2089,7 @@ mod tests {
             &self,
             path: &str,
             iface: &'static str,
-        ) -> impl Future<Output = Result<HashMap<String, OwnedValue>, BusError>> {
+        ) -> impl Future<Output = Result<HashMap<String, OwnedVariant>, BusError>> {
             self.reads.borrow_mut().push((path.to_owned(), iface));
             if let Some(error) = self.refused.borrow().get(iface) {
                 return std::future::ready(Err(not_there(error)));
@@ -2952,7 +2949,6 @@ mod tests {
                 "org.freedesktop.DBus",
                 "NameOwnerChanged",
             )
-            .expect("signal builder")
             .build(&("org.bluez", ":1.4", ""))
             .expect("build NameOwnerChanged");
             futures_util::stream::iter([SignalItem::Event(SignalEvent {
@@ -3045,7 +3041,6 @@ mod tests {
 
     fn signal_event() -> SignalEvent {
         let body = zbus::Message::signal("/t", "t.I", "Ping")
-            .expect("signal builder")
             .build(&42u32)
             .expect("build signal message");
         SignalEvent {
@@ -3093,7 +3088,6 @@ mod tests {
             "org.freedesktop.DBus",
             "NameOwnerChanged",
         )
-        .expect("signal builder")
         .build(&(name, old, new))
         .expect("build NameOwnerChanged");
         SignalItem::Event(SignalEvent {
@@ -3219,7 +3213,7 @@ mod tests {
     #[test]
     fn the_adapter_reannounced_at_its_own_path_resyncs() {
         let ifaces =
-            |iface: &str| HashMap::from([(iface.to_owned(), HashMap::<String, OwnedValue>::new())]);
+            |iface: &str| HashMap::from([(iface.to_owned(), HashMap::<String, OwnedVariant>::new())]);
         let adapter = "/org/bluez/hci0";
 
         let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(RESYNC_WAKE_QUEUE);
@@ -3460,7 +3454,7 @@ mod tests {
         }
     }
 
-    fn make_owned_value<T: Into<zbus::zvariant::Value<'static>>>(v: T) -> OwnedValue {
+    fn make_owned_value<T: Into<zbus::Variant<'static>>>(v: T) -> OwnedVariant {
         v.into()
             .try_to_owned()
             .expect("test value must be serialisable")
@@ -3741,7 +3735,6 @@ mod system_tests {
     async fn dropping_a_device_subscription_tears_it_down() {
         let guard = ephemeral_bus().await;
         let conn = Builder::address(guard.address.as_str())
-            .expect("bus address")
             .build()
             .await
             .expect("connect to ephemeral bus");
@@ -3810,7 +3803,6 @@ mod system_tests {
 
         let guard = ephemeral_bus().await;
         let conn = Builder::address(guard.address.as_str())
-            .expect("bus address")
             .build()
             .await
             .expect("connect to ephemeral bus");
@@ -3866,7 +3858,6 @@ mod system_tests {
         const PATH: &str = "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF";
         let guard = ephemeral_bus().await;
         let conn = Builder::address(guard.address.as_str())
-            .expect("bus address")
             .build()
             .await
             .expect("connect to ephemeral bus");

@@ -47,7 +47,7 @@ use std::time::Duration;
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
-use zbus::zvariant::{OwnedObjectPath, OwnedValue};
+use zbus::{OwnedObjectPath, OwnedVariant};
 
 /// Set on a child to the test it is to run.
 const CHILD_ENV: &str = "HYTTE_BLUEZ_REAL_BUS_CHILD";
@@ -69,10 +69,10 @@ const BUDGET: Duration = Duration::from_secs(30);
 /// test by name instead of parking the binary.
 const CHILD_BUDGET: Duration = Duration::from_mins(2);
 
-type Props = HashMap<String, OwnedValue>;
+type Props = HashMap<String, OwnedVariant>;
 type Ifaces = HashMap<String, Props>;
 
-fn v<T: Into<zbus::zvariant::Value<'static>>>(x: T) -> OwnedValue {
+fn v<T: Into<zbus::Variant<'static>>>(x: T) -> OwnedVariant {
     x.into().try_to_owned().expect("an owned value")
 }
 
@@ -278,7 +278,6 @@ struct FakeBluez {
 
 async fn fake_bluez(address: &str, objects: HashMap<String, Ifaces>) -> FakeBluez {
     let conn = zbus::connection::Builder::address(address)
-        .expect("the broker's address")
         .build()
         .await
         .expect("the scripted bluez connects");
@@ -403,7 +402,7 @@ impl FakeBluez {
     }
 
     async fn emit_added(&self, path: &str, ifaces: &Ifaces) {
-        let path = zbus::zvariant::ObjectPath::try_from(path).expect("a path");
+        let path = zbus::ObjectPath::try_from(path).expect("a path");
         self.conn
             .emit_signal(
                 None::<zbus::names::BusName<'_>>,
@@ -1189,7 +1188,7 @@ async fn probe_every_rule_but(
                 until_seen(
                     "an InterfacesRemoved",
                     move || async move {
-                        let path = zbus::zvariant::ObjectPath::try_from(GONE).expect("a path");
+                        let path = zbus::ObjectPath::try_from(GONE).expect("a path");
                         let _ = fk
                             .conn
                             .emit_signal(

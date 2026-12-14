@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use tokio::sync::Mutex as AsyncMutex;
-use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+use zbus::{OwnedObjectPath, OwnedVariant, Variant};
 
 use super::types::{PromptKind, PromptRequest};
 use super::{NEXT_ID, WaitersMap};
@@ -100,7 +100,7 @@ const FLAG_ALLOW_INTERACTION: u32 = 0x1;
 const FLAG_REQUEST_NEW: u32 = 0x2;
 
 /// A connection settings dict: `a{sa{sv}}` — setting name → (key → value).
-type ConnectionDict = HashMap<String, HashMap<String, OwnedValue>>;
+type ConnectionDict = HashMap<String, HashMap<String, OwnedVariant>>;
 
 // ── Agent ─────────────────────────────────────────────────────────────────────
 
@@ -277,8 +277,8 @@ fn wireless_secret_key_from_hints(hints: &[String]) -> String {
 
 /// Build the nested reply dict `{ setting_name: { <secret_key>: <passphrase> } }`.
 fn build_secret_reply(setting_name: &str, secret_key: &str, passphrase: &str) -> ConnectionDict {
-    let mut setting: HashMap<String, OwnedValue> = HashMap::new();
-    if let Ok(v) = Value::from(passphrase).try_to_owned() {
+    let mut setting: HashMap<String, OwnedVariant> = HashMap::new();
+    if let Ok(v) = Variant::from(passphrase).try_to_owned() {
         setting.insert(secret_key.to_string(), v);
     }
     let mut out: ConnectionDict = HashMap::new();
@@ -376,8 +376,8 @@ fn build_vpn_secret_reply<'a>(
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
 
-    let mut vpn_setting: HashMap<String, OwnedValue> = HashMap::new();
-    if let Ok(v) = Value::from(secrets).try_to_owned() {
+    let mut vpn_setting: HashMap<String, OwnedVariant> = HashMap::new();
+    if let Ok(v) = Variant::from(secrets).try_to_owned() {
         vpn_setting.insert("secrets".to_string(), v);
     }
 
@@ -664,11 +664,11 @@ impl NmAgent {
 mod tests {
     use super::*;
 
-    fn val(v: impl Into<Value<'static>>) -> OwnedValue {
-        v.into().try_to_owned().expect("to OwnedValue")
+    fn val(v: impl Into<Variant<'static>>) -> OwnedVariant {
+        v.into().try_to_owned().expect("to OwnedVariant")
     }
 
-    fn setting(pairs: &[(&str, OwnedValue)]) -> HashMap<String, OwnedValue> {
+    fn setting(pairs: &[(&str, OwnedVariant)]) -> HashMap<String, OwnedVariant> {
         pairs
             .iter()
             .map(|(k, v)| ((*k).to_string(), v.try_clone().expect("clone")))
@@ -898,7 +898,7 @@ mod tests {
             "connection".to_string(),
             setting(&[("id", val(id.to_string()))]),
         );
-        let mut vpn: HashMap<String, OwnedValue> = HashMap::new();
+        let mut vpn: HashMap<String, OwnedVariant> = HashMap::new();
         if !existing_secrets.is_empty() {
             let secrets: HashMap<String, String> = existing_secrets
                 .iter()
@@ -1386,10 +1386,9 @@ mod system_tests {
         server: &Connection,
         name: Option<&str>,
     ) -> zbus::Proxy<'static> {
-        let mut builder =
-            Builder::address(guard.address.as_str()).expect("parse ephemeral bus address");
+        let mut builder = Builder::address(guard.address.as_str());
         if let Some(name) = name {
-            builder = builder.name(name).expect("a valid well-known name");
+            builder = builder.name(name);
         }
         let client = builder.build().await.expect("connect a client to the bus");
         let dest = server
@@ -1420,20 +1419,22 @@ mod system_tests {
     /// `conn.object_server().at(AGENT_PATH, agent)` after it. The latter races,
     /// and the race is what reddened #714 and #743.
     ///
-    /// All line numbers below are zbus 5.14.0, the version this workspace pins.
+    /// All line numbers below are zbus 6.6.0, the version this workspace pins
+    /// (re-read for #1469; the mechanism is the one first found in 5.14.0).
     ///
     /// `Connection::object_server()` builds the object server *on demand*: it
     /// spawns a dispatch task and returns without waiting for it
-    /// (`connection/mod.rs:941-966`). That task's first act is
-    /// `Connection::add_match` for a `msg_type = MethodCall` rule — and for a
+    /// (`connection/mod.rs:1206-1239`; zbus 6 now says so itself,
+    /// `:1195-1200`). That task's first act is `Connection::add_match` for a
+    /// `msg_type = MethodCall` rule — and for a
     /// `MethodCall` rule zbus issues **no** `AddMatch` to the broker (it only
-    /// does that for `Signal` rules: `mod.rs:1068`); the subscription is purely
+    /// does that for `Signal` rules: `mod.rs:1380`); the subscription is purely
     /// local bookkeeping in the connection's sender map, so nothing externally
     /// observable orders it against anything the caller does next. Meanwhile
-    /// `SocketReader::receive_msg` (`socket_reader.rs:48-57`) fans each inbound
+    /// `SocketReader::receive_msg` (`socket_reader.rs:103-176`) fans each inbound
     /// message out exactly once, to whichever senders are registered at that
     /// instant, and never replays for a late subscriber — and the catch-all
-    /// channel is created deactivated (`mod.rs:1157-1169`), so an unclaimed
+    /// channel is created deactivated (`mod.rs:1496-1506`), so an unclaimed
     /// message is dropped, not buffered. A method call that reaches the socket
     /// before the dispatch task has registered is therefore lost
     /// *permanently*, even though the subscription lands microseconds later:
@@ -1443,19 +1444,20 @@ mod system_tests {
     /// `DBUS_REPLY_BUDGET` twice (#676) never helped.
     ///
     /// The builder path has an explicit barrier against exactly this.
-    /// `Builder::serve_at` (`connection/builder.rs:345`) only populates
+    /// `Builder::serve_at` (`connection/builder.rs:509`) only populates
     /// `self.interfaces`; `Builder::build_` then, *because* that map is
     /// non-empty, registers the interfaces, creates a `started_event`, passes
     /// it into `start_object_server`, and `listener.await`s it — and only
-    /// afterwards calls `init_socket_reader` (`builder.rs:464-481` then
-    /// `:485`). The event is notified by the dispatch task itself,
-    /// on the line immediately after its `add_match` returns (`mod.rs:991`),
+    /// afterwards calls `init_socket_reader` (`builder.rs:830-852` then
+    /// `:860`). The event is notified by the dispatch task itself, once its
+    /// `add_match` has returned (`mod.rs:1264`, `:1290-1292`),
     /// and `add_match`'s "socket reader has errored out" early-return cannot
-    /// misfire here because `Connection::new` seeds `msg_senders` with three
-    /// entries before any of this (`mod.rs:1166-1181`). So the socket reader
-    /// does not exist until the `MethodCall` subscription does, and there is no
-    /// window for a message to arrive into. No probe, no retry, no extra
-    /// budget, no assumption about round-trip latency.
+    /// misfire here because `Connection::new` seeds `msg_senders` with the
+    /// catch-all entry before any of this (`mod.rs:1505-1510`; zbus 5 seeded
+    /// three). So the socket reader does not exist until the `MethodCall`
+    /// subscription does, and there is no window for a message to arrive into.
+    /// No probe, no retry, no extra budget, no assumption about round-trip
+    /// latency.
     ///
     /// **See also**, because this is not the only transcription of that
     /// mechanism in the tree: `hytte-bus`'s `connection.rs` documents it at
@@ -1478,9 +1480,7 @@ mod system_tests {
         agent: NmAgent,
     ) -> (Connection, zbus::Proxy<'static>) {
         let server = Builder::address(guard.address.as_str())
-            .expect("parse ephemeral bus address")
             .serve_at(AGENT_PATH, agent)
-            .expect("stage NmAgent at AGENT_PATH")
             .build()
             .await
             .expect("connect agent host to ephemeral bus");
@@ -1492,13 +1492,13 @@ mod system_tests {
     /// A realistic `a{sa{sv}}` connection dict for a WPA-PSK network, with the
     /// SSID stored as `ay` bytes the way NM marshals it.
     fn wpa_connection(ssid: &[u8], key_mgmt: &str) -> ConnectionDict {
-        let to_owned = |v: Value<'static>| v.try_to_owned().expect("to OwnedValue");
-        let mut wireless: HashMap<String, OwnedValue> = HashMap::new();
-        wireless.insert("ssid".to_string(), to_owned(Value::from(ssid.to_vec())));
-        let mut security: HashMap<String, OwnedValue> = HashMap::new();
+        let to_owned = |v: Variant<'static>| v.try_to_owned().expect("to OwnedVariant");
+        let mut wireless: HashMap<String, OwnedVariant> = HashMap::new();
+        wireless.insert("ssid".to_string(), to_owned(Variant::from(ssid.to_vec())));
+        let mut security: HashMap<String, OwnedVariant> = HashMap::new();
         security.insert(
             "key-mgmt".to_string(),
-            to_owned(Value::from(key_mgmt.to_string())),
+            to_owned(Variant::from(key_mgmt.to_string())),
         );
         let mut conn: ConnectionDict = HashMap::new();
         conn.insert("802-11-wireless".to_string(), wireless);
@@ -1510,14 +1510,14 @@ mod system_tests {
     /// `vpn` setting (with `service-type`), the way NM marshals one. No stored
     /// `vpn.secrets`, so the agent must prompt.
     fn vpn_connection_dict(id: &str, service_type: &str) -> ConnectionDict {
-        let to_owned = |v: Value<'static>| v.try_to_owned().expect("to OwnedValue");
-        let mut connection: HashMap<String, OwnedValue> = HashMap::new();
-        connection.insert("id".to_string(), to_owned(Value::from(id.to_string())));
-        connection.insert("type".to_string(), to_owned(Value::from("vpn".to_string())));
-        let mut vpn: HashMap<String, OwnedValue> = HashMap::new();
+        let to_owned = |v: Variant<'static>| v.try_to_owned().expect("to OwnedVariant");
+        let mut connection: HashMap<String, OwnedVariant> = HashMap::new();
+        connection.insert("id".to_string(), to_owned(Variant::from(id.to_string())));
+        connection.insert("type".to_string(), to_owned(Variant::from("vpn".to_string())));
+        let mut vpn: HashMap<String, OwnedVariant> = HashMap::new();
         vpn.insert(
             "service-type".to_string(),
-            to_owned(Value::from(service_type.to_string())),
+            to_owned(Variant::from(service_type.to_string())),
         );
         let mut conn: ConnectionDict = HashMap::new();
         conn.insert("connection".to_string(), connection);
@@ -2371,11 +2371,8 @@ mod system_tests {
     /// does. The interface is staged on the builder for #756's reason.
     async fn start_fake_nm(guard: &BusGuard, manager: FakeAgentManager) -> Connection {
         Builder::address(guard.address.as_str())
-            .expect("parse ephemeral bus address")
             .serve_at(AGENT_MANAGER_PATH, manager)
-            .expect("stage the fake AgentManager")
             .name(NM_BUS_NAME)
-            .expect("a valid well-known name")
             .build()
             .await
             .expect("bring the fake NM up")
@@ -2439,7 +2436,6 @@ mod system_tests {
         let end = tokio::time::Instant::now() + DBUS_REPLY_BUDGET;
         while tokio::time::Instant::now() < end {
             let _throwaway = Builder::address(guard.address.as_str())
-                .expect("parse ephemeral bus address")
                 .build()
                 .await
                 .expect("connect a throwaway client");
@@ -2731,11 +2727,16 @@ mod system_tests {
         }
     }
 
-    /// Assert the result is a `MethodError` named exactly `expected`.
+    /// Assert the result is an error reply named exactly `expected`.
     fn assert_error_name_is<T: std::fmt::Debug>(result: &Result<T, zbus::Error>, expected: &str) {
         match result {
             Err(zbus::Error::MethodError(name, _detail, _reply)) => {
                 assert_eq!(name.as_str(), expected);
+            }
+            // zbus 6 reports a reply whose name `fdo::Error` defines as
+            // `Error::FDO`, every other name as a `MethodError` (#1469).
+            Err(zbus::Error::FDO(fdo)) => {
+                assert_eq!(zbus::DBusError::name(&**fdo).as_str(), expected);
             }
             Err(other) => panic!("expected MethodError {expected:?}, got {other:?}"),
             Ok(value) => panic!("expected MethodError {expected:?}, got Ok({value:?})"),

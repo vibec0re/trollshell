@@ -211,7 +211,6 @@ struct FakeBluez {
 
 async fn fake_bluez(address: &str, leave_on_register: bool) -> FakeBluez {
     let conn = zbus::connection::Builder::address(address)
-        .expect("the broker's address")
         .build()
         .await
         .expect("the scripted bluez connects");

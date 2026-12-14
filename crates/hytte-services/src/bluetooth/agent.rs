@@ -30,7 +30,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::oneshot;
-use zbus::zvariant::OwnedObjectPath;
+use zbus::OwnedObjectPath;
 
 pub(super) const AGENT_PATH: &str = "/com/trollshell/BluetoothAgent";
 pub(super) const AGENT_ANCHOR_NAME: &str = "mov.vibec0re.trollshell.bluez-agent";
@@ -958,7 +958,7 @@ fn log_registration(
 /// ([`register_until_accepted`]). That holds for `RequestDefaultAgent` too:
 /// bluetoothd can exit between the two calls.
 async fn register_agent_once() -> Result<(), hytte_bus::BusError> {
-    let agent_op = zbus::zvariant::ObjectPath::try_from(AGENT_PATH)
+    let agent_op = zbus::ObjectPath::try_from(AGENT_PATH)
         .map_err(|e| hytte_bus::BusError::Permanent {
             reason: format!("bad agent path: {e}"),
             dbus_name: None,
@@ -1343,7 +1343,7 @@ mod authorize_service_tests {
     use std::time::Duration;
     use tokio::sync::Mutex as AsyncMutex;
     use tokio::sync::Notify;
-    use zbus::zvariant::OwnedObjectPath;
+    use zbus::OwnedObjectPath;
 
     /// What bluetoothd sends for an incoming A2DP stream
     /// (`ADVANCED_AUDIO_UUID`).
@@ -1913,7 +1913,6 @@ mod registration_tests {
             "org.freedesktop.DBus",
             "NameOwnerChanged",
         )
-        .expect("signal builder")
         .build(&(name, old, new))
         .expect("build NameOwnerChanged");
         SignalItem::Event(SignalEvent {
@@ -2235,7 +2234,7 @@ mod system_tests {
     use tokio::sync::Mutex as AsyncMutex;
     use zbus::Connection;
     use zbus::connection::Builder;
-    use zbus::zvariant::OwnedObjectPath;
+    use zbus::OwnedObjectPath;
 
     /// Upper bound on any one round trip. A liveness guard, not a latency
     /// assertion: the same number and the same reasoning as
@@ -2353,9 +2352,7 @@ mod system_tests {
             crate::bluetooth::trust::Pairings::default(),
         );
         let server = Builder::address(guard.address.as_str())
-            .expect("parse ephemeral bus address")
             .serve_at(AGENT_PATH, agent)
-            .expect("stage the agent")
             .build()
             .await
             .expect("mount the agent");
@@ -2379,10 +2376,9 @@ mod system_tests {
         mounted: &Mounted,
         name: Option<&str>,
     ) -> zbus::Proxy<'static> {
-        let mut builder =
-            Builder::address(guard.address.as_str()).expect("parse ephemeral bus address");
+        let mut builder = Builder::address(guard.address.as_str());
         if let Some(name) = name {
-            builder = builder.name(name).expect("a valid well-known name");
+            builder = builder.name(name);
         }
         let client = builder.build().await.expect("connect a client to the bus");
         zbus::Proxy::new(&client, mounted.dest.clone(), AGENT_PATH, AGENT_IFACE)
@@ -2406,11 +2402,16 @@ mod system_tests {
         panic!("no prompt was raised within {DBUS_REPLY_BUDGET:?}");
     }
 
-    /// Assert the result is a `MethodError` named exactly `expected`.
+    /// Assert the result is an error reply named exactly `expected`.
     fn assert_error_name_is<T: std::fmt::Debug>(result: &Result<T, zbus::Error>, expected: &str) {
         match result {
             Err(zbus::Error::MethodError(name, _detail, _reply)) => {
                 assert_eq!(name.as_str(), expected);
+            }
+            // zbus 6 reports a reply whose name `fdo::Error` defines as
+            // `Error::FDO`, every other name as a `MethodError` (#1469).
+            Err(zbus::Error::FDO(fdo)) => {
+                assert_eq!(zbus::DBusError::name(&**fdo).as_str(), expected);
             }
             Err(other) => panic!("expected MethodError {expected:?}, got {other:?}"),
             Ok(value) => panic!("expected MethodError {expected:?}, got Ok({value:?})"),
@@ -2645,9 +2646,7 @@ mod system_tests {
         let guard = ephemeral_bus().await;
         // The bluetoothd whose request is being answered: owns no name.
         let asking = Builder::address(guard.address.as_str())
-            .expect("parse ephemeral bus address")
             .serve_at(DEVICE, FakeDevice { trusted: true })
-            .expect("stage the asking bluetoothd's device")
             .build()
             .await
             .expect("connect the asking bluetoothd");
@@ -2657,11 +2656,8 @@ mod system_tests {
             .to_string();
         // Whoever owns `org.bluez` here, with the opposite answer.
         let _decoy = Builder::address(guard.address.as_str())
-            .expect("parse ephemeral bus address")
             .name(BLUEZ_BUS_NAME)
-            .expect("a valid well-known name")
             .serve_at(DEVICE, FakeDevice { trusted: false })
-            .expect("stage the decoy's device")
             .build()
             .await
             .expect("connect the decoy");

@@ -30,7 +30,7 @@ use std::time::Duration;
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
-use zbus::zvariant::OwnedObjectPath;
+use zbus::OwnedObjectPath;
 
 /// Set on a child to the test it is to run.
 const CHILD_ENV: &str = "HYTTE_NETWORKD_REAL_BUS_CHILD";
@@ -220,7 +220,6 @@ async fn fake_networkd(
     leave_on: Option<(&'static str, usize)>,
 ) -> (zbus::Connection, Arc<Mutex<Vec<String>>>) {
     let conn = zbus::connection::Builder::address(address)
-        .expect("the broker's address")
         .build()
         .await
         .expect("the scripted networkd connects");
@@ -262,7 +261,7 @@ async fn fake_networkd(
                 "Describe" => task_conn.reply(&hdr, &DESCRIBE).await,
                 "Get" => {
                     task_conn
-                        .reply(&hdr, &zbus::zvariant::Value::from("routable"))
+                        .reply(&hdr, &zbus::Variant::from("routable"))
                         .await
                 }
                 _ => {
@@ -355,7 +354,6 @@ async fn n1_networkd_not_running_is_not_started_and_falls_back() {
     );
 
     let nm = zbus::connection::Builder::address(address.as_str())
-        .expect("the broker's address")
         .build()
         .await
         .expect("the scripted NetworkManager connects");

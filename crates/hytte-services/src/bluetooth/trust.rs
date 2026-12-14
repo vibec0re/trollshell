@@ -315,14 +315,14 @@ pub(super) async fn read_trusted(
     bluetoothd: &str,
     device: &str,
 ) -> Result<bool, BusError> {
-    let value: zbus::zvariant::OwnedValue = bus(bluetoothd)
+    let value: zbus::OwnedVariant = bus(bluetoothd)
         .at_path(device.to_owned())
         .iface("org.freedesktop.DBus.Properties")
         .method("Get")
         .args(("org.bluez.Device1".to_owned(), "Trusted".to_owned()))
         .timeout(TRUSTED_READ_TIMEOUT)
         .retry(RetryPolicy::Never)
-        .send::<zbus::zvariant::OwnedValue>()
+        .send::<zbus::OwnedVariant>()
         .await?;
     bool::try_from(value).map_err(|e| BusError::Permanent {
         reason: format!("Device1.Trusted is not a boolean: {e}"),

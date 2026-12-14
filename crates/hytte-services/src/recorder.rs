@@ -685,7 +685,7 @@ async fn collect_failure(unit: &systemd::UserUnit) -> String {
 async fn service_property(
     unit: &systemd::UserUnit,
     property: &str,
-) -> Option<zbus::zvariant::OwnedValue> {
+) -> Option<zbus::OwnedVariant> {
     bounded(systemd::user_unit_property(
         &unit.object_path,
         "org.freedesktop.systemd1.Service",

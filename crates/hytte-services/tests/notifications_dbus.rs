@@ -66,7 +66,7 @@ use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use zbus::message::Type;
-use zbus::zvariant::{DynamicType, OwnedValue};
+use zbus::{DynamicType, OwnedVariant};
 use zbus::{Connection, MatchRule, Message, MessageStream};
 
 /// Upper bound on any single round trip, on owning the name, or on a signal
@@ -317,7 +317,7 @@ async fn notify(
         summary,
         "",
         actions.to_vec(),
-        HashMap::<String, OwnedValue>::new(),
+        HashMap::<String, OwnedVariant>::new(),
         expire_timeout,
     );
     call(client, "Notify", &body)
@@ -341,14 +341,11 @@ async fn subscribe(client: &Connection, member: &'static str) -> MessageStream {
     let rule = MatchRule::builder()
         .msg_type(Type::Signal)
         .sender(NAME)
-        .expect("a valid sender")
         .path(PATH)
-        .expect("a valid path")
         .interface(NAME)
-        .expect("a valid interface")
         .member(member)
-        .expect("a valid member")
-        .build();
+        .build()
+        .expect("a valid match rule");
     tokio::time::timeout(
         DBUS_REPLY_BUDGET,
         MessageStream::for_match_rule(rule, client, None),

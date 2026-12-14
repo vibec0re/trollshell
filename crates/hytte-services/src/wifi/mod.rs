@@ -1567,7 +1567,7 @@ async fn do_network_call(path: &str, method: &str) -> Result<(), hytte_bus::BusE
 }
 
 async fn do_set_powered(adapter_path: &str, on: bool) -> Result<(), hytte_bus::BusError> {
-    let value = zbus::zvariant::Value::from(on)
+    let value = zbus::Variant::from(on)
         .try_to_owned()
         .map_err(|e| hytte_bus::BusError::Permanent {
             reason: e.to_string(),
@@ -1811,7 +1811,6 @@ mod tests {
             "org.freedesktop.DBus",
             "NameOwnerChanged",
         )
-        .expect("a valid signal header")
         .build(&(name, old_owner, new_owner))
         .expect("a valid NameOwnerChanged body");
         SignalItem::Event(SignalEvent {
@@ -1887,7 +1886,6 @@ mod tests {
             "org.freedesktop.DBus",
             "NameOwnerChanged",
         )
-        .expect("a valid signal header")
         .build(&(7_u32,))
         .expect("a valid body");
         let item = SignalItem::Event(SignalEvent {

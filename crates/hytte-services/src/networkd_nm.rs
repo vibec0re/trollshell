@@ -38,7 +38,7 @@ use std::net::IpAddr;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use zbus::zvariant::{OwnedObjectPath, OwnedValue};
+use zbus::{OwnedObjectPath, OwnedVariant};
 
 use crate::networkd::{Link, LinkAddress, LinkSource, OperationalState};
 
@@ -84,9 +84,9 @@ fn parse_ip(s: &str) -> Option<IpAddr> {
 
 // ── Generic D-Bus property helpers (mirrors wifi_nm) ───────────────────────────
 
-fn property<T>(props: &HashMap<String, OwnedValue>, key: &str) -> Option<T>
+fn property<T>(props: &HashMap<String, OwnedVariant>, key: &str) -> Option<T>
 where
-    T: TryFrom<OwnedValue>,
+    T: TryFrom<OwnedVariant>,
 {
     props
         .get(key)
@@ -94,11 +94,11 @@ where
         .and_then(|v| T::try_from(v).ok())
 }
 
-fn prop_string(props: &HashMap<String, OwnedValue>, key: &str) -> Option<String> {
+fn prop_string(props: &HashMap<String, OwnedVariant>, key: &str) -> Option<String> {
     property::<String>(props, key)
 }
 
-fn prop_object_path(props: &HashMap<String, OwnedValue>, key: &str) -> Option<String> {
+fn prop_object_path(props: &HashMap<String, OwnedVariant>, key: &str) -> Option<String> {
     property::<OwnedObjectPath>(props, key).map(|p| p.as_str().to_string())
 }
 
@@ -117,13 +117,13 @@ async fn get_devices() -> Result<Vec<OwnedObjectPath>, hytte_bus::BusError> {
 async fn get_all(
     path: &str,
     iface: &str,
-) -> Result<HashMap<String, OwnedValue>, hytte_bus::BusError> {
+) -> Result<HashMap<String, OwnedVariant>, hytte_bus::BusError> {
     hytte_bus::call(BusKind::System, NM_NAME)
         .at_path(path.to_string())
         .iface(PROPS_IFACE)
         .method("GetAll")
         .args((iface.to_string(),))
-        .send::<HashMap<String, OwnedValue>>()
+        .send::<HashMap<String, OwnedVariant>>()
         .await
 }
 
@@ -131,7 +131,7 @@ async fn get_all(
 
 /// One entry from NM's `IP4Config.AddressData` / `IP6Config.AddressData`
 /// (an `aa{sv}` — array of dicts keyed `address` (string) + `prefix` (u32)).
-fn parse_address_data(entries: &[HashMap<String, OwnedValue>], out: &mut Vec<LinkAddress>) {
+fn parse_address_data(entries: &[HashMap<String, OwnedVariant>], out: &mut Vec<LinkAddress>) {
     for entry in entries {
         let Some(addr_str) = prop_string(entry, "address") else {
             continue;
@@ -161,7 +161,7 @@ async fn read_ip_config(path: &str, iface: &str) -> (Vec<LinkAddress>, Option<Ip
     };
 
     let mut addresses = Vec::new();
-    if let Some(entries) = property::<Vec<HashMap<String, OwnedValue>>>(&props, "AddressData") {
+    if let Some(entries) = property::<Vec<HashMap<String, OwnedVariant>>>(&props, "AddressData") {
         parse_address_data(&entries, &mut addresses);
     }
 

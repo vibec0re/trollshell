@@ -1,16 +1,16 @@
 //! Property-map parsing helpers for `BlueZ` D-Bus objects.
 //!
 //! These are pure functions with no side effects — they take a
-//! `HashMap<String, OwnedValue>` from a `GetManagedObjects` or
+//! `HashMap<String, OwnedVariant>` from a `GetManagedObjects` or
 //! `PropertiesChanged` payload and return typed Rust values.
 
 use super::types::{Adapter, Device};
 use std::collections::HashMap;
-use zbus::zvariant::OwnedValue;
+use zbus::OwnedVariant;
 
-pub(super) fn property<T>(props: &HashMap<String, OwnedValue>, key: &str) -> Option<T>
+pub(super) fn property<T>(props: &HashMap<String, OwnedVariant>, key: &str) -> Option<T>
 where
-    T: TryFrom<OwnedValue>,
+    T: TryFrom<OwnedVariant>,
 {
     props
         .get(key)
@@ -18,24 +18,24 @@ where
         .and_then(|v| T::try_from(v).ok())
 }
 
-pub(super) fn prop_str(props: &HashMap<String, OwnedValue>, key: &str) -> String {
-    // Try direct String conversion first; fall back to zvariant::Str.
+pub(super) fn prop_str(props: &HashMap<String, OwnedVariant>, key: &str) -> String {
+    // Try direct String conversion first; fall back to `zbus::Str`.
     if let Some(s) = property::<String>(props, key) {
         return s;
     }
     props
         .get(key)
         .and_then(|v| v.try_clone().ok())
-        .and_then(|v| zbus::zvariant::Str::try_from(v).ok())
+        .and_then(|v| zbus::Str::try_from(v).ok())
         .map(|s| s.to_string())
         .unwrap_or_default()
 }
 
-pub(super) fn prop_bool(props: &HashMap<String, OwnedValue>, key: &str) -> bool {
+pub(super) fn prop_bool(props: &HashMap<String, OwnedVariant>, key: &str) -> bool {
     property::<bool>(props, key).unwrap_or(false)
 }
 
-pub(super) fn parse_adapter_props(path: &str, props: &HashMap<String, OwnedValue>) -> Adapter {
+pub(super) fn parse_adapter_props(path: &str, props: &HashMap<String, OwnedVariant>) -> Adapter {
     Adapter {
         path: path.to_string(),
         address: prop_str(props, "Address"),
@@ -46,7 +46,7 @@ pub(super) fn parse_adapter_props(path: &str, props: &HashMap<String, OwnedValue
     }
 }
 
-pub(super) fn parse_device_props(path: &str, props: &HashMap<String, OwnedValue>) -> Device {
+pub(super) fn parse_device_props(path: &str, props: &HashMap<String, OwnedVariant>) -> Device {
     Device {
         path: path.to_string(),
         address: prop_str(props, "Address"),
@@ -63,7 +63,7 @@ pub(super) fn parse_device_props(path: &str, props: &HashMap<String, OwnedValue>
 mod tests {
     use super::*;
 
-    fn make_owned_value<T: Into<zbus::zvariant::Value<'static>>>(v: T) -> OwnedValue {
+    fn make_owned_value<T: Into<zbus::Variant<'static>>>(v: T) -> OwnedVariant {
         v.into()
             .try_to_owned()
             .expect("test value must be serialisable")
@@ -78,7 +78,7 @@ mod tests {
 
     #[test]
     fn prop_str_missing_key_returns_empty() {
-        let props: HashMap<String, OwnedValue> = HashMap::new();
+        let props: HashMap<String, OwnedVariant> = HashMap::new();
         assert_eq!(prop_str(&props, "Name"), "");
     }
 
@@ -91,7 +91,7 @@ mod tests {
 
     #[test]
     fn prop_bool_missing_key_returns_false() {
-        let props: HashMap<String, OwnedValue> = HashMap::new();
+        let props: HashMap<String, OwnedVariant> = HashMap::new();
         assert!(!prop_bool(&props, "Powered"));
     }
 

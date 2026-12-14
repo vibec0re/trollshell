@@ -64,7 +64,7 @@ use wayland_protocols::ext::idle_notify::v1::client::ext_idle_notification_v1::{
     self, ExtIdleNotificationV1,
 };
 use wayland_protocols::ext::idle_notify::v1::client::ext_idle_notifier_v1::ExtIdleNotifierV1;
-use zbus::zvariant::OwnedValue;
+use zbus::OwnedVariant;
 
 /// `tracing` target for the idle manager's logs.
 const LOG_TARGET: &str = "hytte_services::idle_notify";
@@ -488,15 +488,15 @@ async fn inhibitor_blocks(whats: &[&str]) -> bool {
 
 /// Read `org.freedesktop.login1.Manager.BlockInhibited` (a colon-separated list
 /// like `"idle:sleep"`) via `hytte-bus` on the **system** bus. `Properties.Get`
-/// always replies a `Variant` (`v`), so deserialize `OwnedValue` then unwrap to
+/// always replies a `Variant` (`v`), so deserialize `OwnedVariant` then unwrap to
 /// `String`.
 async fn read_block_inhibited() -> Result<String, hytte_bus::BusError> {
-    let v: OwnedValue = hytte_bus::call(hytte_bus::BusKind::System, LOGIN1_NAME)
+    let v: OwnedVariant = hytte_bus::call(hytte_bus::BusKind::System, LOGIN1_NAME)
         .at_path(LOGIN1_PATH)
         .iface("org.freedesktop.DBus.Properties")
         .method("Get")
         .args((LOGIN1_MANAGER_IFACE, "BlockInhibited"))
-        .send::<OwnedValue>()
+        .send::<OwnedVariant>()
         .await?;
     String::try_from(v).map_err(|_| hytte_bus::BusError::Permanent {
         reason: "login1 BlockInhibited was not a string".to_string(),

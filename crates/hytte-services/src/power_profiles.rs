@@ -12,7 +12,7 @@ use futures_signals::signal::{Mutable, Signal, SignalExt};
 use hytte_bus::{BusKind, PropState, call, property};
 use hytte_reactive::{Service, registry, runtime, spawn_supervised};
 use std::collections::HashMap;
-use zbus::zvariant::{OwnedValue, Value};
+use zbus::{OwnedVariant, Variant};
 
 #[derive(Clone, Debug, Default)]
 pub struct PowerProfilesState {
@@ -52,7 +52,7 @@ impl Service for PowerProfilesService {
             .start();
 
         let profiles_signal =
-            property::<Vec<HashMap<String, OwnedValue>>>(BusKind::System, CANONICAL_NAME)
+            property::<Vec<HashMap<String, OwnedVariant>>>(BusKind::System, CANONICAL_NAME)
                 .at_path(CANONICAL_PATH)
                 .iface(CANONICAL_NAME)
                 .name("Profiles")
@@ -126,7 +126,7 @@ pub fn state() -> impl Signal<Item = PowerProfilesState> {
 pub fn set_active(profile: &str) {
     let profile = profile.to_string();
     runtime::handle().spawn(async move {
-        let value = Value::from(profile.as_str()).try_to_owned().ok();
+        let value = Variant::from(profile.as_str()).try_to_owned().ok();
         let Some(value) = value else {
             tracing::warn!(profile, "power_profiles set_active: failed to wrap Value");
             return;

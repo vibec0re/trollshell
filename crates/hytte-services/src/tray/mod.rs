@@ -43,7 +43,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::watch;
 use zbus::message::Header;
 use zbus::object_server::SignalEmitter;
-use zbus::zvariant::{OwnedValue, Structure, Value};
+use zbus::{OwnedVariant, Structure, Variant};
 
 use crate::retry;
 
@@ -326,7 +326,7 @@ async fn do_fetch_menu(bus_name: &str, menu_path: &str) -> Result<Menu> {
 
     // GetLayout returns `(u(ia{sv}av))`: a `u32` revision plus the concrete
     // root layout-node struct. Deserialize into that exact shape — the old
-    // `(u32, OwnedValue)` (signature `(uv)`) made zbus 5.x reject every reply
+    // `(u32, OwnedVariant)` (signature `(uv)`) made zbus 5.x reject every reply
     // with a signature mismatch, dropping the tray to the plain ContextMenu
     // (#8). See `parse::LayoutNode`.
     let (_, layout): (u32, parse::LayoutNode) = call(BusKind::Session, bus_name)
@@ -361,7 +361,7 @@ async fn do_menu_event(bus_name: &str, menu_path: &str, item_id: i32) -> Result<
         .as_secs() as u32;
 
     // data: variant — pass an i32(0) variant as a no-op payload.
-    let data = OwnedValue::try_from(Value::I32(0)).unwrap();
+    let data = OwnedVariant::try_from(Variant::I32(0)).unwrap();
 
     call(BusKind::Session, bus_name)
         .at_path(menu_path)
@@ -1343,7 +1343,7 @@ async fn watch_name_owner_changes(state: &State) -> Result<()> {
 /// Read a single D-Bus property from a `StatusNotifierItem`.
 async fn get_sni_property<T>(bus_name: &str, object_path: &str, prop: &'static str) -> Option<T>
 where
-    T: serde::de::DeserializeOwned + zbus::zvariant::Type + 'static,
+    T: serde::de::DeserializeOwned + zbus::Type + 'static,
 {
     call(BusKind::Session, bus_name)
         .at_path(object_path)
@@ -1566,15 +1566,15 @@ fn icon_pixmap_consistent(width: i32, height: i32, data_len: usize) -> bool {
 /// when no entry is usable.
 async fn read_icon_pixmap(bus_name: &str, object_path: &str) -> Option<(i32, i32, Vec<u8>)> {
     // Type: a(iiay)
-    let raw: OwnedValue = get_sni_property(bus_name, object_path, "IconPixmap").await?;
-    let arr = zbus::zvariant::Array::try_from(raw).ok()?;
+    let raw: OwnedVariant = get_sni_property(bus_name, object_path, "IconPixmap").await?;
+    let arr = zbus::Array::try_from(raw).ok()?;
 
     let mut best: Option<(i32, i32, Vec<u8>)> = None;
     let mut best_area = 0i64;
 
     for entry in arr.iter() {
         let cloned = entry.try_clone().ok()?;
-        let owned = OwnedValue::try_from(cloned).ok()?;
+        let owned = OwnedVariant::try_from(cloned).ok()?;
         if let Ok(s) = Structure::try_from(owned) {
             let mut fields = s.into_fields();
             if fields.len() < 3 {
@@ -1588,7 +1588,7 @@ async fn read_icon_pixmap(bus_name: &str, object_path: &str) -> Option<(i32, i32
             };
             let bytes_val = fields.remove(0);
             let Ok(bytes_arr) =
-                zbus::zvariant::Array::try_from(OwnedValue::try_from(bytes_val).ok()?)
+                zbus::Array::try_from(OwnedVariant::try_from(bytes_val).ok()?)
             else {
                 continue;
             };
@@ -1621,7 +1621,7 @@ async fn read_icon_pixmap(bus_name: &str, object_path: &str) -> Option<(i32, i32
 /// Read `Tooltip` property and extract `(title, description)`.
 async fn read_tooltip(bus_name: &str, object_path: &str) -> (String, String) {
     // Type: (s, a(iiay), s, s)
-    let raw: OwnedValue = match get_sni_property(bus_name, object_path, "ToolTip").await {
+    let raw: OwnedVariant = match get_sni_property(bus_name, object_path, "ToolTip").await {
         Some(v) => v,
         None => return (String::new(), String::new()),
     };
@@ -1649,9 +1649,9 @@ async fn read_tooltip(bus_name: &str, object_path: &str) -> (String, String) {
 
 /// Read `Menu` property and return the object path as a `String`, or `None`.
 async fn read_menu_path(bus_name: &str, object_path: &str) -> Option<String> {
-    let raw: OwnedValue = get_sni_property(bus_name, object_path, "Menu").await?;
+    let raw: OwnedVariant = get_sni_property(bus_name, object_path, "Menu").await?;
     // The Menu property is an object path (o).
-    let path = zbus::zvariant::OwnedObjectPath::try_from(raw).ok()?;
+    let path = zbus::OwnedObjectPath::try_from(raw).ok()?;
     let s = path.as_str().to_string();
     if s.is_empty() || s == "/" {
         None
@@ -2379,7 +2379,6 @@ mod tests {
             "org.freedesktop.DBus",
             "NameOwnerChanged",
         )
-        .expect("signal header")
         .build(&(name, old, new))
         .expect("signal body");
         SignalItem::Event(hytte_bus::SignalEvent {

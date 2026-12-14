@@ -99,7 +99,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use futures_signals::signal::Mutable;
 use hytte_bus::{BusError, CallBuilder};
 use hytte_reactive::gated_poll;
-use zbus::zvariant::{OwnedObjectPath, OwnedValue};
+use zbus::{OwnedObjectPath, OwnedVariant};
 
 use super::{DEVICE_IFACE, DISPLAY_DEVICE_PATH, MANAGER_PATH, UPOWER_NAME};
 
@@ -528,16 +528,16 @@ pub(crate) fn assemble(fetched: &[Fetched], window: Window) -> BatteryHistory {
 /// (`Type`), that powers the machine (`PowerSupply`, which a mouse's or a
 /// headset's does not), that keeps history (`HasHistory`, which a removed
 /// battery and the display device do not), and is not the display device.
-pub(crate) fn is_history_battery(path: &str, props: &HashMap<String, OwnedValue>) -> bool {
+pub(crate) fn is_history_battery(path: &str, props: &HashMap<String, OwnedVariant>) -> bool {
     path != DISPLAY_DEVICE_PATH
         && property::<u32>(props, "Type") == Some(KIND_BATTERY)
         && property::<bool>(props, "PowerSupply") == Some(true)
         && property::<bool>(props, "HasHistory") == Some(true)
 }
 
-fn property<T>(props: &HashMap<String, OwnedValue>, key: &str) -> Option<T>
+fn property<T>(props: &HashMap<String, OwnedVariant>, key: &str) -> Option<T>
 where
-    T: TryFrom<OwnedValue>,
+    T: TryFrom<OwnedVariant>,
 {
     props
         .get(key)
@@ -653,7 +653,7 @@ where
             .args((DEVICE_IFACE,))
             .timeout(CALL_TIMEOUT)
             .no_auto_start()
-            .send::<HashMap<String, OwnedValue>>()
+            .send::<HashMap<String, OwnedVariant>>()
             .await;
         let props = match read(props, &format!("{path} properties"), streaks) {
             Read::Answered(props) => props,
@@ -788,7 +788,7 @@ mod tests {
     use hytte_bus::BusError;
     use std::collections::HashMap;
     use std::time::Duration;
-    use zbus::zvariant::OwnedValue;
+    use zbus::OwnedVariant;
 
     /// `UpDeviceState`s, as the wire carries them.
     const UNKNOWN: u32 = 0;
@@ -1417,11 +1417,11 @@ mod tests {
 
     // ── Which devices ────────────────────────────────────────────────────────
 
-    fn props(kind: u32, power_supply: bool, has_history: bool) -> HashMap<String, OwnedValue> {
+    fn props(kind: u32, power_supply: bool, has_history: bool) -> HashMap<String, OwnedVariant> {
         HashMap::from([
-            ("Type".to_owned(), OwnedValue::from(kind)),
-            ("PowerSupply".to_owned(), OwnedValue::from(power_supply)),
-            ("HasHistory".to_owned(), OwnedValue::from(has_history)),
+            ("Type".to_owned(), OwnedVariant::from(kind)),
+            ("PowerSupply".to_owned(), OwnedVariant::from(power_supply)),
+            ("HasHistory".to_owned(), OwnedVariant::from(has_history)),
         ])
     }
 

@@ -108,7 +108,7 @@ use niri_ipc::{
 };
 use serde::{Deserialize, Serialize};
 use zbus::object_server::SignalEmitter;
-use zbus::zvariant::{OwnedValue, Value};
+use zbus::{OwnedVariant, Variant};
 
 use crate::displays::{OutputMap, niri_outputs_source, query_outputs_raw};
 
@@ -137,12 +137,12 @@ const MIN_LOGICAL_PX: f64 = 480.0;
 
 // ── Serialized (GetCurrentState) shapes ───────────────────────────────────────
 //
-// Field order below IS the wire signature — the zvariant `Type` derive emits a
+// Field order below IS the wire signature — the `zbus::Type` derive emits a
 // D-Bus struct `(...)` in declaration order. These must match
 // `org.gnome.Mutter.DisplayConfig` exactly or g-c-c won't bind.
 
 /// `(ssss)` — connector, vendor, product, serial.
-#[derive(Debug, Clone, Serialize, zbus::zvariant::Type)]
+#[derive(Debug, Clone, Serialize, zbus::Type)]
 struct MonitorSpecOut {
     connector: String,
     vendor: String,
@@ -151,7 +151,7 @@ struct MonitorSpecOut {
 }
 
 /// `(siiddada{sv})` — one available mode of a monitor.
-#[derive(Debug, Clone, Serialize, zbus::zvariant::Type)]
+#[derive(Debug, Clone, Serialize, zbus::Type)]
 struct MonitorModeOut {
     id: String,
     width: i32,
@@ -159,19 +159,19 @@ struct MonitorModeOut {
     refresh_rate: f64,
     preferred_scale: f64,
     supported_scales: Vec<f64>,
-    properties: HashMap<String, OwnedValue>,
+    properties: HashMap<String, OwnedVariant>,
 }
 
 /// `((ssss)a(siiddada{sv})a{sv})` — one connected monitor (enabled or not).
-#[derive(Debug, Clone, Serialize, zbus::zvariant::Type)]
+#[derive(Debug, Clone, Serialize, zbus::Type)]
 struct MonitorOut {
     spec: MonitorSpecOut,
     modes: Vec<MonitorModeOut>,
-    properties: HashMap<String, OwnedValue>,
+    properties: HashMap<String, OwnedVariant>,
 }
 
 /// `(iiduba(ssss)a{sv})` — one logical monitor in the compositor layout.
-#[derive(Debug, Clone, Serialize, zbus::zvariant::Type)]
+#[derive(Debug, Clone, Serialize, zbus::Type)]
 struct LogicalMonitorOut {
     x: i32,
     y: i32,
@@ -179,7 +179,7 @@ struct LogicalMonitorOut {
     transform: u32,
     primary: bool,
     monitors: Vec<MonitorSpecOut>,
-    properties: HashMap<String, OwnedValue>,
+    properties: HashMap<String, OwnedVariant>,
 }
 
 /// The full `GetCurrentState` reply: `(u a(...) a(...) a{sv})`.
@@ -187,22 +187,22 @@ type CurrentState = (
     u32,
     Vec<MonitorOut>,
     Vec<LogicalMonitorOut>,
-    HashMap<String, OwnedValue>,
+    HashMap<String, OwnedVariant>,
 );
 
 // ── Deserialized (ApplyMonitorsConfig) shapes ─────────────────────────────────
 
 /// `(ssa{sv})` — a monitor assignment inside an apply request.
-#[derive(Debug, Clone, Deserialize, zbus::zvariant::Type)]
+#[derive(Debug, Clone, Deserialize, zbus::Type)]
 struct MonitorConfig {
     connector: String,
     mode_id: String,
     #[allow(dead_code)]
-    properties: HashMap<String, OwnedValue>,
+    properties: HashMap<String, OwnedVariant>,
 }
 
 /// `(iiduba(ssa{sv}))` — one requested logical monitor.
-#[derive(Debug, Clone, Deserialize, zbus::zvariant::Type)]
+#[derive(Debug, Clone, Deserialize, zbus::Type)]
 struct LogicalMonitorConfig {
     x: i32,
     y: i32,
@@ -338,27 +338,27 @@ fn pick_primary(outputs: &BTreeMap<String, NiriOutput>) -> Option<String> {
         .map(|(_, _, name)| name)
 }
 
-/// Owned-`Value` helpers for `a{sv}` entries. `try_to_owned` on a scalar is
+/// Owned-`Variant` helpers for `a{sv}` entries. `try_to_owned` on a scalar is
 /// infallible, hence `expect`.
-fn v_bool(b: bool) -> OwnedValue {
-    Value::Bool(b)
+fn v_bool(b: bool) -> OwnedVariant {
+    Variant::Bool(b)
         .try_to_owned()
-        .expect("bool → OwnedValue is infallible")
+        .expect("bool → OwnedVariant is infallible")
 }
-fn v_u32(n: u32) -> OwnedValue {
-    Value::U32(n)
+fn v_u32(n: u32) -> OwnedVariant {
+    Variant::U32(n)
         .try_to_owned()
-        .expect("u32 → OwnedValue is infallible")
+        .expect("u32 → OwnedVariant is infallible")
 }
-fn v_i32(n: i32) -> OwnedValue {
-    Value::I32(n)
+fn v_i32(n: i32) -> OwnedVariant {
+    Variant::I32(n)
         .try_to_owned()
-        .expect("i32 → OwnedValue is infallible")
+        .expect("i32 → OwnedVariant is infallible")
 }
-fn v_str(s: &str) -> OwnedValue {
-    Value::from(s.to_owned())
+fn v_str(s: &str) -> OwnedVariant {
+    Variant::from(s.to_owned())
         .try_to_owned()
-        .expect("string → OwnedValue is infallible")
+        .expect("string → OwnedVariant is infallible")
 }
 
 /// Build the Mutter monitor entry for one niri output (enabled or not).
@@ -428,7 +428,7 @@ fn build_logical_monitor(o: &NiriOutput, primary: Option<&str>) -> Option<Logica
 /// Global `a{sv}` for `GetCurrentState`. Logical layout mode (positions/sizes in
 /// logical pixels, matching niri's `logical` fields), no mirroring, per-monitor
 /// scale (not a single global scale).
-fn global_properties() -> HashMap<String, OwnedValue> {
+fn global_properties() -> HashMap<String, OwnedVariant> {
     let mut p = HashMap::new();
     p.insert("layout-mode".to_owned(), v_u32(1));
     p.insert("supports-changing-layout-mode".to_owned(), v_bool(false));
@@ -824,7 +824,7 @@ impl DisplayConfigIface {
         method: u32,
         logical_monitors: Vec<LogicalMonitorConfig>,
         // Global apply properties (e.g. "layout-mode"); accepted, not acted on.
-        properties: HashMap<String, OwnedValue>,
+        properties: HashMap<String, OwnedVariant>,
     ) -> zbus::fdo::Result<()> {
         let _ = properties;
         let current = self.serial.load(Ordering::SeqCst);

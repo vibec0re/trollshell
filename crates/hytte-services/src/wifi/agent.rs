@@ -69,7 +69,7 @@ impl zbus::DBusError for IwdAgentError {
     ) -> zbus::Result<zbus::message::Message> {
         match self {
             Self::Canceled(description) => {
-                zbus::message::Message::error(call, self.name())?.build(description)
+                zbus::message::Message::error(call, self.name()).build(description)
             }
             Self::Fdo(error) => error.create_reply(call),
         }
@@ -207,7 +207,7 @@ impl IwdAgent {
     /// prompt raised ([`IwdAgent::admit`]).
     async fn request_passphrase(
         &self,
-        network: zbus::zvariant::OwnedObjectPath,
+        network: zbus::OwnedObjectPath,
         #[zbus(connection)] conn: &zbus::Connection,
         #[zbus(header)] header: zbus::message::Header<'_>,
     ) -> Result<String, IwdAgentError> {
@@ -238,7 +238,7 @@ impl IwdAgent {
     /// Not supported (EAP). Checked first, so only iwd hears why.
     async fn request_private_key_passphrase(
         &self,
-        network: zbus::zvariant::OwnedObjectPath,
+        network: zbus::OwnedObjectPath,
         #[zbus(connection)] conn: &zbus::Connection,
         #[zbus(header)] header: zbus::message::Header<'_>,
     ) -> Result<String, IwdAgentError> {
@@ -250,7 +250,7 @@ impl IwdAgent {
     /// Not supported (EAP). Checked first, so only iwd hears why.
     async fn request_user_name_and_password(
         &self,
-        network: zbus::zvariant::OwnedObjectPath,
+        network: zbus::OwnedObjectPath,
         #[zbus(connection)] conn: &zbus::Connection,
         #[zbus(header)] header: zbus::message::Header<'_>,
     ) -> Result<(String, String), IwdAgentError> {
@@ -262,7 +262,7 @@ impl IwdAgent {
     /// Not supported (EAP). Checked first, so only iwd hears why.
     async fn request_user_password(
         &self,
-        network: zbus::zvariant::OwnedObjectPath,
+        network: zbus::OwnedObjectPath,
         username: String,
         #[zbus(connection)] conn: &zbus::Connection,
         #[zbus(header)] header: zbus::message::Header<'_>,
@@ -737,7 +737,7 @@ mod system_tests {
     use tokio::sync::Mutex as AsyncMutex;
     use zbus::Connection;
     use zbus::connection::Builder;
-    use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+    use zbus::{OwnedObjectPath, OwnedVariant, Variant};
 
     /// Upper bound on any one round trip. A liveness guard, not a latency
     /// assertion: the same number and the same reasoning as
@@ -755,7 +755,7 @@ mod system_tests {
     const SSID: &str = "FRITZ!Box";
 
     /// NM's `a{sa{sv}}` connection settings: setting name → (key → value).
-    type ConnectionDict = HashMap<String, HashMap<String, OwnedValue>>;
+    type ConnectionDict = HashMap<String, HashMap<String, OwnedVariant>>;
 
     /// Kills the spawned `dbus-daemon` on drop (see `wifi::nm_agent`).
     struct BusGuard {
@@ -884,11 +884,8 @@ mod system_tests {
         let own = iwd.own.clone();
         let nm = NmAgent::new(prompts.clone(), waiters.clone());
         let server = Builder::address(guard.address.as_str())
-            .expect("parse ephemeral bus address")
             .serve_at(AGENT_PATH, iwd)
-            .expect("stage the iwd agent")
             .serve_at(NM_AGENT_PATH, nm)
-            .expect("stage the NM agent")
             .build()
             .await
             .expect("mount the agents");
@@ -915,10 +912,9 @@ mod system_tests {
         path: &'static str,
         iface: &'static str,
     ) -> zbus::Proxy<'static> {
-        let mut builder =
-            Builder::address(guard.address.as_str()).expect("parse ephemeral bus address");
+        let mut builder = Builder::address(guard.address.as_str());
         if let Some(name) = name {
-            builder = builder.name(name).expect("a valid well-known name");
+            builder = builder.name(name);
         }
         let client = builder.build().await.expect("connect a client to the bus");
         zbus::Proxy::new(&client, mounted.dest.clone(), path, iface)
@@ -977,11 +973,11 @@ mod system_tests {
     /// setting (NM's `WIRELESS_SECURITY_SETTING`), the `psk` hint, and flag
     /// `0x1`, `ALLOW_INTERACTION`.
     fn nm_psk_request() -> (ConnectionDict, OwnedObjectPath, String, Vec<String>, u32) {
-        let owned = |v: Value<'static>| v.try_to_owned().expect("to OwnedValue");
-        let wireless = HashMap::from([("ssid".to_owned(), owned(Value::from(b"NM-net".to_vec())))]);
+        let owned = |v: Variant<'static>| v.try_to_owned().expect("to OwnedVariant");
+        let wireless = HashMap::from([("ssid".to_owned(), owned(Variant::from(b"NM-net".to_vec())))]);
         let security = HashMap::from([(
             "key-mgmt".to_owned(),
-            owned(Value::from("wpa-psk".to_owned())),
+            owned(Variant::from("wpa-psk".to_owned())),
         )]);
         let connection = HashMap::from([
             ("802-11-wireless".to_owned(), wireless),
@@ -997,7 +993,7 @@ mod system_tests {
         )
     }
 
-    /// Assert the reply to `method` is a `MethodError` named exactly
+    /// Assert the reply to `method` is an error reply named exactly
     /// `expected`.
     fn assert_error_name_is<T: std::fmt::Debug>(
         method: &str,
@@ -1007,6 +1003,11 @@ mod system_tests {
         match result {
             Err(zbus::Error::MethodError(name, _detail, _reply)) => {
                 assert_eq!(name.as_str(), expected, "{method}: wrong error");
+            }
+            // zbus 6 reports a reply whose name `fdo::Error` defines as
+            // `Error::FDO`, every other name as a `MethodError` (#1469).
+            Err(zbus::Error::FDO(fdo)) => {
+                assert_eq!(zbus::DBusError::name(&**fdo).as_str(), expected, "{method}: wrong error");
             }
             Err(other) => panic!("{method}: expected MethodError {expected:?}, got {other:?}"),
             Ok(value) => panic!("{method}: expected MethodError {expected:?}, got Ok({value:?})"),

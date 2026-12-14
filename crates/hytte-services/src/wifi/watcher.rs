@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
 use std::time::Duration;
-use zbus::zvariant::OwnedValue;
+use zbus::OwnedVariant;
 
 use super::client::{
     discover_station, is_already_registered, is_no_owner, iwd_has_owner, refresh_adapter,
@@ -1033,9 +1033,10 @@ impl Published<'_> {
 /// arm's handler awaited a call of its own (a re-read, a network read), and a
 /// call in flight holds its connection's resources between polls. The locks
 /// on the way to the socket are `tokio::sync::Mutex`es (`hytte-bus`'s
-/// `with_conn`, and zbus 5.14's write half under its `tokio` feature,
-/// `abstractions/async_lock.rs`), which are fair: they hand the lock to the
-/// first queued waiter whether or not that waiter is polled. A
+/// `with_conn`, and zbus's write half under its `tokio` feature: zbus 6.6.0's
+/// `runtime/locks.rs:8-9`, held across the write at `connection/mod.rs:344-346`,
+/// as zbus 5.14's `abstractions/async_lock.rs` was), which are fair: they hand
+/// the lock to the first queued waiter whether or not that waiter is polled. A
 /// `RegisterAgent` queued behind another caller could be handed a lock while
 /// its arm sat unpolled, and the handler's own call then waited behind it:
 /// #1656's W1 failed 3 of 40 runs that way, with neither call ever written,
@@ -1044,10 +1045,14 @@ impl Published<'_> {
 /// they stalled on zbus's write lock, inside the call. `hytte_bus::call`'s
 /// deadline covers the call's send and reply (`proxy.call`) and nothing
 /// before it: `with_conn`'s lock and the proxy's construction have none
-/// (#1657 review). A pending call's receiver on the connection's
-/// method-return queue (8 deep, zbus `connection/mod.rs`) is the same hazard
-/// for every reply on the connection, which is why a registration that iwd's
-/// exit leaves pending is dropped rather than kept.
+/// (#1657 review). Under zbus 5.14 a pending call's receiver on the
+/// connection's method-return queue (8 deep, zbus `connection/mod.rs`) was the
+/// same hazard for every reply on the connection, which is why a registration
+/// that iwd's exit leaves pending is dropped rather than kept. zbus 6 has no
+/// such queue: each reply goes to its own call's one-slot channel without
+/// waiting (`connection/pending_method_calls.rs:33`, `:160-162`), so only the
+/// write lock is left of that hazard, and dropping the registration still
+/// costs nothing (#1469).
 async fn beside_registration(
     events: impl Future<Output = ()>,
     registration: Option<impl Future<Output = ()>>,
@@ -1201,7 +1206,7 @@ async fn pump_events<O, E, H, S, SF, A, AF>(
 /// signal, or `None` if it does not decode as one.
 fn decode_properties_changed(
     msg: &zbus::Message,
-) -> Option<(String, HashMap<String, OwnedValue>, Vec<String>)> {
+) -> Option<(String, HashMap<String, OwnedVariant>, Vec<String>)> {
     msg.body().deserialize().ok()
 }
 
@@ -2154,7 +2159,6 @@ mod tests {
             "org.freedesktop.DBus",
             "NameOwnerChanged",
         )
-        .expect("signal builder")
         .build(&(name, old, new))
         .expect("build NameOwnerChanged");
         SignalItem::Event(SignalEvent {
@@ -2167,17 +2171,16 @@ mod tests {
     /// iwd's station `PropertiesChanged`, `(s, a{sv}, as)`, as its signal
     /// carries it.
     fn station_properties_changed(
-        changed: &[(&str, zbus::zvariant::Value<'static>)],
+        changed: &[(&str, zbus::Variant<'static>)],
         invalidated: &[&str],
     ) -> SignalEvent {
-        let changed: HashMap<&str, &zbus::zvariant::Value<'_>> =
+        let changed: HashMap<&str, &zbus::Variant<'_>> =
             changed.iter().map(|(k, x)| (*k, x)).collect();
         let body = zbus::Message::signal(
             STATION,
             "org.freedesktop.DBus.Properties",
             "PropertiesChanged",
         )
-        .expect("signal builder")
         .build(&("net.connman.iwd.Station", changed, invalidated))
         .expect("build PropertiesChanged");
         // The handler falls back to a live `GetAll` on a body it cannot
@@ -2215,7 +2218,7 @@ mod tests {
             &[("State", "disconnected".into())],
             &["ConnectedNetwork", "ConnectedAccessPoint"],
         );
-        let work = zbus::zvariant::ObjectPath::try_from(WORK).expect("an object path");
+        let work = zbus::ObjectPath::try_from(WORK).expect("an object path");
         let another_network = station_properties_changed(&[("ConnectedNetwork", work.into())], &[]);
         let rows = [
             ("a disconnect", disconnect, StationState::Disconnected, None),
@@ -2265,14 +2268,13 @@ mod tests {
     fn properties_changed_at(
         path: &str,
         iface: &str,
-        changed: &[(&str, zbus::zvariant::Value<'static>)],
+        changed: &[(&str, zbus::Variant<'static>)],
     ) -> SignalEvent {
-        let changed: HashMap<&str, &zbus::zvariant::Value<'_>> =
+        let changed: HashMap<&str, &zbus::Variant<'_>> =
             changed.iter().map(|(k, x)| (*k, x)).collect();
         let none: &[&str] = &[];
         event(
             zbus::Message::signal(path, "org.freedesktop.DBus.Properties", "PropertiesChanged")
-                .expect("signal builder")
                 .build(&(iface, changed, none))
                 .expect("build PropertiesChanged"),
         )
@@ -2280,14 +2282,13 @@ mod tests {
 
     /// `InterfacesRemoved` for `ifaces` at `path`, on iwd's root object.
     fn interfaces_removed(path: &str, ifaces: &[&str]) -> SignalItem {
-        let path = zbus::zvariant::ObjectPath::try_from(path).expect("an object path");
+        let path = zbus::ObjectPath::try_from(path).expect("an object path");
         SignalItem::Event(event(
             zbus::Message::signal(
                 "/",
                 "org.freedesktop.DBus.ObjectManager",
                 "InterfacesRemoved",
             )
-            .expect("signal builder")
             .build(&(path, ifaces))
             .expect("build InterfacesRemoved"),
         ))
@@ -2295,12 +2296,11 @@ mod tests {
 
     /// `InterfacesAdded` for `ifaces` (no properties) at `path`.
     fn interfaces_added(path: &str, ifaces: &[&str]) -> SignalItem {
-        let path = zbus::zvariant::ObjectPath::try_from(path).expect("an object path");
-        let ifaces: HashMap<&str, HashMap<&str, zbus::zvariant::Value<'_>>> =
+        let path = zbus::ObjectPath::try_from(path).expect("an object path");
+        let ifaces: HashMap<&str, HashMap<&str, zbus::Variant<'_>>> =
             ifaces.iter().map(|i| (*i, HashMap::new())).collect();
         SignalItem::Event(event(
             zbus::Message::signal("/", "org.freedesktop.DBus.ObjectManager", "InterfacesAdded")
-                .expect("signal builder")
                 .build(&(path, ifaces))
                 .expect("build InterfacesAdded"),
         ))
@@ -2355,7 +2355,6 @@ mod tests {
                         "org.freedesktop.DBus.Properties",
                         "PropertiesChanged",
                     )
-                    .expect("signal builder")
                     .build(&(7_u32,))
                     .expect("build"),
                 ),
@@ -2394,7 +2393,6 @@ mod tests {
                 "org.freedesktop.DBus.Properties",
                 "PropertiesChanged",
             )
-            .expect("signal builder")
             .build(&(7_u32,))
             .expect("build"),
         ));

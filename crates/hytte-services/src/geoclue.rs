@@ -27,7 +27,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Notify;
-use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+use zbus::{OwnedObjectPath, OwnedVariant, Variant};
 
 const GEOCLUE_NAME: &str = "org.freedesktop.GeoClue2";
 const MANAGER_PATH: &str = "/org/freedesktop/GeoClue2/Manager";
@@ -603,13 +603,13 @@ async fn resolve_geoclue() -> Option<LocationSnapshot> {
 /// out from [`resolve_geoclue`] so the caller can bound it with a timeout and
 /// still release the client afterwards regardless of the outcome.
 async fn acquire_fix(client_path: &str) -> Option<LocationSnapshot> {
-    set_client_prop(client_path, "DesktopId", Value::from("trollshell"))
+    set_client_prop(client_path, "DesktopId", Variant::from("trollshell"))
         .await
         .ok()?;
     set_client_prop(
         client_path,
         "RequestedAccuracyLevel",
-        Value::U32(ACCURACY_CITY),
+        Variant::U32(ACCURACY_CITY),
     )
     .await
     .ok()?;
@@ -676,7 +676,7 @@ async fn release_client(client: &OwnedObjectPath, client_path: &str) {
 async fn set_client_prop(
     client_path: &str,
     name: &'static str,
-    value: Value<'_>,
+    value: Variant<'_>,
 ) -> Result<(), ()> {
     let owned = value.try_to_owned().map_err(|_| ())?;
     call(BusKind::System, GEOCLUE_NAME)
@@ -694,13 +694,13 @@ async fn get_f64_prop(path: &str, name: &'static str) -> Option<f64> {
     f64::try_from(v).ok()
 }
 
-async fn get_prop(path: &str, name: &'static str) -> Option<OwnedValue> {
+async fn get_prop(path: &str, name: &'static str) -> Option<OwnedVariant> {
     call(BusKind::System, GEOCLUE_NAME)
         .at_path(path.to_owned())
         .iface(PROPS_IFACE)
         .method("Get")
         .args((LOCATION_IFACE, name))
-        .send::<OwnedValue>()
+        .send::<OwnedVariant>()
         .await
         .ok()
 }

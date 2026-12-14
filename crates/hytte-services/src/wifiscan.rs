@@ -30,7 +30,7 @@ use std::time::Duration;
 use futures_signals::signal::{Mutable, Signal};
 use hytte_bus::{BusKind, call};
 use hytte_reactive::{Service, registry, runtime, shared, spawn_supervised};
-use zbus::zvariant::{OwnedObjectPath, OwnedValue};
+use zbus::{OwnedObjectPath, OwnedVariant};
 
 const NM_NAME: &str = "org.freedesktop.NetworkManager";
 const NM_PATH: &str = "/org/freedesktop/NetworkManager";
@@ -262,7 +262,7 @@ async fn get_all_access_points(
 }
 
 async fn request_scan(device: &OwnedObjectPath) -> Result<(), hytte_bus::BusError> {
-    let options: HashMap<String, zbus::zvariant::Value<'static>> = HashMap::new();
+    let options: HashMap<String, zbus::Variant<'static>> = HashMap::new();
     call(BusKind::System, NM_NAME)
         .at_path(device.as_str().to_string())
         .iface(WIRELESS_IFACE)
@@ -273,12 +273,12 @@ async fn request_scan(device: &OwnedObjectPath) -> Result<(), hytte_bus::BusErro
 }
 
 async fn read_ap(ap_path: &OwnedObjectPath) -> Option<AccessPoint> {
-    let props: HashMap<String, OwnedValue> = call(BusKind::System, NM_NAME)
+    let props: HashMap<String, OwnedVariant> = call(BusKind::System, NM_NAME)
         .at_path(ap_path.as_str().to_string())
         .iface(PROPS_IFACE)
         .method("GetAll")
         .args((AP_IFACE,))
-        .send::<HashMap<String, OwnedValue>>()
+        .send::<HashMap<String, OwnedVariant>>()
         .await
         .ok()?;
     ap_from_props(&props)
@@ -287,7 +287,7 @@ async fn read_ap(ap_path: &OwnedObjectPath) -> Option<AccessPoint> {
 /// Pure extraction of an [`AccessPoint`] from NM's `AccessPoint` property map.
 /// `Ssid` (`ay`) is decoded lossily and is required: a hidden network (empty
 /// SSID) can't anchor a fingerprint, so it's dropped.
-fn ap_from_props(props: &HashMap<String, OwnedValue>) -> Option<AccessPoint> {
+fn ap_from_props(props: &HashMap<String, OwnedVariant>) -> Option<AccessPoint> {
     let ssid = prop_bytes(props, "Ssid")
         .map(|b| String::from_utf8_lossy(&b).into_owned())
         .unwrap_or_default();
@@ -299,9 +299,9 @@ fn ap_from_props(props: &HashMap<String, OwnedValue>) -> Option<AccessPoint> {
     Some(AccessPoint { ssid, strength })
 }
 
-fn property<T>(props: &HashMap<String, OwnedValue>, key: &str) -> Option<T>
+fn property<T>(props: &HashMap<String, OwnedVariant>, key: &str) -> Option<T>
 where
-    T: TryFrom<OwnedValue>,
+    T: TryFrom<OwnedVariant>,
 {
     props
         .get(key)
@@ -309,7 +309,7 @@ where
         .and_then(|v| T::try_from(v).ok())
 }
 
-fn prop_bytes(props: &HashMap<String, OwnedValue>, key: &str) -> Option<Vec<u8>> {
+fn prop_bytes(props: &HashMap<String, OwnedVariant>, key: &str) -> Option<Vec<u8>> {
     let v = props.get(key)?.try_clone().ok()?;
     <Vec<u8>>::try_from(v).ok()
 }
@@ -317,16 +317,16 @@ fn prop_bytes(props: &HashMap<String, OwnedValue>, key: &str) -> Option<Vec<u8>>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zbus::zvariant::Value;
+    use zbus::Variant;
 
-    fn owned(v: Value<'_>) -> OwnedValue {
-        OwnedValue::try_from(v).expect("ownable")
+    fn owned(v: Variant<'_>) -> OwnedVariant {
+        OwnedVariant::try_from(v).expect("ownable")
     }
 
-    fn props(ssid: &[u8], strength: u8) -> HashMap<String, OwnedValue> {
+    fn props(ssid: &[u8], strength: u8) -> HashMap<String, OwnedVariant> {
         let mut p = HashMap::new();
-        p.insert("Ssid".to_string(), owned(Value::from(ssid.to_vec())));
-        p.insert("Strength".to_string(), owned(Value::from(strength)));
+        p.insert("Ssid".to_string(), owned(Variant::from(ssid.to_vec())));
+        p.insert("Strength".to_string(), owned(Variant::from(strength)));
         p
     }
 

@@ -889,7 +889,7 @@ async fn do_set_adapter_bool(
     prop: &str,
     on: bool,
 ) -> Result<(), hytte_bus::BusError> {
-    let value = zbus::zvariant::Value::from(on)
+    let value = zbus::Variant::from(on)
         .try_to_owned()
         .map_err(|e| hytte_bus::BusError::Permanent {
             reason: format!("failed to box bool: {e}"),
@@ -910,7 +910,7 @@ async fn do_set_device_bool(
     prop: &str,
     on: bool,
 ) -> Result<(), hytte_bus::BusError> {
-    let value = zbus::zvariant::Value::from(on)
+    let value = zbus::Variant::from(on)
         .try_to_owned()
         .map_err(|e| hytte_bus::BusError::Permanent {
             reason: format!("failed to box bool: {e}"),
@@ -964,7 +964,7 @@ async fn do_remove_device(
     adapter_path: &str,
     device_path: &str,
 ) -> Result<(), hytte_bus::BusError> {
-    let dev_op = zbus::zvariant::ObjectPath::try_from(device_path)
+    let dev_op = zbus::ObjectPath::try_from(device_path)
         .map_err(|e| hytte_bus::BusError::Permanent {
             reason: format!("invalid device object path: {e}"),
             dbus_name: None,

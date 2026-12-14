@@ -291,13 +291,18 @@ webkit = { version = "0.6.1", package = "webkit6" }
 # `service` (`#[zbus::interface]`, `ObjectServer`: `own_name`/`export_object`
 # and every agent and exported object in `hytte-services` and the shell) and
 # `tracing` (zbus 5 always logged through `tracing`; zbus 6 made it optional,
-# and leaving it off would silence zbus's own events in the journal). The
+# and leaving it off would silence zbus's own events in the journal) and
+# `unixexec` (zbus 5 always built the `unixexec:` bus-address transport on Unix;
+# without it a `DBUS_SESSION_BUS_ADDRESS`/`DBUS_SYSTEM_BUS_ADDRESS` of that form
+# is "unsupported transport" and the supervisor retries it forever. It costs
+# no package: it only turns on tokio's `process`, already enabled). The
 # service-side `object-manager` is not used anywhere in the workspace.
 zbus = { version = "6.6.0", default-features = false, features = [
   "tokio",
   "proxy",
   "service",
   "tracing",
+  "unixexec",
 ] }
 
 [profile.release]

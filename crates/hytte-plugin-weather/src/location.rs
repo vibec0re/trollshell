@@ -28,7 +28,7 @@ use std::time::Duration;
 
 use tokio_stream::StreamExt as _;
 use zbus::Connection;
-use zbus::zvariant::OwnedObjectPath;
+use zbus::OwnedObjectPath;
 
 const GEOCLUE_NAME: &str = "org.freedesktop.GeoClue2";
 const MANAGER_PATH: &str = "/org/freedesktop/GeoClue2/Manager";

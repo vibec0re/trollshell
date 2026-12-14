@@ -855,7 +855,7 @@ async fn agent_loop<W, S, R, RF, H, HF>(
 /// bluetoothd is running (`has_owner`), never bluetoothd itself, so a retry
 /// never starts one that was stopped.
 ///
-/// The bus's own no-owner answer ([`super::devices::bus_found_no_owner`])
+/// The bus's own no-owner answer ([`BusError::is_no_owner`](hytte_bus::BusError::is_no_owner))
 /// ends the registration at once, without a `warn!`, a wait or a retry
 /// (#1652), as the iwd watcher's registration does (#1657 review). Every
 /// registration is sent `no_auto_start()` ([`register_agent_once`]), so that
@@ -877,7 +877,7 @@ where
     let mut attempt: u32 = 1;
     loop {
         let outcome = match register().await {
-            Err(e) if super::devices::bus_found_no_owner(&e) => {
+            Err(e) if e.is_no_owner() => {
                 tracing::debug!(
                     attempt,
                     "bluetooth agent: bluetoothd is not running; registering when it starts"

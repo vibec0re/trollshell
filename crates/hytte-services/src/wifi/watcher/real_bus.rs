@@ -1839,7 +1839,7 @@ async fn w7_the_registration_never_starts_iwd() {
     let refused = crate::wifi::client::register_iwd_agent(crate::wifi::AGENT_PATH).await;
     assert_eq!(activations(), before, "the registration started iwd");
     assert!(
-        matches!(&refused, Err(e) if crate::wifi::client::is_no_owner(e)),
+        matches!(&refused, Err(e) if e.is_no_owner()),
         "the bus did not answer that nobody owns iwd's name: {refused:?}"
     );
 

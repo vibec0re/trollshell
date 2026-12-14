@@ -120,23 +120,6 @@ pub(super) async fn get_managed_objects() -> Result<ManagedObjects, hytte_bus::B
     managed_objects_call().send::<ManagedObjects>().await
 }
 
-/// Whether the bus refused a call sent `no_auto_start()` because nothing
-/// owns `org.bluez`: `NameHasNoOwner`, what `dbus-daemon` and `dbus-broker`
-/// both answer (measured, #1651 review), or `ServiceUnknown`, accepted as the
-/// same answer from a bus that words it so. The pairing agent's registration
-/// reads its answers with it too (`agent::register_until_accepted`, #1652).
-pub(super) fn bus_found_no_owner(error: &BusError) -> bool {
-    matches!(
-        error,
-        BusError::Permanent { dbus_name: Some(name), .. }
-            if matches!(
-                name.as_str(),
-                "org.freedesktop.DBus.Error.NameHasNoOwner"
-                    | "org.freedesktop.DBus.Error.ServiceUnknown"
-            )
-    )
-}
-
 /// The `GetManagedObjects` call on bluez's root object, not yet sent, with
 /// `no_auto_start()`: no caller of it may start bluetoothd
 /// ([`get_managed_objects`]).
@@ -256,7 +239,7 @@ pub(super) async fn listen(
     .await;
     let managed = match managed {
         Ok(managed) => managed,
-        Err(e) if bus_found_no_owner(&e) => {
+        Err(e) if e.is_no_owner() => {
             tracing::debug!(error = %e, "bluetooth: bluetoothd is not running for the snapshot");
             return Ok(ListenEnd::NotRunning);
         }

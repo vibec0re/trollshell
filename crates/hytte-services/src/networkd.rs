@@ -933,7 +933,7 @@ fn publish(
 /// the unit alias `NixOS` installs when networkd is enabled), so a plain call
 /// to the name with no owner started a networkd the user had stopped, and the
 /// 5 s poll did so within 5 s. With the flag the bus answers
-/// `NameHasNoOwner` ([`is_no_owner`]) instead: an error, as a networkd that
+/// `NameHasNoOwner` ([`BusError::is_no_owner`](hytte_bus::BusError::is_no_owner)) instead: an error, as a networkd that
 /// is not installed or not enabled always answered (`ServiceUnknown`, or the
 /// failed activation's error), so the probe falls back to `NetworkManager`
 /// on it the same way, and [`refresh`] keeps the links and retracts the
@@ -1014,28 +1014,11 @@ async fn read_networkd_links() -> Result<Vec<Link>> {
     Ok(out)
 }
 
-/// Is this the bus's answer that nothing owns networkd's name, to a call sent
-/// `no_auto_start()` (#1652)? `NameHasNoOwner` is what `dbus-daemon` and
-/// `dbus-broker` both answer; `ServiceUnknown` is accepted as the same answer
-/// from a bus that words it so, as `bluetooth`'s and `wifi`'s readers do.
-/// Either is the bus's own and says nothing about a link.
-fn is_no_owner(e: &hytte_bus::BusError) -> bool {
-    matches!(
-        e,
-        hytte_bus::BusError::Permanent { dbus_name: Some(name), .. }
-            if matches!(
-                name.as_str(),
-                "org.freedesktop.DBus.Error.NameHasNoOwner"
-                    | "org.freedesktop.DBus.Error.ServiceUnknown"
-            )
-    )
-}
-
 /// Does this answer to one link's call (`Describe`, the state read) end the
 /// whole of [`read_networkd_links`], rather than cost that link its addresses
 /// or its state? Only when it says nothing about the link:
 ///
-/// - the bus's no-owner answer ([`is_no_owner`], #1652): networkd left after
+/// - the bus's no-owner answer ([`BusError::is_no_owner`](hytte_bus::BusError::is_no_owner), #1652): networkd left after
 ///   answering `ListLinks`;
 /// - `org.freedesktop.DBus.Error.NoReply` (#1680): the bus's answer to a
 ///   call whose recipient disconnected before replying ("Message recipient
@@ -1056,7 +1039,7 @@ fn is_no_owner(e: &hytte_bus::BusError) -> bool {
 /// [`hytte_bus::BusError::Timeout`], which this does not match: a link whose
 /// call ran out of time is still read as before.
 fn ends_the_read(e: &hytte_bus::BusError) -> bool {
-    is_no_owner(e)
+    e.is_no_owner()
         || matches!(
             e,
             hytte_bus::BusError::Permanent { dbus_name: Some(name), .. }
@@ -1065,10 +1048,10 @@ fn ends_the_read(e: &hytte_bus::BusError) -> bool {
 }
 
 /// Did [`read_networkd_links`] fail because networkd is not running
-/// ([`is_no_owner`], under whichever call's context)?
+/// ([`BusError::is_no_owner`](hytte_bus::BusError::is_no_owner), under whichever call's context)?
 fn networkd_not_running(e: &anyhow::Error) -> bool {
     e.downcast_ref::<hytte_bus::BusError>()
-        .is_some_and(is_no_owner)
+        .is_some_and(hytte_bus::BusError::is_no_owner)
 }
 
 /// Say what one of [`listen`]'s refreshes is worth saying.

@@ -149,6 +149,33 @@ impl BusError {
     pub fn is_timeout(&self) -> bool {
         matches!(self, Self::Timeout { .. })
     }
+
+    /// True if the bus answered that nothing owns the destination name.
+    ///
+    /// That is `org.freedesktop.DBus.Error.NameHasNoOwner` for a call sent
+    /// `no_auto_start()`, and `org.freedesktop.DBus.Error.ServiceUnknown` for
+    /// one the bus refused to activate (the name is not activatable).
+    /// `dbus-daemon` and `dbus-broker` both answer `NameHasNoOwner` to a
+    /// `NO_AUTO_START` call (measured, #1651 review); `ServiceUnknown` is
+    /// accepted as the same answer from a bus that words it so. Either is the
+    /// bus's own and says nothing about the object or method called, so a
+    /// caller must not read it as an error of the daemon's own.
+    ///
+    /// False for every other error, including the bus's `NoReply` (a daemon
+    /// that exited mid-call is not a name with no owner) and a
+    /// [`Permanent`](Self::Permanent) with no D-Bus error name.
+    #[must_use]
+    pub fn is_no_owner(&self) -> bool {
+        matches!(
+            self,
+            Self::Permanent { dbus_name: Some(name), .. }
+                if matches!(
+                    name.as_str(),
+                    "org.freedesktop.DBus.Error.NameHasNoOwner"
+                        | "org.freedesktop.DBus.Error.ServiceUnknown"
+                )
+        )
+    }
 }
 
 /// Returns `true` for `zbus::Error` variants that indicate a lost or
@@ -227,6 +254,45 @@ pub(crate) fn reply_error(err: zbus::Error) -> zbus::Error {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    /// The bus's no-owner answers, and nothing else, read as `is_no_owner`.
+    ///
+    /// **Falsification:** accept only `NameHasNoOwner` and the
+    /// `ServiceUnknown` row fails.
+    #[test]
+    fn only_the_buss_no_owner_answers_are_no_owner() {
+        let named = |name: &str| BusError::Permanent {
+            reason: "x".to_owned(),
+            dbus_name: Some(name.to_owned()),
+        };
+        for name in [
+            "org.freedesktop.DBus.Error.NameHasNoOwner",
+            "org.freedesktop.DBus.Error.ServiceUnknown",
+        ] {
+            assert!(named(name).is_no_owner(), "{name}");
+        }
+        for name in [
+            "org.freedesktop.DBus.Error.AccessDenied",
+            "org.freedesktop.DBus.Error.NoReply",
+            "org.freedesktop.DBus.Error.UnknownObject",
+        ] {
+            assert!(!named(name).is_no_owner(), "{name}");
+        }
+        assert!(
+            !BusError::Permanent {
+                reason: "org.freedesktop.DBus.Error.NameHasNoOwner".to_owned(),
+                dbus_name: None,
+            }
+            .is_no_owner()
+        );
+        assert!(
+            !BusError::Transient {
+                source: zbus::Error::InterfaceNotFound,
+            }
+            .is_no_owner()
+        );
+        assert!(!BusError::call_timeout().is_no_owner());
+    }
 
     #[test]
     fn io_error_is_transient() {

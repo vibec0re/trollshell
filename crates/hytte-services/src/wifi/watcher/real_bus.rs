@@ -4,7 +4,8 @@
 //! #1654: W5 for a disconnect, W6 for an iwd or station gone inside a hole;
 //! #1656: W7 for the adapter powered off and on again; #1659: W8 for the
 //! commands' paths and a second station; #1652: W9 for the pump handlers'
-//! station and network reads).
+//! station and network reads; #1680: W10 for the watcher's first discovery
+//! with iwd stopped, and W9's station re-read log levels).
 //!
 //! Each test re-execs this test binary with `DBUS_SYSTEM_BUS_ADDRESS` set to
 //! a fresh broker, for the reason and in the shape `bluetooth::devices`'
@@ -196,6 +197,81 @@ async fn run_in_child(test: &str, match_limit: Option<u32>) {
 /// each start ([`activations`]).
 async fn run_in_activating_child(test: &str) {
     run_in(test, broker(None, true).await).await;
+}
+
+/// The positive control of the activation counts: iwd's `GetManagedObjects`,
+/// sent **plain**. To `net.connman.iwd` with no owner on an activating broker
+/// ([`run_in_activating_child`]) it is counted as a start, so a zero beside it
+/// is a zero. Every production call to iwd is sent `no_auto_start()`, the
+/// watcher's first snapshot included since #1680, so this one is built here.
+async fn plain_managed_objects() -> Result<HashMap<OwnedObjectPath, Ifaces>, hytte_bus::BusError> {
+    hytte_bus::call(hytte_bus::BusKind::System, "net.connman.iwd")
+        .at_path("/")
+        .iface("org.freedesktop.DBus.ObjectManager")
+        .method("GetManagedObjects")
+        .args(())
+        .send()
+        .await
+}
+
+/// Every method call the broker routes from now on, as `"<destination>
+/// <member>"`, with the call's argument appended when it is one string
+/// (`NameHasOwner`'s name): a `BecomeMonitor` connection (#1680). A monitor
+/// sees a call to a name nobody owns as well, which no scripted daemon can:
+/// the bus answers that one itself.
+async fn monitor(address: &str) -> Arc<Mutex<Vec<String>>> {
+    let conn = zbus::connection::Builder::address(address)
+        .build()
+        .await
+        .expect("the monitor connects");
+    let mut stream = zbus::MessageStream::from(&conn);
+    zbus::fdo::MonitoringProxy::new(&conn)
+        .await
+        .expect("MonitoringProxy")
+        .become_monitor(&[], 0)
+        .await
+        .expect("BecomeMonitor: the broker's config allows it");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let task_seen = seen.clone();
+    tokio::spawn(async move {
+        // The stream ends with its connection.
+        let _conn = conn;
+        while let Some(Ok(msg)) = stream.next().await {
+            if msg.message_type() != zbus::message::Type::MethodCall {
+                continue;
+            }
+            let hdr = msg.header();
+            let destination = hdr.destination().map(ToString::to_string);
+            let member = hdr.member().map(ToString::to_string);
+            let mut call = format!(
+                "{} {}",
+                destination.unwrap_or_default(),
+                member.unwrap_or_default()
+            );
+            if let Ok(arg) = msg.body().deserialize::<String>() {
+                call = format!("{call} {arg}");
+            }
+            task_seen.lock().expect("seen").push(call);
+        }
+    });
+    seen
+}
+
+/// Wait until [`monitor`]'s `seen` has recorded `call`.
+async fn wait_seen(seen: &Mutex<Vec<String>>, call: &str) {
+    let recorded = |seen: &Mutex<Vec<String>>| seen.lock().expect("seen").iter().any(|c| c == call);
+    let waited = tokio::time::timeout(BUDGET, async {
+        // Polled: the monitor has no notifier, and a call is a message away.
+        while !recorded(seen) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(
+        waited.is_ok(),
+        "the bus never routed {call:?}; it saw {:?}",
+        seen.lock().expect("seen")
+    );
 }
 
 async fn run_in(test: &str, bus: Broker) {
@@ -1733,7 +1809,7 @@ async fn w7_the_adapter_reread_never_starts_iwd() {
         "a refused re-read changed the adapter"
     );
 
-    let answer = crate::wifi::client::get_managed_objects().await;
+    let answer = plain_managed_objects().await;
     assert_eq!(
         activations(),
         before + 1,
@@ -1767,7 +1843,7 @@ async fn w7_the_registration_never_starts_iwd() {
         "the bus did not answer that nobody owns iwd's name: {refused:?}"
     );
 
-    let answer = crate::wifi::client::get_managed_objects().await;
+    let answer = plain_managed_objects().await;
     assert_eq!(
         activations(),
         before + 1,
@@ -1863,7 +1939,7 @@ async fn w9_the_station_and_network_reads_never_start_iwd() {
         "a refused network read changed what was published"
     );
 
-    let answer = crate::wifi::client::get_managed_objects().await;
+    let answer = plain_managed_objects().await;
     assert_eq!(
         activations(),
         1,
@@ -1940,7 +2016,165 @@ async fn w9_iwd_leaving_mid_network_read_starts_nothing_and_keeps_the_list() {
         "a network read cut short by iwd leaving changed what was published"
     );
 
-    let answer = crate::wifi::client::get_managed_objects().await;
+    let answer = plain_managed_objects().await;
+    assert_eq!(
+        activations(),
+        1,
+        "the broker did not count a plain call's start ({:?})",
+        answer.err()
+    );
+    println!("{CHILD_OK} {}", test_name(TEST));
+}
+
+/// A connection owning iwd's name that refuses every call with iwd's own
+/// `net.connman.iwd.Failed`: an iwd that is there and fails the read.
+async fn refusing_iwd(address: &str) -> zbus::Connection {
+    let conn = zbus::connection::Builder::address(address)
+        .build()
+        .await
+        .expect("the refusing iwd connects");
+    let mut stream = zbus::MessageStream::from(&conn);
+    let task_conn = conn.clone();
+    tokio::spawn(async move {
+        while let Some(Ok(msg)) = stream.next().await {
+            if msg.message_type() != zbus::message::Type::MethodCall {
+                continue;
+            }
+            let _ = task_conn
+                .reply_error(&msg.header(), "net.connman.iwd.Failed", &"scripted")
+                .await;
+        }
+    });
+    conn.request_name("net.connman.iwd")
+        .await
+        .expect("own net.connman.iwd");
+    conn
+}
+
+/// The station re-read that the bus refuses for want of an owner keeps the
+/// station and says so at `debug!` only, while one that iwd itself refuses
+/// still `warn!`s (#1680 item 4). That arm changes only the level, and the
+/// #1679 review found nothing that covered it.
+///
+/// The `warn!` and `debug!` are `refresh_station`'s own, captured on the
+/// thread that awaits it (`hytte_config::test_support::capture`).
+///
+/// **Falsification:** drop `refresh_station`'s no-owner arm (so the bus's
+/// answer takes the other one) and the first read warns; log the other arm
+/// at `debug!` and iwd's refusal does not warn.
+#[tokio::test(flavor = "multi_thread")]
+async fn w9_a_station_reread_with_no_iwd_logs_no_warning() {
+    const TEST: &str = "w9_a_station_reread_with_no_iwd_logs_no_warning";
+    const FAILED: &str = "wifi: refresh_station GetAll failed";
+    let Some(address) = in_child(TEST) else {
+        return run_in_activating_child(TEST).await;
+    };
+    let (station, networks) = published_before();
+    let before = published(&station, &networks);
+
+    let (captured, guard) = hytte_config::test_support::capture();
+    crate::wifi::client::refresh_station(STATION, &station).await;
+    drop(guard);
+    assert!(
+        captured.warnings().is_empty(),
+        "a re-read with no iwd warned: {:?}",
+        captured.warnings()
+    );
+    assert!(
+        captured
+            .messages_at(tracing::Level::DEBUG)
+            .iter()
+            .any(|m| m.contains("iwd left before the station re-read")),
+        "the no-owner arm said nothing: {:?}",
+        captured.events()
+    );
+    assert_eq!(published(&station, &networks), before);
+    assert_eq!(activations(), 0, "the station re-read started iwd");
+
+    let iwd = refusing_iwd(&address).await;
+    let (captured, guard) = hytte_config::test_support::capture();
+    crate::wifi::client::refresh_station(STATION, &station).await;
+    drop(guard);
+    assert_eq!(
+        captured.warnings(),
+        [FAILED],
+        "iwd's own refusal must warn once"
+    );
+    assert_eq!(published(&station, &networks), before);
+
+    iwd.release_name("net.connman.iwd")
+        .await
+        .expect("release net.connman.iwd");
+    let answer = plain_managed_objects().await;
+    assert_eq!(
+        activations(),
+        1,
+        "the broker did not count a plain call's start ({:?})",
+        answer.err()
+    );
+    println!("{CHILD_OK} {}", test_name(TEST));
+}
+
+// ── #1680: the watcher's first discovery ────────────────────────────────────
+
+/// The shell starts with iwd stopped. The watcher's first discovery starts
+/// nothing (#1680), the next pass waits for iwd to have an owner, and an iwd
+/// that starts later is picked up: its station is published. Until #1680
+/// that first snapshot was sent plain, so an iwd stopped before the shell
+/// started came back with the shell.
+///
+/// iwd starts only once the monitor has seen the first snapshot go out and
+/// the wait ask the bus whether iwd's name has an owner, so the station
+/// comes from the wait, not from a first snapshot that happened to find iwd
+/// already there. The positive control is the same snapshot sent plain.
+///
+/// **Falsification:** drop `no_auto_start()` from `get_managed_objects` and
+/// the first discovery starts iwd (one activation, before the wait asks);
+/// skip the wait on every pass (`open_discovery`'s first-pass test always
+/// true) and the bus is never asked about iwd's owner.
+#[tokio::test(flavor = "multi_thread")]
+async fn w10_a_shell_started_with_iwd_stopped_starts_nothing_and_picks_it_up() {
+    const TEST: &str = "w10_a_shell_started_with_iwd_stopped_starts_nothing_and_picks_it_up";
+    let Some(address) = in_child(TEST) else {
+        return run_in_activating_child(TEST).await;
+    };
+    let seen = monitor(&address).await;
+    let watcher = spawn_watcher();
+    wait_seen(&seen, "net.connman.iwd GetManagedObjects").await;
+    wait_seen(&seen, "org.freedesktop.DBus NameHasOwner net.connman.iwd").await;
+    assert_eq!(activations(), 0, "the first discovery started iwd");
+    assert!(
+        watcher.station.get_cloned().is_none() && watcher.adapter.get_cloned().is_none(),
+        "a discovery iwd did not answer published something"
+    );
+
+    let (iwd, calls) = fake_iwd(
+        &address,
+        Script {
+            station: station_props("connected"),
+            ..Script::default()
+        },
+    )
+    .await;
+    if let Err(last) =
+        wait_station(&watcher.station, |st| st.state == StationState::Connected).await
+    {
+        panic!(
+            "the iwd that started was not picked up: {last:?}; it saw {:?}",
+            calls.lock().expect("calls")
+        );
+    }
+    assert!(
+        watcher.adapter.get_cloned().is_some(),
+        "no adapter published"
+    );
+    assert_eq!(activations(), 0, "nothing was started on the way");
+
+    watcher.task.abort();
+    iwd.release_name("net.connman.iwd")
+        .await
+        .expect("release net.connman.iwd");
+    let answer = plain_managed_objects().await;
     assert_eq!(
         activations(),
         1,

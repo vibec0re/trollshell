@@ -1,6 +1,11 @@
 //! networkd's production link reads, through the process-global system
 //! connection, against a real `dbus-daemon` that counts every start of
-//! `org.freedesktop.network1`, and a scripted networkd (#1652).
+//! `org.freedesktop.network1`, and a scripted networkd (#1652). Since #1680
+//! also the whole service task, against a networkd that starts after the
+//! shell picked `NetworkManager` (with a scripted one) or no source (N3,
+//! N4), and a networkd that leaves with a call in flight (N5). A
+//! `BecomeMonitor` connection ([`monitor`]) shows the calls the bus answers
+//! itself.
 //!
 //! Each test re-execs this test binary with `DBUS_SYSTEM_BUS_ADDRESS` set to
 //! a fresh broker, for the reason and in the shape `bluetooth::devices`'
@@ -210,6 +215,20 @@ const DESCRIBE: &str = r#"{
     "RouteData": [{"Family": 2, "Destination": [0, 0, 0, 0], "DestinationPrefixLength": 0, "Gateway": [192, 168, 1, 1]}]
 }"#;
 
+/// The links the scripted networkd has unless a test says otherwise.
+const TWO_LINKS: &[(i32, &str)] = &[(2, "eth0"), (3, "wlan0")];
+
+/// How the scripted networkd leaves in the middle of a read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Leave {
+    /// It gives its name up, then answers the call: the calls after it meet
+    /// no owner (#1652).
+    Release,
+    /// It drops off the bus without answering: the bus answers the call in
+    /// flight with `NoReply` (#1680).
+    Disconnect,
+}
+
 /// A connection owning networkd's name with two links, `eth0` and `wlan0`,
 /// both routable. With `leave_on = Some((member, nth))`, it gives the name up
 /// when it is sent that member (`ListLinks`, `Describe` or `Get`) for the
@@ -218,6 +237,21 @@ const DESCRIBE: &str = r#"{
 async fn fake_networkd(
     address: &str,
     leave_on: Option<(&'static str, usize)>,
+) -> (zbus::Connection, Arc<Mutex<Vec<String>>>) {
+    scripted_networkd(
+        address,
+        TWO_LINKS,
+        leave_on.map(|(member, nth)| (member, nth, Leave::Release)),
+    )
+    .await
+}
+
+/// [`fake_networkd`] with its links (`(index, name)`, each routable) and the
+/// way it leaves given.
+async fn scripted_networkd(
+    address: &str,
+    links: &'static [(i32, &'static str)],
+    leave_on: Option<(&'static str, usize, Leave)>,
 ) -> (zbus::Connection, Arc<Mutex<Vec<String>>>) {
     let conn = zbus::connection::Builder::address(address)
         .build()
@@ -239,14 +273,26 @@ async fn fake_networkd(
                 calls.push(member.clone());
                 calls.iter().filter(|m| **m == member).count()
             };
-            if leave_on == Some((member.as_str(), nth)) {
+            if let Some((on, at, how)) = leave_on
+                && on == member
+                && at == nth
+            {
                 leave_on = None;
-                let _ = task_conn.release_name(NETWORKD_NAME).await;
+                match how {
+                    Leave::Release => {
+                        let _ = task_conn.release_name(NETWORKD_NAME).await;
+                    }
+                    Leave::Disconnect => {
+                        let _ = task_conn.close().await;
+                        return;
+                    }
+                }
             }
             let _ = match member.as_str() {
                 "ListLinks" => {
-                    let links: Vec<(i32, String, OwnedObjectPath)> = [(2, "eth0"), (3, "wlan0")]
-                        .into_iter()
+                    let links: Vec<(i32, String, OwnedObjectPath)> = links
+                        .iter()
+                        .copied()
                         .map(|(idx, name)| {
                             let path = format!("{}/link/_3{idx}", super::MANAGER_PATH);
                             (
@@ -276,6 +322,211 @@ async fn fake_networkd(
         .await
         .expect("own org.freedesktop.network1");
     (conn, calls)
+}
+
+// ── A monitor and a scripted NetworkManager (#1680) ─────────────────────────
+
+/// Every method call the broker routes from now on, as `"<destination>
+/// <member>"`, with the call's argument appended when it is one string
+/// (`NameHasOwner`'s name): a `BecomeMonitor` connection. A monitor sees a
+/// call to a name nobody owns as well, which no scripted daemon can: the bus
+/// answers that one itself.
+async fn monitor(address: &str) -> Arc<Mutex<Vec<String>>> {
+    let conn = zbus::connection::Builder::address(address)
+        .build()
+        .await
+        .expect("the monitor connects");
+    let mut stream = zbus::MessageStream::from(&conn);
+    zbus::fdo::MonitoringProxy::new(&conn)
+        .await
+        .expect("MonitoringProxy")
+        .become_monitor(&[], 0)
+        .await
+        .expect("BecomeMonitor: the broker's config allows it");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let task_seen = seen.clone();
+    tokio::spawn(async move {
+        // The stream ends with its connection.
+        let _conn = conn;
+        while let Some(Ok(msg)) = stream.next().await {
+            if msg.message_type() != zbus::message::Type::MethodCall {
+                continue;
+            }
+            let hdr = msg.header();
+            let destination = hdr.destination().map(ToString::to_string);
+            let member = hdr.member().map(ToString::to_string);
+            let mut call = format!(
+                "{} {}",
+                destination.unwrap_or_default(),
+                member.unwrap_or_default()
+            );
+            if let Ok(arg) = msg.body().deserialize::<String>() {
+                call = format!("{call} {arg}");
+            }
+            task_seen.lock().expect("seen").push(call);
+        }
+    });
+    seen
+}
+
+/// How many of the calls `seen` recorded are `call`.
+fn count(seen: &Mutex<Vec<String>>, call: &str) -> usize {
+    seen.lock()
+        .expect("seen")
+        .iter()
+        .filter(|c| c.as_str() == call)
+        .count()
+}
+
+/// Wait until `seen` has recorded `call` at least `times` times.
+async fn wait_seen(seen: &Mutex<Vec<String>>, call: &str, times: usize) {
+    let waited = tokio::time::timeout(BUDGET, async {
+        // Polled: the monitor has no notifier, and a call is a message away.
+        while count(seen, call) < times {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(
+        waited.is_ok(),
+        "the bus never routed {call:?} {times}×; it saw {:?}",
+        seen.lock().expect("seen")
+    );
+}
+
+/// `ListLinks` to networkd's name, as [`monitor`] records it.
+const LIST_LINKS: &str = "org.freedesktop.network1 ListLinks";
+
+const NM_NAME: &str = "org.freedesktop.NetworkManager";
+const NM_PATH: &str = "/org/freedesktop/NetworkManager";
+const NM_DEVICE: &str = "/org/freedesktop/NetworkManager/Devices/1";
+
+fn v<T: Into<zbus::Variant<'static>>>(x: T) -> zbus::OwnedVariant {
+    x.into().try_to_owned().expect("an owned value")
+}
+
+/// A connection owning `NetworkManager`'s name with one activated device,
+/// `nm0`: what `networkd_nm`'s watcher reads (`GetDevices`, then the device's
+/// `GetAll`; its IP configs are `/`, which the watcher does not read).
+/// Returns the connection and the members it was sent.
+async fn fake_networkmanager(address: &str) -> (zbus::Connection, Arc<Mutex<Vec<String>>>) {
+    let conn = zbus::connection::Builder::address(address)
+        .build()
+        .await
+        .expect("the scripted NetworkManager connects");
+    let mut stream = zbus::MessageStream::from(&conn);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let (task_conn, task_calls) = (conn.clone(), calls.clone());
+    tokio::spawn(async move {
+        while let Some(Ok(msg)) = stream.next().await {
+            if msg.message_type() != zbus::message::Type::MethodCall {
+                continue;
+            }
+            let hdr = msg.header();
+            let member = hdr.member().map(ToString::to_string).unwrap_or_default();
+            task_calls.lock().expect("calls").push(member.clone());
+            let _ = match member.as_str() {
+                "GetDevices" => {
+                    let devices = vec![OwnedObjectPath::try_from(NM_DEVICE).expect("a path")];
+                    task_conn.reply(&hdr, &devices).await
+                }
+                "GetAll" => {
+                    let nil = || v(zbus::ObjectPath::try_from("/").expect("a path"));
+                    let props: std::collections::HashMap<String, zbus::OwnedVariant> = [
+                        ("Interface", v("nm0")),
+                        ("Ifindex", v(7_i32)),
+                        ("State", v(100_u32)),
+                        ("Ip4Config", nil()),
+                        ("Ip6Config", nil()),
+                    ]
+                    .into_iter()
+                    .map(|(k, x)| (k.to_owned(), x))
+                    .collect();
+                    task_conn.reply(&hdr, &props).await
+                }
+                _ => {
+                    task_conn
+                        .reply_error(&hdr, "org.freedesktop.DBus.Error.UnknownMethod", &"no")
+                        .await
+                }
+            };
+        }
+    });
+    conn.request_name(NM_NAME)
+        .await
+        .expect("own org.freedesktop.NetworkManager");
+    (conn, calls)
+}
+
+/// The service's three handles, and its task.
+struct Service {
+    links: Mutable<Vec<Link>>,
+    source: Mutable<LinkSource>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+/// Run the production service task ([`super::run`]) on fresh handles.
+fn spawn_service() -> Service {
+    let links = Mutable::new(Vec::new());
+    let source = Mutable::new(LinkSource::Unknown);
+    let task = tokio::spawn(super::run(
+        links.clone(),
+        Mutable::new(None),
+        source.clone(),
+    ));
+    Service {
+        links,
+        source,
+        task,
+    }
+}
+
+fn link_names(links: &Mutable<Vec<Link>>) -> Vec<String> {
+    links.get_cloned().into_iter().map(|l| l.name).collect()
+}
+
+/// Wait until the service publishes `want` (link names) from `source`.
+async fn wait_published(service: &Service, source: LinkSource, want: &[&str]) {
+    let waited = tokio::time::timeout(BUDGET, async {
+        loop {
+            if service.source.get() == source && link_names(&service.links) == want {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(
+        waited.is_ok(),
+        "the service never published {want:?} from {source:?}; it has {:?} from {:?}",
+        link_names(&service.links),
+        service.source.get()
+    );
+}
+
+/// What [`record`] saw: each published link list (by name) with the source
+/// published beside it.
+type Published = Arc<Mutex<Vec<(Vec<String>, LinkSource)>>>;
+
+/// Record every link list and every source the service publishes from now
+/// on, as the signals deliver them (a value that is replaced before the
+/// recorder runs is not seen; one that stays is).
+fn record(service: &Service) -> Published {
+    use futures_signals::signal::SignalExt;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let task_seen = seen.clone();
+    let both = futures_signals::map_ref! {
+        let links = service.links.signal_cloned(),
+        let source = service.source.signal() =>
+        (links.iter().map(|l| l.name.clone()).collect::<Vec<_>>(), *source)
+    };
+    tokio::spawn(async move {
+        let mut both = both.to_stream();
+        while let Some(published) = both.next().await {
+            task_seen.lock().expect("seen").push(published);
+        }
+    });
+    seen
 }
 
 /// The links a refresh had published before: one, named so that a list
@@ -384,8 +635,9 @@ async fn n1_networkd_not_running_is_not_started_and_falls_back() {
 /// or the last link's `Describe`: the read's next call goes to networkd's
 /// name with no owner, starts nothing, and fails the whole read, so a refresh
 /// keeps the links it had (#1652). Read as a failed state read, as any other
-/// error there is, the bus's answer would publish the last link `Missing`,
-/// which is not what networkd had.
+/// error there is, the bus's answer would publish the last link in state
+/// `Unknown` (what an unread state parses to), which is not what networkd
+/// had.
 ///
 /// The first round is the scripted networkd staying up, so the reads are
 /// known to publish its two links when nothing goes wrong. The positive
@@ -395,7 +647,7 @@ async fn n1_networkd_not_running_is_not_started_and_falls_back() {
 /// that leaves on `ListLinks` starts networkd; drop it from the
 /// `OperationalState` read and the round that leaves on the last `Describe`
 /// does; drop the state read's no-owner arm and that round publishes the
-/// last link `Missing`. `Describe`'s own no-owner arm does not show here
+/// last link `Unknown`. `Describe`'s own no-owner arm does not show here
 /// (measured): a `Describe` the bus refuses is followed by that link's state
 /// read, which the bus refuses too, and the read fails either way. The arm
 /// saves that call and the "treating link as address-less" `warn!` the
@@ -454,6 +706,243 @@ async fn n2_networkd_leaving_mid_read_starts_nothing_and_keeps_the_links() {
         );
         assert_eq!(source.get(), LinkSource::Unknown, "left on {leave_on:?}");
     }
+
+    let plain = plain_list_links().await;
+    assert_eq!(
+        activations(),
+        1,
+        "the control: a plain ListLinks starts networkd ({:?})",
+        plain.err()
+    );
+    println!("{CHILD_OK} {}", test_name(TEST));
+}
+
+// ── #1680: a networkd that starts after the shell, and NoReply mid-read ─────
+
+/// The shell starts with networkd stopped and `NetworkManager` running, so
+/// the probe picks `NetworkManager` and its watcher publishes `nm0`. Then a
+/// networkd starts that has no links: a working `NetworkManager` source is
+/// kept. Then a networkd starts that has links, and the link list moves to
+/// it (#1680): `eth0` and `wlan0` from `Networkd`. The `NetworkManager`
+/// watcher is stopped by then, so a device `NetworkManager` adds afterwards
+/// is never even read. Nothing starts networkd: the broker counts no
+/// activation until the positive control.
+///
+/// Each networkd starts only once the monitor has seen the watch read
+/// networkd (after the probe's own read), so the switch comes from the
+/// owner change, not from the read the subscription opens with. What the
+/// service published on the way is recorded, and no recorded list is empty
+/// or mixes the two sources' links.
+///
+/// **Falsification:** never read networkd again after the watch's first
+/// read (the owner wait replaced by `pending`) and the list stays `nm0`;
+/// take over from `NetworkManager` on any answer and the idle networkd's
+/// empty list is published; keep the `NetworkManager` watcher running after
+/// the switch (spawn it instead of racing it) and it reads the device
+/// `NetworkManager` adds.
+#[tokio::test(flavor = "multi_thread")]
+async fn n3_a_networkd_that_starts_later_takes_over_from_networkmanager() {
+    const TEST: &str = "n3_a_networkd_that_starts_later_takes_over_from_networkmanager";
+    let Some(address) = in_child(TEST) else {
+        return run_in_child(TEST).await;
+    };
+    let seen = monitor(&address).await;
+    let (nm, nm_calls) = fake_networkmanager(&address).await;
+    let service = spawn_service();
+    wait_published(&service, LinkSource::NetworkManager, &["nm0"]).await;
+    // The probe's read, then the watch's first.
+    wait_seen(&seen, LIST_LINKS, 2).await;
+    assert_eq!(activations(), 0, "the probe or the watch started networkd");
+    let published = record(&service);
+
+    // A networkd with no links: NetworkManager stays the source.
+    let (idle, idle_calls) = scripted_networkd(&address, &[], None).await;
+    let asked = tokio::time::timeout(BUDGET, async {
+        while !idle_calls
+            .lock()
+            .expect("calls")
+            .iter()
+            .any(|m| m == "ListLinks")
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(
+        asked.is_ok(),
+        "the watch never read the networkd that started"
+    );
+    // Let the service act on that answer before looking.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        (link_names(&service.links), service.source.get()),
+        (vec!["nm0".to_owned()], LinkSource::NetworkManager),
+        "a networkd with no links replaced a working NetworkManager source"
+    );
+    idle.release_name(NETWORKD_NAME)
+        .await
+        .expect("release org.freedesktop.network1");
+
+    // A networkd with links takes over.
+    let (networkd, _) = scripted_networkd(&address, TWO_LINKS, None).await;
+    wait_published(&service, LinkSource::Networkd, &["eth0", "wlan0"]).await;
+    let nm_asked = nm_calls.lock().expect("calls").len();
+
+    // NetworkManager adds a device: nothing reads it any more.
+    nm.emit_signal(
+        None::<zbus::names::BusName<'_>>,
+        NM_PATH,
+        NM_NAME,
+        "DeviceAdded",
+        &(OwnedObjectPath::try_from(NM_DEVICE).expect("a path"),),
+    )
+    .await
+    .expect("emit DeviceAdded");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        nm_calls.lock().expect("calls").len(),
+        nm_asked,
+        "the NetworkManager watcher still ran after the switch"
+    );
+    assert_eq!(
+        (link_names(&service.links), service.source.get()),
+        (
+            vec!["eth0".to_owned(), "wlan0".to_owned()],
+            LinkSource::Networkd
+        ),
+    );
+
+    let published = published.lock().expect("published").clone();
+    for (links, source) in &published {
+        assert!(
+            !links.is_empty(),
+            "an empty list was published: {published:?}"
+        );
+        let nm_links = links.iter().any(|l| l == "nm0");
+        let networkd_links = links.iter().any(|l| l == "eth0" || l == "wlan0");
+        assert!(
+            !(nm_links && networkd_links),
+            "a list mixing both sources was published: {published:?}"
+        );
+        assert_ne!(
+            *source,
+            LinkSource::Unknown,
+            "the switch retracted the source on the way: {published:?}"
+        );
+    }
+    assert_eq!(activations(), 0, "nothing was started on the way");
+
+    service.task.abort();
+    networkd
+        .release_name(NETWORKD_NAME)
+        .await
+        .expect("release org.freedesktop.network1");
+    let plain = plain_list_links().await;
+    assert_eq!(
+        activations(),
+        1,
+        "the control: a plain ListLinks starts networkd ({:?})",
+        plain.err()
+    );
+    println!("{CHILD_OK} {}", test_name(TEST));
+}
+
+/// The shell starts with neither networkd nor `NetworkManager` running, so
+/// the probe finds no link manager and publishes `Unavailable`. A networkd
+/// that starts later takes the link list over (#1680); until #1680 the
+/// session stayed at no source until the shell restarted. Nothing starts
+/// networkd on the way.
+///
+/// **Falsification:** never read networkd again after the watch's first
+/// read (the owner wait replaced by `pending`) and the source stays
+/// `Unavailable`. (Reading networkd before the subscription's rule is in
+/// place changes nothing here: that order is pinned by
+/// `the_watch_reads_networkd_only_once_its_rule_is_in_place`.)
+#[tokio::test(flavor = "multi_thread")]
+async fn n4_a_networkd_that_starts_later_takes_over_from_no_source() {
+    const TEST: &str = "n4_a_networkd_that_starts_later_takes_over_from_no_source";
+    let Some(address) = in_child(TEST) else {
+        return run_in_child(TEST).await;
+    };
+    let seen = monitor(&address).await;
+    let service = spawn_service();
+    wait_published(&service, LinkSource::Unavailable, &[]).await;
+    wait_seen(&seen, LIST_LINKS, 2).await;
+
+    let (networkd, _) = scripted_networkd(&address, TWO_LINKS, None).await;
+    wait_published(&service, LinkSource::Networkd, &["eth0", "wlan0"]).await;
+    assert_eq!(activations(), 0, "nothing was started on the way");
+
+    service.task.abort();
+    networkd
+        .release_name(NETWORKD_NAME)
+        .await
+        .expect("release org.freedesktop.network1");
+    let plain = plain_list_links().await;
+    assert_eq!(
+        activations(),
+        1,
+        "the control: a plain ListLinks starts networkd ({:?})",
+        plain.err()
+    );
+    println!("{CHILD_OK} {}", test_name(TEST));
+}
+
+/// networkd drops off the bus while the last link's state read is in
+/// flight. The bus answers that call `NoReply` (#1680, measured here), not
+/// `NameHasNoOwner`, which only the calls sent after it left get. The read
+/// fails as a whole, so a refresh keeps the links it had and marks them
+/// unanswered, instead of publishing the last link in state `Unknown` from
+/// `Networkd`. It is not read as networkd not running: that stays the
+/// no-owner answer. Nothing starts networkd.
+///
+/// **Falsification:** drop the `NoReply` arm of `ends_the_read` and the
+/// refresh publishes `wlan0` in state `Unknown`; let `networkd_not_running`
+/// accept `NoReply` and the assertion on the error fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn n5_networkd_leaving_with_a_call_in_flight_keeps_the_links() {
+    const TEST: &str = "n5_networkd_leaving_with_a_call_in_flight_keeps_the_links";
+    let Some(address) = in_child(TEST) else {
+        return run_in_child(TEST).await;
+    };
+    let (_networkd, calls) =
+        scripted_networkd(&address, TWO_LINKS, Some(("Get", 2, Leave::Disconnect))).await;
+    let links = published_before();
+    let primary = Mutable::new(None);
+    let source = Mutable::new(LinkSource::Networkd);
+    let before = link_view(&links);
+
+    let refreshed = tokio::time::timeout(BUDGET, refresh(&links, &primary, &source))
+        .await
+        .expect("the refresh ended");
+    let asked = calls.lock().expect("calls").clone();
+    assert_eq!(
+        asked,
+        ["ListLinks", "Describe", "Get", "Describe", "Get"],
+        "networkd was not read up to the last state read"
+    );
+    assert_eq!(activations(), 0, "the read started networkd");
+    assert_eq!(
+        link_view(&links),
+        before,
+        "a read cut short by networkd leaving changed the links: {refreshed:?}"
+    );
+    assert_eq!(source.get(), LinkSource::Unknown);
+    let error = refreshed.expect_err("a read cut short is a failed refresh");
+    let answer = error.downcast_ref::<hytte_bus::BusError>();
+    assert!(
+        matches!(
+            answer,
+            Some(hytte_bus::BusError::Permanent { dbus_name: Some(name), .. })
+                if name == "org.freedesktop.DBus.Error.NoReply"
+        ),
+        "the call in flight was not answered NoReply: {error:?}"
+    );
+    println!("measured: {answer:?}");
+    assert!(
+        !networkd_not_running(&error),
+        "NoReply was read as networkd not running"
+    );
 
     let plain = plain_list_links().await;
     assert_eq!(

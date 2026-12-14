@@ -2,7 +2,8 @@
 //! the process-global system connection, against a real `dbus-daemon` and a
 //! scripted `org.bluez` (#1647 review, R1–R3, and from its second round R4d;
 //! #1651 review, R5 with each top-level rule refused in turn, and R6; #1652,
-//! R7 for the shell's first watch).
+//! R7 for the shell's first watch; #1680, R8 for the supervised loop's wait
+//! for bluetoothd, read off a `BecomeMonitor` connection).
 //!
 //! # Why each test runs in a re-exec'd child
 //!
@@ -1228,7 +1229,7 @@ async fn r5_refused_adapter_properties() {
 /// A watch after the wait sends its snapshot without starting bluetoothd
 /// (#1651 review). bluetoothd stopped after `wait_for_bluez` saw its owner,
 /// before the next `listen`'s `GetManagedObjects`, stays stopped, and the
-/// watch ends `DaemonExited`, which sends the supervised loop back to
+/// watch ends `NotRunning`, which sends the supervised loop back to
 /// `wait_for_bluez`. Nothing is published.
 ///
 /// The positive control is the same snapshot sent plain
@@ -1273,7 +1274,7 @@ async fn r6_a_later_watchs_snapshot_never_starts_bluetoothd() {
         "a later watch's snapshot started bluetoothd ({later:?})"
     );
     assert!(
-        matches!(later, Ok(ListenEnd::DaemonExited)),
+        matches!(later, Ok(ListenEnd::NotRunning)),
         "a later watch's refused snapshot did not read as bluetoothd gone: {later:?}"
     );
     assert!(
@@ -1300,7 +1301,7 @@ async fn r6_a_later_watchs_snapshot_never_starts_bluetoothd() {
 /// the shell started came back with it.
 ///
 /// `org.bluez` has never had an owner here. The first `listen` is refused by
-/// the bus, starts nothing, publishes nothing and ends `DaemonExited`. The
+/// the bus, starts nothing, publishes nothing and ends `NotRunning`. The
 /// supervised loop in `mod.rs` waits for an owner after every end of a watch,
 /// this one included, so the test takes that step next: bluetoothd starts
 /// while `wait_for_bluez` waits, the wait sees its owner, and the next
@@ -1311,7 +1312,7 @@ async fn r6_a_later_watchs_snapshot_never_starts_bluetoothd() {
 /// **Falsification:** drop `no_auto_start()` from `managed_objects_call` and
 /// the first watch starts bluetoothd: one activation, and the watch ends with
 /// the activation's error; drop `listen`'s no-owner arm and the first watch
-/// ends with an error instead of `DaemonExited`.
+/// ends with an error instead of `NotRunning`.
 #[tokio::test(flavor = "multi_thread")]
 async fn r7_the_first_watch_never_starts_bluetoothd_and_waits_for_it() {
     const TEST: &str = "r7_the_first_watch_never_starts_bluetoothd_and_waits_for_it";
@@ -1337,7 +1338,7 @@ async fn r7_the_first_watch_never_starts_bluetoothd_and_waits_for_it() {
         "the shell's first snapshot started bluetoothd ({first:?})"
     );
     assert!(
-        matches!(first, Ok(ListenEnd::DaemonExited)),
+        matches!(first, Ok(ListenEnd::NotRunning)),
         "the first watch's refused snapshot did not read as bluetoothd not running: {first:?}"
     );
     assert!(
@@ -1373,6 +1374,149 @@ async fn r7_the_first_watch_never_starts_bluetoothd_and_waits_for_it() {
     );
     assert_eq!(activations(), 0, "nothing was started on the way");
 
+    let plain = plain_managed_objects().await;
+    assert_eq!(
+        activations(),
+        1,
+        "the control: a plain snapshot starts bluetoothd ({:?})",
+        plain.err()
+    );
+    println!("{CHILD_OK} {}", test_name(TEST));
+}
+
+// ── R8: the supervised loop's owner wait (#1680) ────────────────────────────
+
+/// Every method call the broker routes from now on, as `"<destination>
+/// <member>"`, with the call's argument appended when it is one string
+/// (`NameHasOwner`'s name): a `BecomeMonitor` connection. A monitor sees a
+/// call to a name nobody owns as well, which the scripted bluez cannot: the
+/// bus answers that one itself.
+async fn monitor(address: &str) -> Arc<Mutex<Vec<String>>> {
+    let conn = zbus::connection::Builder::address(address)
+        .build()
+        .await
+        .expect("the monitor connects");
+    let mut stream = zbus::MessageStream::from(&conn);
+    zbus::fdo::MonitoringProxy::new(&conn)
+        .await
+        .expect("MonitoringProxy")
+        .become_monitor(&[], 0)
+        .await
+        .expect("BecomeMonitor: the broker's config allows it");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let task_seen = seen.clone();
+    tokio::spawn(async move {
+        // The stream ends with its connection.
+        let _conn = conn;
+        while let Some(Ok(msg)) = stream.next().await {
+            if msg.message_type() != zbus::message::Type::MethodCall {
+                continue;
+            }
+            let hdr = msg.header();
+            let destination = hdr.destination().map(ToString::to_string);
+            let member = hdr.member().map(ToString::to_string);
+            let mut call = format!(
+                "{} {}",
+                destination.unwrap_or_default(),
+                member.unwrap_or_default()
+            );
+            if let Ok(arg) = msg.body().deserialize::<String>() {
+                call = format!("{call} {arg}");
+            }
+            task_seen.lock().expect("seen").push(call);
+        }
+    });
+    seen
+}
+
+/// The production supervised loop (`watch_devices` in `mod.rs`), from a
+/// cold start with bluetoothd stopped. Its first watch is refused and starts
+/// nothing, and the loop then waits for `org.bluez` to have an owner,
+/// asking the bus, rather than sending bluez another snapshot on a timer. A
+/// bluetoothd that starts during the wait is picked up and its devices
+/// published (#1680 item 4).
+///
+/// The #1679 review replaced that wait (`wait_for_bluez`) with a sleep of
+/// the same delay and every test stayed green: `r7` calls `wait_for_bluez`
+/// itself rather than through the loop. Here the monitor reads what the
+/// loop sends: the first snapshot, then the wait's `NameHasOwner` about
+/// `org.bluez`. Replaced by a sleep, the loop's next call is a second
+/// snapshot, and the bus is never asked.
+///
+/// **Falsification:** replace `wait_for_bluez(delay)` in `watch_devices`
+/// with `tokio::time::sleep(delay)` and a second snapshot follows the first
+/// where the wait's question should.
+#[tokio::test(flavor = "multi_thread")]
+async fn r8_the_supervised_loop_waits_for_bluetoothd_and_does_not_poll() {
+    const TEST: &str = "r8_the_supervised_loop_waits_for_bluetoothd_and_does_not_poll";
+    const SNAPSHOT: &str = "org.bluez GetManagedObjects";
+    const ASK: &str = "org.freedesktop.DBus NameHasOwner org.bluez";
+    let Some(address) = in_child(TEST) else {
+        return run_in_child(
+            TEST,
+            BrokerConfig {
+                activatable: true,
+                ..BrokerConfig::default()
+            },
+        )
+        .await;
+    };
+    let seen = monitor(&address).await;
+    let adapter_m = Mutable::new(None);
+    let devices_m = Mutable::new(Vec::new());
+    let supervised = {
+        let (adapter_m, devices_m) = (adapter_m.clone(), devices_m.clone());
+        tokio::spawn(async move {
+            let store = Arc::new(tokio::sync::RwLock::new(String::new()));
+            super::super::watch_devices(&adapter_m, &devices_m, &store).await;
+        })
+    };
+
+    // The loop's first two calls about bluetoothd.
+    let about_bluez = || {
+        seen.lock()
+            .expect("seen")
+            .iter()
+            .filter(|c| c.as_str() == SNAPSHOT || c.as_str() == ASK)
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let two = tokio::time::timeout(BUDGET, async {
+        loop {
+            let calls = about_bluez();
+            if calls.len() >= 2 {
+                return calls;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| about_bluez());
+    assert_eq!(
+        two.get(..2),
+        Some(&[SNAPSHOT.to_owned(), ASK.to_owned()][..]),
+        "after the refused first watch the loop did not wait for bluetoothd: {two:?}"
+    );
+    assert_eq!(activations(), 0, "the first watch started bluetoothd");
+    assert!(
+        adapter_m.get_cloned().is_none() && devices_m.get_cloned().is_empty(),
+        "a watch with no snapshot published something"
+    );
+
+    // bluetoothd starts while the loop waits.
+    let fake = fake_bluez(&address, adapter_with_devices(4)).await;
+    wait_published(&devices_m, 4).await;
+    assert!(
+        adapter_m.get_cloned().is_some(),
+        "the watch after the wait published no adapter"
+    );
+    assert_eq!(activations(), 0, "nothing was started on the way");
+
+    supervised.abort();
+    fake.conn
+        .release_name("org.bluez")
+        .await
+        .expect("release org.bluez");
     let plain = plain_managed_objects().await;
     assert_eq!(
         activations(),

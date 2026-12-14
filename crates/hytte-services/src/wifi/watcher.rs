@@ -120,6 +120,25 @@ struct IwdCalls<R, S, A> {
 /// How long discovery waits before trying again when iwd did not answer.
 const DISCOVERY_RETRY: Duration = Duration::from_secs(5);
 
+/// How long a pass whose snapshot failed with `error` sleeps before the next
+/// pass.
+///
+/// After the bus's no-owner answer ([`is_no_owner`]), not at all: iwd is not
+/// running, and the next pass begins with the wait for its owner
+/// ([`wait_for_iwd`]), which returns only once iwd has one, so it paces
+/// itself and cannot spin. Since #1680 that is also how the watcher's first
+/// pass meets an iwd stopped before the shell started, and a
+/// [`DISCOVERY_RETRY`] in front of the wait would only delay picking up an
+/// iwd started in the meantime. Any other failure says nothing about iwd's
+/// name, so the next pass waits [`DISCOVERY_RETRY`] first, as before.
+fn discovery_retry(error: &hytte_bus::BusError) -> Duration {
+    if is_no_owner(error) {
+        Duration::ZERO
+    } else {
+        DISCOVERY_RETRY
+    }
+}
+
 /// What one `NameOwnerChanged` item means for the iwd watcher.
 #[derive(Debug, PartialEq, Eq)]
 enum IwdOwner {
@@ -269,7 +288,10 @@ async fn wait_for_owner<S, H, F, G>(
             Ok(true) => return,
             Ok(false) => {
                 if let Some(gone) = gone.take() {
-                    tracing::info!("wifi: iwd is not running; waiting for it to return");
+                    // "To start", not "to return": since #1680 this is also
+                    // where a shell started with iwd stopped first waits,
+                    // for an iwd it has never seen.
+                    tracing::info!("wifi: iwd is not running; waiting for it to start");
                     gone().await;
                 }
             }
@@ -484,8 +506,13 @@ struct Opened<O, E, T> {
 ///
 /// 1. A fresh owner receiver (`take_owner`), taken before the wait reads it.
 /// 2. Except on the watcher's first pass, the wait for iwd to have an owner
-///    (`wait`), so a later discovery never D-Bus-activates a stopped iwd. The
-///    first pass is the one call the backend probe may rely on to start iwd.
+///    (`wait`), so a later discovery does not call an iwd that is not
+///    running. The first pass skips it and goes straight to the snapshot,
+///    which is sent `no_auto_start()` like every other (#1680): with iwd not
+///    running the bus refuses it, starting nothing, and the next pass begins
+///    with this wait ([`discovery_retry`]). Until #1680 the first snapshot
+///    was a plain call, the one that started an iwd the backend probe had
+///    found only as an activatable name.
 /// 3. Fresh iwd receivers (`take_iwd`), after the wait and before the
 ///    snapshot, so every change made while the snapshot is taken is queued.
 /// 4. The wait for the bus to have every subscription's match rule
@@ -599,9 +626,9 @@ async fn reread_adapter(adapter_path: Option<&str>, adapter_mutable: &Mutable<Op
 /// order: [`open_discovery`] waits for the bus to have all three match rules
 /// (`hytte-bus`'s handshake) before it asks for a snapshot. That wait has no
 /// deadline. A subscription to `net.connman.iwd` does not need iwd to be
-/// running, so it does not hold up the first discovery, the one that may
-/// start iwd; with the system bus itself down the watcher waits here, where
-/// discovery would have failed and retried.
+/// running, so it does not hold up the first discovery; with the system bus
+/// itself down the watcher waits here, where discovery would have failed and
+/// retried.
 ///
 /// The handshake covers each subscription's **first** rule. A rule that dies
 /// and is rebuilt is covered by its `Resubscribed` marker, which is why all
@@ -641,10 +668,17 @@ async fn reread_adapter(adapter_path: Option<&str>, adapter_mutable: &Mutable<Op
 /// polled again never reports that as a lag (#1573 review). Draining them
 /// instead polled the overrun and logged a `warn!` for it.
 ///
-/// Only the watcher's first discovery calls iwd unasked: the backend probe
-/// chose iwd, maybe as an activatable name only, and that first call is what
-/// starts it, as before. Every later discovery waits for iwd to have an owner
-/// first ([`wait_for_iwd`]).
+/// Only the watcher's first discovery calls iwd unasked, and since #1680 it
+/// no longer starts it: its snapshot is sent `no_auto_start()`, as every
+/// call here is. With iwd not running the bus refuses it and the next pass
+/// waits for iwd to have an owner ([`wait_for_iwd`]), as every later
+/// discovery does first. So an iwd stopped before the shell started stays
+/// stopped, and is picked up once something starts it. That includes an iwd
+/// the backend probe found only as an activatable name: the probe's choice
+/// between iwd and `NetworkManager` reads the bus's name lists and never
+/// depended on this call (`crate::wifi_backend::probe_backend`), but such an
+/// iwd used to be started by it, and now waits for its own unit or another
+/// client to start it.
 ///
 /// A pass that finds iwd's name without an owner clears what an earlier pass
 /// published before it waits ([`clear_published`], #1654). A pass whose
@@ -717,14 +751,16 @@ pub(super) async fn run_wifi_watcher(
         .await;
         // iwd did not answer. That says nothing about its station, so the
         // state is kept, as for a hole, for the next pass to refresh in
-        // place. An iwd that is gone is cleared by that pass's wait.
+        // place. An iwd that is gone is cleared by that pass's wait, which
+        // a no-owner answer goes to at once (`discovery_retry`).
+        let pause = snapshot.as_ref().err().map(discovery_retry);
         let Ok(Discovered {
             managed,
             station,
             adapter,
         }) = snapshot
         else {
-            tokio::time::sleep(DISCOVERY_RETRY).await;
+            tokio::time::sleep(pause.unwrap_or_default()).await;
             continue 'discovery;
         };
         let station_path = station.as_ref().map(|p| p.as_str().to_owned());
@@ -1260,11 +1296,11 @@ fn apply_adapter_event(
 #[cfg(test)]
 mod tests {
     use super::{
-        Adapter, IWD_RECHECK, IwdCalls, IwdOwner, IwdPaths, IwdStreams, Mutable, OwnerReaction,
-        PropsWatch, REMOVAL_PAUSE, Station, StationState, apply_adapter_event,
-        decode_properties_changed, handle_station_props_event, iwd_owner_change, next_iwd_owner,
-        open_discovery, owner_reaction, pump_iwd_events, register_agent_until_accepted,
-        wait_for_owner,
+        Adapter, DISCOVERY_RETRY, IWD_RECHECK, IwdCalls, IwdOwner, IwdPaths, IwdStreams, Mutable,
+        OwnerReaction, PropsWatch, REMOVAL_PAUSE, Station, StationState, apply_adapter_event,
+        decode_properties_changed, discovery_retry, handle_station_props_event, iwd_owner_change,
+        next_iwd_owner, open_discovery, owner_reaction, pump_iwd_events,
+        register_agent_until_accepted, wait_for_owner,
     };
     use crate::handshake::Handshake;
     use crate::retry;
@@ -1542,6 +1578,37 @@ mod tests {
                 .await
                 .is_err(),
             "a closed stream must leave the pacing to the re-check"
+        );
+    }
+
+    /// A snapshot the bus refused for want of an owner goes to the next pass
+    /// at once, and that pass's wait for iwd paces it; any other failure of
+    /// the snapshot waits [`DISCOVERY_RETRY`] first (#1680). The first is how
+    /// the watcher's first pass meets an iwd stopped before the shell
+    /// started.
+    ///
+    /// **Falsification:** sleep after every failure and the no-owner rows
+    /// fail; skip the sleep after every failure and the other rows do.
+    #[test]
+    fn only_a_snapshot_refused_for_want_of_an_owner_skips_the_retry_delay() {
+        for name in [
+            "org.freedesktop.DBus.Error.NameHasNoOwner",
+            "org.freedesktop.DBus.Error.ServiceUnknown",
+        ] {
+            assert_eq!(discovery_retry(&refused(name)), Duration::ZERO, "{name}");
+        }
+        for name in [
+            "org.freedesktop.DBus.Error.NoReply",
+            "org.freedesktop.DBus.Error.Spawn.ChildExited",
+            "org.freedesktop.DBus.Error.AccessDenied",
+        ] {
+            assert_eq!(discovery_retry(&refused(name)), DISCOVERY_RETRY, "{name}");
+        }
+        assert_eq!(
+            discovery_retry(&BusError::Timeout {
+                reason: "call timeout".to_owned()
+            }),
+            DISCOVERY_RETRY
         );
     }
 

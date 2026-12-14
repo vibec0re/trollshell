@@ -14,11 +14,21 @@ use super::types::{Adapter, Station, WifiNetwork};
 
 // ── ObjectManager ─────────────────────────────────────────────────────────────
 
+/// iwd's `GetManagedObjects`: every discovery's snapshot
+/// ([`discover_station`]).
+///
+/// Sent with `no_auto_start()`, the watcher's first discovery included
+/// (#1680). Until then the first discovery was a plain call (#1551's
+/// design), so an iwd stopped before the shell started was started by it.
+/// With nothing owning iwd's name the bus now answers [`is_no_owner`], and
+/// the watcher goes straight into its wait for an owner, which picks up an
+/// iwd that starts later.
 pub(super) async fn get_managed_objects() -> Result<ManagedObjects, hytte_bus::BusError> {
     hytte_bus::call(BusKind::System, "net.connman.iwd")
         .at_path("/")
         .iface("org.freedesktop.DBus.ObjectManager")
         .method("GetManagedObjects")
+        .no_auto_start()
         .args(())
         .send::<ManagedObjects>()
         .await
@@ -303,7 +313,8 @@ pub(super) fn network_call_deadline(method: &str) -> Option<std::time::Duration>
 /// D-Bus-activates the iwd that was just stopped (#1551, #1652). With the
 /// flag the bus answers [`is_no_owner`] instead, which ends the registration
 /// (`register_agent_until_accepted`). The registration never has to start
-/// iwd: it runs only after a snapshot iwd answered.
+/// iwd: it runs only after a snapshot iwd answered, and since #1680 no
+/// snapshot starts iwd either.
 pub(super) async fn register_iwd_agent(agent_path: &str) -> Result<(), hytte_bus::BusError> {
     let agent_obj_path = zbus::ObjectPath::try_from(agent_path)
         .map_err(|e| hytte_bus::BusError::Permanent {
@@ -365,12 +376,14 @@ pub(super) fn is_no_owner(e: &hytte_bus::BusError) -> bool {
 /// (#1654).
 ///
 /// This **calls `net.connman.iwd`**, and iwd is D-Bus-activatable
-/// (`SystemdService=iwd.service` in its activation file), so on a bus where
-/// iwd has no owner this call starts it. The watcher therefore asks
-/// [`iwd_has_owner`] first on every discovery but its first (#1551), and
-/// paces a retry itself. This used to sleep 5 s and return, and the watcher
-/// called it again, so an iwd that was stopped cleanly (its station removed,
-/// its name released) was restarted by the next attempt.
+/// (`SystemdService=iwd.service` in its activation file). The call is sent
+/// `no_auto_start()` ([`get_managed_objects`], #1680), so on a bus where iwd
+/// has no owner it starts nothing and fails with the bus's no-owner answer.
+/// The watcher also asks [`iwd_has_owner`] first on every discovery but its
+/// first (#1551), and paces a retry itself. This used to sleep 5 s and
+/// return, and the watcher called it again, so an iwd that was stopped
+/// cleanly (its station removed, its name released) was restarted by the
+/// next attempt.
 ///
 /// `station` and `adapter` are what the watcher publishes, read before the
 /// call: a snapshot keeps publishing that station while iwd still has it

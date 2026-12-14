@@ -14,10 +14,23 @@
 //! errors with `ServiceUnknown` and the panel's "All links" list stays empty.
 //! At startup we probe (via [`crate::wifi_backend::probe_backend`]-style
 //! `ListNames`/`ListActivatableNames`) whether networkd is actually present and
-//! produces links; if it isn't and **`NetworkManager` is**, the link list is
+//! manages a link; if it isn't and **`NetworkManager` is**, the link list is
 //! sourced from NM over D-Bus instead (see `crate::networkd_nm`), feeding the
 //! *same* [`Link`] list the panel already renders. This mirrors the #96 Wi-Fi
 //! `NetworkManager` backend. No `/sys` scraping (rejected on #80/#91).
+//!
+//! # Listing a link is not managing it (issue #1688)
+//!
+//! networkd's `ListLinks` lists **every** kernel link, `lo` and the links
+//! another manager configures included, so "networkd answers with links"
+//! holds for any networkd that is running, including one that manages
+//! nothing on a `NetworkManager` box. What says whether a link is
+//! networkd's is its `AdministrativeState` in the link's `Describe` JSON
+//! ([`AdministrativeState`]). networkd counts as managing the host's
+//! network when at least one link it lists is its own
+//! ([`networkd_manages`]), and that one function is the test both the
+//! start-up probe and the mid-session switch below apply, so the two
+//! cannot disagree about the same reading.
 //!
 //! # "Nothing to ask" is not "nothing there" (issue #608)
 //!
@@ -50,12 +63,18 @@
 //!
 //! **When it switches.** It switches when that reading passes the start-up
 //! probe's own test for the backend it would replace. From
-//! `NetworkManager` that test is the conservative one: networkd must answer
-//! with at least one link. A networkd that answers with none, fails to
-//! answer, or is gone again leaves a working `NetworkManager` source alone.
-//! From no source at all any answer from networkd will do, since the
-//! start-up probe picks networkd then too when `NetworkManager` is absent,
-//! and the session has no reading to lose.
+//! `NetworkManager` that test is the conservative one: networkd must manage
+//! at least one of the links it lists (#1688). A networkd that manages none
+//! of them, fails to answer, or is gone again leaves a working
+//! `NetworkManager` source alone, so `systemctl start systemd-networkd` on a
+//! `NetworkManager` box with no `.network` files keeps the panel on
+//! `NetworkManager`. A reading that has a link networkd has not decided
+//! about yet (`pending`: udev has not processed it), and none that networkd
+//! manages, is read again after a re-check interval: a networkd that has just
+//! started lists its links before it has looked at them. From no source at
+//! all any answer from networkd will do, since the start-up probe picks
+//! networkd then too when `NetworkManager` is absent, and the session has no
+//! reading to lose.
 //!
 //! **What a switch publishes.** The `NetworkManager` watcher is stopped
 //! first: it is dropped, mid-call or not, before networkd's reading is
@@ -69,6 +88,11 @@
 //! `listen` loop, as if the probe had picked networkd. The switch is one
 //! way: a networkd that stops later is handled as that loop always handled
 //! it (the links kept, marked unanswered), not by going back.
+//!
+//! The watch reads networkd when its name gains an owner, not when its
+//! links change: a networkd that is already running and starts managing a
+//! link later (a `.network` file added, then `networkctl reload`) is taken
+//! over at its next owner change or hole, not at the reload.
 
 use anyhow::{Context, Result};
 use futures_signals::signal::{Mutable, Signal};
@@ -244,8 +268,9 @@ impl Default for NetworkdHandles {
 /// Which daemon should source the interface/link list on this host.
 ///
 /// Probed once at startup. systemd-networkd is preferred when it is actually
-/// managing links (its `ListLinks` returns a non-empty list); otherwise, if
-/// `NetworkManager` is present, NM provides the list (issue #80). A
+/// managing links (at least one link it lists is its own,
+/// [`networkd_manages`], #1688); otherwise, if `NetworkManager` is present, NM
+/// provides the list (issue #80). A
 /// `NetworkManager` or `None` verdict is revisited when networkd starts later
 /// (#1680, [`until_networkd_takes_over`]); a `Networkd` one never is.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -277,13 +302,162 @@ impl LinkBackend {
     }
 }
 
+// ── Which links networkd manages (#1688) ─────────────────────────────────────
+//
+// systemd citations are to systemd 262.2, the `systemd` of the nixpkgs this
+// flake pins (`a349d4b3`).
+
+/// What networkd is doing with one link: the link's `AdministrativeState`,
+/// read from its `Describe` JSON (#1688).
+///
+/// Not the link's [`OperationalState`], which is the kernel's view and which
+/// networkd reports for every link it lists, whoever configures it. networkd
+/// writes the key from `link->state` (`src/network/networkd-json.c:1560`), in
+/// the words of `link_state_table` (`src/network/networkd-link.c:3152-3160`)
+/// for the enum `LinkState` (`src/network/networkd-link.h:14-24`). The same
+/// value is the link's `AdministrativeState` D-Bus property
+/// (`src/network/networkd-link-bus.c:700`); the `Describe` the read already
+/// makes carries it, so reading it costs no call.
+///
+/// Which states count as networkd managing the link is
+/// [`Self::is_managed`]; which say nothing yet is [`Self::is_undecided`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum AdministrativeState {
+    /// udev has not processed the link yet, so networkd has not looked for a
+    /// `.network` file for it.
+    Pending,
+    /// networkd is applying a `.network` file to the link. A caller sees this
+    /// only for a `failed` link being reconfigured
+    /// (`link_reconfigure_full`, `networkd-link.c:1705-1706`): the other two
+    /// ways in move on to `configuring` or `unmanaged` in the same step
+    /// (`:1578-1581`, `:1722-1735`).
+    Initialized,
+    /// A `.network` file matched and networkd is configuring the link
+    /// (`link_configure` asserts the link has one, `networkd-link.c:1255-1262`).
+    Configuring,
+    /// … and has configured it.
+    Configured,
+    /// networkd leaves the link alone: no `.network` file matches it, the one
+    /// that does says `Unmanaged=yes`, or udev's `ID_NET_MANAGED_BY` names
+    /// another manager (`link_get_network`, `link_enter_unmanaged`,
+    /// `link_managed_by_us`, `networkd-link.c:1391-1494`). Every link on a
+    /// host whose networkd has no `.network` files, `lo` included.
+    Unmanaged,
+    /// networkd took the link on and setting it up failed
+    /// (`link_enter_failed`, `networkd-link.c:461-469`).
+    Failed,
+    /// The kernel removed the link and networkd is dropping it (`link_drop`,
+    /// `networkd-link.c:1148-1189`, which removes it from the list it answers
+    /// `ListLinks` from in the same step).
+    Linger,
+    /// Nothing read: `Describe` failed, its JSON did not parse or has no such
+    /// key, or networkd answered a word this list does not have.
+    #[default]
+    Unknown,
+}
+
+impl AdministrativeState {
+    fn parse(s: &str) -> Self {
+        match s {
+            "pending" => Self::Pending,
+            "initialized" => Self::Initialized,
+            "configuring" => Self::Configuring,
+            "configured" => Self::Configured,
+            "unmanaged" => Self::Unmanaged,
+            "failed" => Self::Failed,
+            "linger" => Self::Linger,
+            _ => Self::Unknown,
+        }
+    }
+
+    /// Whether networkd manages the link: it has taken the link on with a
+    /// `.network` file, whether it is still configuring it, has configured
+    /// it, or failed to. `initialized`, `configuring`, `configured` and
+    /// `failed`.
+    ///
+    /// The split is `systemd-networkd-wait-online`'s, networkd's own judge of
+    /// which links networkd manages (`manager_link_is_online`,
+    /// `src/network/wait-online/wait-online-manager.c:84-112`): `pending`
+    /// "cannot determine whether the interface is managed or not",
+    /// `unmanaged` is "not managed by networkd", and every other state is
+    /// "being processed by networkd" or `configured`. It differs in one
+    /// state: wait-online counts `linger` as being processed, and here it is
+    /// not evidence, because every link passes through it on its way out,
+    /// managed or not, and is gone from `ListLinks` by then. An
+    /// [`Self::Unknown`] state is not evidence either.
+    fn is_managed(self) -> bool {
+        matches!(
+            self,
+            Self::Initialized | Self::Configuring | Self::Configured | Self::Failed
+        )
+    }
+
+    /// Whether networkd has not decided about the link yet: `pending`.
+    ///
+    /// A networkd that has just started lists every link `pending` that it
+    /// has not had udev's answer for: at start-up it asks the kernel for each
+    /// link again (`RTM_GETLINK`) and decides only when that answer is in
+    /// (`manager_start` → `link_check_initialized` → `link_initialized` →
+    /// `link_call_getlink`, `networkd-manager.c:832-841`,
+    /// `networkd-link.c:1752-1792`), in the same event loop that answers
+    /// D-Bus (`networkd.c:119-125`). So the first read after networkd takes
+    /// its name can find a link `pending` that it is about to configure.
+    fn is_undecided(self) -> bool {
+        self == Self::Pending
+    }
+}
+
+/// One link as networkd listed it: the [`Link`] the panel renders, and what
+/// networkd is doing with it (#1688).
+#[derive(Clone, Debug, Default)]
+struct NetworkdLink {
+    link: Link,
+    administrative: AdministrativeState,
+}
+
+/// What one reading says about whether networkd manages the host's network
+/// ([`networkd_manages`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Manages {
+    /// At least one link is networkd's own ([`AdministrativeState::is_managed`]).
+    Yes,
+    /// None is, and none is waiting to be decided: on a `NetworkManager` box,
+    /// every link `unmanaged`.
+    No,
+    /// None is, but at least one link is `pending`
+    /// ([`AdministrativeState::is_undecided`]): a later reading may say Yes.
+    NotYet,
+}
+
+/// Whether networkd manages any of the links in one reading (#1688): the
+/// test the start-up probe ([`probe_link_backend`]) and the mid-session switch
+/// ([`takes_over`]) both apply, from here, so they cannot drift.
+///
+/// `ListLinks` lists every kernel link, `lo` and the links another manager
+/// configures included (`method_list_links` walks the whole
+/// `links_by_index`, `src/network/networkd-manager-bus.c:24-59`), so the
+/// rule cannot be "networkd lists a link": every running networkd passes
+/// that, which is what #1688 found. It is "a link networkd lists is its own".
+fn networkd_manages(links: &[NetworkdLink]) -> Manages {
+    if links.iter().any(|l| l.administrative.is_managed()) {
+        Manages::Yes
+    } else if links.iter().any(|l| l.administrative.is_undecided()) {
+        Manages::NotYet
+    } else {
+        Manages::No
+    }
+}
+
 /// Decide which backend should source the link list.
 ///
-/// Prefers networkd **only when it actually has links** — on a
-/// `NetworkManager`-managed host `ListLinks` either errors (`ServiceUnknown`)
-/// or returns an empty list, in which case we fall through to `NetworkManager` if
-/// the `org.freedesktop.NetworkManager` bus name is present (mirroring
-/// [`crate::wifi_backend::probe_backend`]). When the bus confirms neither is
+/// Prefers networkd **only when it manages a link** ([`networkd_manages`],
+/// #1688). On a `NetworkManager`-managed host `ListLinks` either errors
+/// (networkd not running) or lists the kernel's links with every one of them
+/// `unmanaged`, in which case we fall through to `NetworkManager` if the
+/// `org.freedesktop.NetworkManager` bus name is present (mirroring
+/// [`crate::wifi_backend::probe_backend`]). Until #1688 the test was "networkd
+/// lists a link", which every running networkd passes, since it lists `lo`.
+/// When the bus confirms neither is
 /// available we return [`LinkBackend::None`]. The service then publishes no
 /// links and waits for networkd to take its name ([`until_networkd_takes_over`],
 /// #1680) instead of standing down.
@@ -294,10 +468,15 @@ impl LinkBackend {
 /// whichever source can still recover on its own rather than to
 /// [`LinkBackend::None`], which would latch an empty link list.
 async fn probe_link_backend() -> LinkBackend {
-    // Does networkd have any links to show? `read_networkd_links` errors when
-    // the network1 name isn't on the bus; an Ok-but-empty result means networkd
-    // is running but not managing anything (e.g. NM-managed box where networkd
-    // is installed-but-idle). Either way, prefer NM if it can fill the list.
+    // Does networkd manage any link? `read_networkd_links` errors when the
+    // network1 name isn't on the bus; an answer whose links are none of them
+    // networkd's means networkd is running but not managing anything (e.g. an
+    // NM-managed box where networkd is installed-but-idle). Either way, prefer
+    // NM if it can fill the list. A link networkd has not decided about yet
+    // (`Manages::NotYet`) counts as not managed here: on that verdict the
+    // `NetworkManager` arm's watch reads networkd again at once, and again
+    // after `NETWORKD_RECHECK` while the verdict stands, so a networkd that
+    // goes on to manage the link is still picked up.
     //
     // The read is sent `no_auto_start()` (#1652), so a networkd that is
     // enabled but stopped answers `NameHasNoOwner` here rather than being
@@ -308,12 +487,18 @@ async fn probe_link_backend() -> LinkBackend {
     // networkd that starts after it is still picked up: the service watches
     // for its owner on either of those verdicts (#1680,
     // `until_networkd_takes_over`).
-    let networkd_has_links = match read_networkd_links().await {
-        Ok(links) if !links.is_empty() => return LinkBackend::Networkd,
-        Ok(_) => {
-            tracing::info!("networkd present but no links; checking NetworkManager");
-            true
-        }
+    let networkd_answered = match read_networkd_links().await {
+        Ok(links) => match networkd_manages(&links) {
+            Manages::Yes => return LinkBackend::Networkd,
+            manages => {
+                tracing::info!(
+                    links = links.len(),
+                    ?manages,
+                    "networkd manages none of its links; checking NetworkManager"
+                );
+                true
+            }
+        },
         Err(e) => {
             tracing::info!(error = ?e, "networkd unreachable; checking NetworkManager");
             false
@@ -322,15 +507,15 @@ async fn probe_link_backend() -> LinkBackend {
 
     match crate::wifi_backend::probe_backend().await {
         Ok(BackendChoice::NetworkManager) => LinkBackend::NetworkManager,
-        Ok(_) if networkd_has_links => {
-            // networkd answered (just with no links yet) and NM isn't present —
-            // keep networkd as the source so its listen loop's periodic refresh
-            // picks up interfaces as they enrol.
+        Ok(_) if networkd_answered => {
+            // networkd answered (just managing no link yet) and NM isn't
+            // present — keep networkd as the source so its listen loop's
+            // periodic refresh picks up interfaces as they enrol.
             LinkBackend::Networkd
         }
         // The bus answered: neither networkd nor NetworkManager is usable.
         Ok(_) => LinkBackend::None,
-        Err(e) if networkd_has_links => {
+        Err(e) if networkd_answered => {
             // Inconclusive probe (#607) — we do NOT know that NM is absent, so
             // we must not read the failure as a negative. networkd at least
             // answered, and its listen loop re-polls, so prefer it.
@@ -554,7 +739,7 @@ async fn run(
         LinkBackend::NetworkManager => {
             tracing::info!(
                 "networkd: sourcing link list from NetworkManager (networkd not managing); \
-                 switching to systemd-networkd if it starts with links"
+                 switching to systemd-networkd if it starts managing a link"
             );
             let links = until_networkd_takes_over(
                 LinkBackend::NetworkManager,
@@ -642,9 +827,11 @@ async fn listen_forever(
 // ── A networkd that starts after the shell (#1680) ───────────────────────────
 
 /// How often [`until_networkd_takes_over`] reads networkd's links again
-/// without having been woken, after a read that failed for a reason other
-/// than networkd not running. `bluetooth`'s `BLUEZ_RECHECK` and `wifi`'s
-/// `IWD_RECHECK` are the same number for their owner waits.
+/// without having been woken: after a read that failed for a reason other
+/// than networkd not running, and after a reading with a link networkd has
+/// not decided about yet ([`Manages::NotYet`], #1688). `bluetooth`'s
+/// `BLUEZ_RECHECK` and `wifi`'s `IWD_RECHECK` are the same number for their
+/// owner waits.
 const NETWORKD_RECHECK: Duration = Duration::from_secs(10);
 
 /// Run `source` until systemd-networkd is running with a reading that makes
@@ -658,10 +845,15 @@ const NETWORKD_RECHECK: Duration = Duration::from_secs(10);
 /// awaits another call on the same bus could deadlock the task (#1657). It is
 /// dropped when this returns, before the caller publishes networkd's reading,
 /// so no write of its own can follow that reading.
+///
+/// The watch reads its subscription with `items()`, markers included: a
+/// `Resubscribed` or `Lagged` is a hole an owner change may have fallen into,
+/// and [`next_networkd_owner`] reads networkd again on one. `n6` in
+/// `real_bus` pins that through this function's own subscription (#1688).
 async fn until_networkd_takes_over(
     from: LinkBackend,
     source: impl Future<Output = ()>,
-) -> Vec<Link> {
+) -> Vec<NetworkdLink> {
     let takeover = takeover_reading(
         from,
         || {
@@ -701,34 +893,44 @@ async fn until_networkd_takes_over(
 /// that started between the start-up probe and the rule. After a reading
 /// that does not take over, it waits for the next sign that networkd may
 /// have started ([`next_networkd_owner`]: its name gaining an owner, or a
-/// marker) and reads again. After a read that failed for any reason but
-/// networkd not running it also reads again after `recheck`: networkd may be
-/// there and have failed to answer, and no owner change is coming then.
+/// marker) and reads again. Two kinds of read also read again after
+/// `recheck`, since no owner change is coming for either:
+///
+/// - one that failed for any reason but networkd not running: networkd may
+///   be there and have failed to answer;
+/// - one with a link networkd has not decided about yet, and none it manages
+///   ([`Manages::NotYet`], #1688): a networkd that has just started lists a
+///   link before udev's answer for it is in, and only a later reading says
+///   whether networkd manages it.
 async fn takeover_reading<H, S, R, F>(
     from: LinkBackend,
     subscribe: impl FnOnce() -> (H, S),
     read: R,
     recheck: Duration,
-) -> Vec<Link>
+) -> Vec<NetworkdLink>
 where
     H: Handshake,
     S: Stream<Item = SignalItem> + Unpin,
     R: Fn() -> F,
-    F: Future<Output = Result<Vec<Link>>>,
+    F: Future<Output = Result<Vec<NetworkdLink>>>,
 {
     // The handle has to outlive the loop: its stream ends when the last
     // handle goes.
     let ((_owner_sub, mut items), mut reading) = subscribe_then_snapshot(subscribe, &read).await;
     loop {
         let paced = match reading {
-            Ok(links) if takes_over(from, &links) => return links,
             Ok(links) => {
+                let manages = networkd_manages(&links);
+                if takes_over(from, manages) {
+                    return links;
+                }
                 tracing::debug!(
                     ?from,
                     links = links.len(),
-                    "networkd answers with no links; keeping the link source"
+                    ?manages,
+                    "networkd manages none of its links; keeping the link source"
                 );
-                false
+                manages == Manages::NotYet
             }
             Err(e) if networkd_not_running(&e) => {
                 tracing::debug!(?from, error = ?e, "networkd is not running");
@@ -753,22 +955,25 @@ where
 }
 
 /// Whether a reading networkd answered makes it the link source in place of
-/// `from` (#1680): the start-up probe's own test for that verdict.
+/// `from` (#1680): the start-up probe's own test for that verdict, applied to
+/// what [`networkd_manages`] says of the reading, which is what the probe
+/// applies it to as well (#1688).
 ///
-/// - From [`LinkBackend::NetworkManager`], networkd must have links. That is
-///   the probe's first arm, and the conservative test: `NetworkManager` is
-///   answering, and a networkd with nothing to show is not worth switching a
-///   working source for. A networkd that is installed and idle on a
-///   `NetworkManager` box answers with no links (or with the kernel's links,
-///   which is the case the probe resolves the same way at start-up).
+/// - From [`LinkBackend::NetworkManager`], networkd must manage a link
+///   ([`Manages::Yes`]). That is the probe's first arm, and the conservative
+///   test: `NetworkManager` is answering, and a networkd that manages nothing
+///   is not worth switching a working source for. A networkd that is
+///   installed and idle on a `NetworkManager` box lists the kernel's links,
+///   `lo` among them, each `unmanaged`; until #1688 this tested "lists a
+///   link", which that networkd passed.
 /// - From [`LinkBackend::None`], any answer: there is no `NetworkManager`,
-///   and the probe picks networkd then even with no links, so that its
-///   `listen` loop picks the links up as they enrol. The session has no
+///   and the probe picks networkd then even when it manages nothing, so that
+///   its `listen` loop picks the links up as they enrol. The session has no
 ///   reading to lose.
 /// - From [`LinkBackend::Networkd`] there is nothing to take over.
-fn takes_over(from: LinkBackend, links: &[Link]) -> bool {
+fn takes_over(from: LinkBackend, manages: Manages) -> bool {
     match from {
-        LinkBackend::NetworkManager => !links.is_empty(),
+        LinkBackend::NetworkManager => manages == Manages::Yes,
         LinkBackend::None => true,
         LinkBackend::Networkd => false,
     }
@@ -778,7 +983,7 @@ fn takes_over(from: LinkBackend, links: &[Link]) -> bool {
 /// (#1680). The caller has already stopped the old source.
 fn take_over(
     from: LinkBackend,
-    links: Vec<Link>,
+    links: Vec<NetworkdLink>,
     links_out: &Mutable<Vec<Link>>,
     primary_out: &Mutable<Option<Link>>,
     source_out: &Mutable<LinkSource>,
@@ -901,13 +1106,17 @@ async fn refresh(
 /// Publish one reading networkd answered: the links, the primary link picked
 /// from them, and [`LinkSource::Networkd`], in that order and with nothing
 /// awaited in between. [`refresh`] and the switch from another source
-/// ([`take_over`], #1680) both publish through here.
+/// ([`take_over`], #1680) both publish through here. Every link networkd
+/// lists is published, managed or not, as before #1688: an `unmanaged` link
+/// is still a link of the host's, and networkd still reports its state and
+/// addresses.
 fn publish(
-    links: Vec<Link>,
+    links: Vec<NetworkdLink>,
     links_out: &Mutable<Vec<Link>>,
     primary_out: &Mutable<Option<Link>>,
     source_out: &Mutable<LinkSource>,
 ) {
+    let links: Vec<Link> = links.into_iter().map(|l| l.link).collect();
     let primary = links
         .iter()
         .max_by_key(|l| l.operational.priority())
@@ -947,7 +1156,11 @@ fn publish(
 /// [`ends_the_read`]): networkd left while that call was in flight. Any
 /// other error there is about that one link and costs only its addresses or
 /// its state, as before.
-async fn read_networkd_links() -> Result<Vec<Link>> {
+///
+/// Each link comes with its [`AdministrativeState`], parsed from the same
+/// `Describe` JSON as its addresses (#1688): what [`networkd_manages`] reads.
+/// A link whose `Describe` failed has [`AdministrativeState::Unknown`].
+async fn read_networkd_links() -> Result<Vec<NetworkdLink>> {
     // ListLinks returns array of (idx: i32, name: String, path: ObjectPath).
     let list: Vec<(i32, String, zbus::OwnedObjectPath)> = call(BusKind::System, NETWORKD_NAME)
         .at_path(MANAGER_PATH)
@@ -1001,14 +1214,17 @@ async fn read_networkd_links() -> Result<Vec<Link>> {
             .inspect_err(|e| tracing::warn!(error = ?e, link = %name, "networkd Describe JSON parse failed; treating link as address-less"))
             .unwrap_or_default();
 
-        out.push(Link {
-            idx,
-            name,
-            operational: OperationalState::parse(&op_prop),
-            addresses: parsed.addresses,
-            gateway_v4: parsed.gateway_v4,
-            gateway_v6: parsed.gateway_v6,
-            routes: parsed.routes,
+        out.push(NetworkdLink {
+            link: Link {
+                idx,
+                name,
+                operational: OperationalState::parse(&op_prop),
+                addresses: parsed.addresses,
+                gateway_v4: parsed.gateway_v4,
+                gateway_v6: parsed.gateway_v6,
+                routes: parsed.routes,
+            },
+            administrative: parsed.administrative,
         });
     }
     Ok(out)
@@ -1149,6 +1365,8 @@ pub fn link_source() -> impl Signal<Item = LinkSource> {
 struct DescribeLink {
     addresses: Vec<DescribeAddress>,
     route_data: Vec<DescribeRoute>,
+    /// `AdministrativeState` (#1688): empty when the key is missing.
+    administrative_state: String,
 }
 
 #[derive(Default, serde::Deserialize)]
@@ -1174,11 +1392,15 @@ pub(crate) struct ParsedDescribe {
     pub gateway_v4: Option<Ipv4Addr>,
     pub gateway_v6: Option<Ipv6Addr>,
     pub routes: Vec<RouteSummary>,
+    pub administrative: AdministrativeState,
 }
 
 pub(crate) fn parse_describe(json: &str) -> anyhow::Result<ParsedDescribe> {
     let raw: DescribeLink = serde_json::from_str(json).context("parse Describe JSON")?;
-    let mut out = ParsedDescribe::default();
+    let mut out = ParsedDescribe {
+        administrative: AdministrativeState::parse(&raw.administrative_state),
+        ..ParsedDescribe::default()
+    };
 
     for a in raw.addresses {
         if let Some(addr) = bytes_to_ip(a.family, &a.address) {
@@ -1385,6 +1607,7 @@ mod tests {
     const SAMPLE_DESCRIBE: &str = r#"{
         "Index": 3,
         "Name": "wlp1s0",
+        "AdministrativeState": "configured",
         "OperationalState": "routable",
         "Addresses": [
             {"Family": 2, "Address": [192, 168, 1, 42], "PrefixLength": 24}
@@ -1419,6 +1642,7 @@ mod tests {
         );
         assert_eq!(parsed.gateway_v6, None);
         assert_eq!(parsed.routes.len(), 2);
+        assert_eq!(parsed.administrative, AdministrativeState::Configured);
     }
 
     #[test]
@@ -1430,6 +1654,83 @@ mod tests {
         }"#;
         let parsed = parse_describe(json).expect("parse");
         assert_eq!(parsed.addresses.len(), 1);
+        assert_eq!(
+            parsed.administrative,
+            AdministrativeState::Unknown,
+            "a Describe with no AdministrativeState says nothing about it"
+        );
+    }
+
+    // --- which links networkd manages (#1688) ---
+
+    /// Every word systemd 262.2's `link_state_table` has
+    /// (`src/network/networkd-link.c:3152-3160`), and what each says: four
+    /// are networkd managing the link, `pending` is undecided, and
+    /// `unmanaged`, `linger` and anything unread are neither.
+    ///
+    /// **Falsification:** count `unmanaged` as managed (or every state but
+    /// `pending`, the issue's first wording) and its row fails; drop `failed`
+    /// from `is_managed` and its row does.
+    #[test]
+    fn what_each_administrative_state_says() {
+        for (word, managed, undecided) in [
+            ("pending", false, true),
+            ("initialized", true, false),
+            ("configuring", true, false),
+            ("configured", true, false),
+            ("unmanaged", false, false),
+            ("failed", true, false),
+            ("linger", false, false),
+            ("", false, false),
+            ("routable", false, false),
+        ] {
+            let state = AdministrativeState::parse(word);
+            assert_eq!(state.is_managed(), managed, "{word:?} ({state:?})");
+            assert_eq!(state.is_undecided(), undecided, "{word:?} ({state:?})");
+        }
+        assert_eq!(AdministrativeState::parse("linger"), AdministrativeState::Linger);
+        assert_eq!(
+            AdministrativeState::parse("routable"),
+            AdministrativeState::Unknown,
+            "an operational state is not an administrative one"
+        );
+    }
+
+    /// The one rule the probe and the switch share, over whole readings: one
+    /// managed link anywhere in the list is enough, a list of `unmanaged`
+    /// links (what a networkd with no `.network` files lists, `lo` first) is
+    /// not, and a `pending` link with none managed waits for a later reading.
+    ///
+    /// **Falsification:** go back to "networkd lists a link" (`Yes` for any
+    /// non-empty list) and the all-`unmanaged` row fails; ignore `pending`
+    /// and the undecided row reads `No`.
+    #[test]
+    fn networkd_manages_the_host_when_one_link_is_its_own() {
+        assert_eq!(
+            networkd_manages(&[unmanaged("lo"), unmanaged("enp0s1"), unmanaged("wlan0")]),
+            Manages::No,
+            "a networkd with no .network files manages nothing"
+        );
+        assert_eq!(networkd_manages(&[]), Manages::No);
+        assert_eq!(
+            networkd_manages(&[unmanaged("lo"), managed("eth0"), unmanaged("wlan0")]),
+            Manages::Yes,
+            "one link of its own is a networkd-managed host"
+        );
+        assert_eq!(
+            networkd_manages(&[unmanaged("lo"), pending("eth0")]),
+            Manages::NotYet
+        );
+        assert_eq!(
+            networkd_manages(&[pending("lo"), managed("eth0")]),
+            Manages::Yes,
+            "a managed link settles it whatever else is pending"
+        );
+        let unread = NetworkdLink {
+            link: link("eth0"),
+            administrative: AdministrativeState::Unknown,
+        };
+        assert_eq!(networkd_manages(&[unread]), Manages::No);
     }
 
     #[test]
@@ -1600,8 +1901,31 @@ mod tests {
         }
     }
 
-    fn names(links: &[Link]) -> Vec<String> {
-        links.iter().map(|l| l.name.clone()).collect()
+    /// A link networkd lists in `state`.
+    fn listed(name: &str, state: AdministrativeState) -> NetworkdLink {
+        NetworkdLink {
+            link: link(name),
+            administrative: state,
+        }
+    }
+
+    /// A link networkd has configured.
+    fn managed(name: &str) -> NetworkdLink {
+        listed(name, AdministrativeState::Configured)
+    }
+
+    /// A link networkd lists and leaves alone.
+    fn unmanaged(name: &str) -> NetworkdLink {
+        listed(name, AdministrativeState::Unmanaged)
+    }
+
+    /// A link udev has not processed yet.
+    fn pending(name: &str) -> NetworkdLink {
+        listed(name, AdministrativeState::Pending)
+    }
+
+    fn names(links: &[NetworkdLink]) -> Vec<String> {
+        links.iter().map(|l| l.link.name.clone()).collect()
     }
 
     fn noc_item(name: &str, old: &str, new: &str) -> SignalItem {
@@ -1619,8 +1943,8 @@ mod tests {
         })
     }
 
-    fn not_running() -> Result<Vec<Link>> {
-        Err::<Vec<Link>, _>(refused("org.freedesktop.DBus.Error.NameHasNoOwner"))
+    fn not_running() -> Result<Vec<NetworkdLink>> {
+        Err::<Vec<NetworkdLink>, _>(refused("org.freedesktop.DBus.Error.NameHasNoOwner"))
             .context("ListLinks")
     }
 
@@ -1647,7 +1971,7 @@ mod tests {
     async fn drive_takeover(
         from: LinkBackend,
         items: Vec<SignalItem>,
-        reads: Vec<Result<Vec<Link>>>,
+        reads: Vec<Result<Vec<NetworkdLink>>>,
         budget: Duration,
     ) -> (Option<Vec<String>>, Vec<String>) {
         let log = std::cell::RefCell::new(Vec::new());
@@ -1700,7 +2024,7 @@ mod tests {
         let (taken, log) = drive_takeover(
             LinkBackend::NetworkManager,
             Vec::new(),
-            vec![Ok(vec![link("eth0")])],
+            vec![Ok(vec![managed("eth0")])],
             NETWORKD_RECHECK,
         )
         .await;
@@ -1723,7 +2047,7 @@ mod tests {
                 noc_item(NETWORKD_NAME, ":1.4", ""),
                 noc_item(NETWORKD_NAME, "", ":1.9"),
             ],
-            vec![not_running(), Ok(vec![link("eth0"), link("wlan0")])],
+            vec![not_running(), Ok(vec![managed("eth0"), managed("wlan0")])],
             NETWORKD_RECHECK * 3,
         )
         .await;
@@ -1753,7 +2077,7 @@ mod tests {
             let (taken, log) = drive_takeover(
                 LinkBackend::None,
                 vec![marker],
-                vec![not_running(), Ok(vec![link("eth0")])],
+                vec![not_running(), Ok(vec![managed("eth0")])],
                 NETWORKD_RECHECK * 3,
             )
             .await;
@@ -1765,22 +2089,30 @@ mod tests {
         }
     }
 
-    /// From `NetworkManager`, a networkd with no links is not taken over, and
-    /// the watch goes on to the next owner; from no source at all, it is.
+    /// From `NetworkManager`, a networkd that lists only links it leaves
+    /// alone (what a networkd with no `.network` files lists, #1688) is not
+    /// taken over, and the watch goes on to the next owner, with no timer:
+    /// that answer is settled. A networkd that manages one of its links is
+    /// taken over. From no source at all, any answer is.
     ///
-    /// **Falsification:** take over from `NetworkManager` on any answer and
-    /// the first case ends on the empty reading; require links from `None`
-    /// and the second does not end.
+    /// **Falsification:** take over from `NetworkManager` on any answer (or
+    /// on any listed link, the rule until #1688) and the first case ends on
+    /// the unmanaged reading; require a managed link from `None` and the last
+    /// case does not end.
     #[tokio::test(start_paused = true)]
-    async fn only_a_networkd_with_links_replaces_networkmanager() {
+    async fn only_a_networkd_that_manages_a_link_replaces_networkmanager() {
+        let started = tokio::time::Instant::now();
         let (taken, log) = drive_takeover(
             LinkBackend::NetworkManager,
             vec![noc_item(NETWORKD_NAME, "", ":1.9")],
-            vec![Ok(Vec::new()), Ok(vec![link("eth0")])],
+            vec![
+                Ok(vec![unmanaged("lo"), unmanaged("enp0s1"), unmanaged("wlan0")]),
+                Ok(vec![unmanaged("lo"), managed("eth0")]),
+            ],
             NETWORKD_RECHECK * 3,
         )
         .await;
-        assert_eq!(taken, Some(vec!["eth0".to_owned()]));
+        assert_eq!(taken, Some(vec!["lo".to_owned(), "eth0".to_owned()]));
         assert_eq!(
             log,
             [
@@ -1791,15 +2123,59 @@ mod tests {
                 "read"
             ]
         );
+        assert_eq!(
+            started.elapsed(),
+            Duration::ZERO,
+            "an unmanaged reading was read again on a timer"
+        );
+
+        let (taken, log) = drive_takeover(
+            LinkBackend::NetworkManager,
+            Vec::new(),
+            vec![Ok(vec![unmanaged("lo")]), Ok(vec![managed("eth0")])],
+            NETWORKD_RECHECK * 10,
+        )
+        .await;
+        assert_eq!(taken, None, "an unmanaged networkd is not polled");
+        assert_eq!(log, ["subscribe", "rule installed", "read"]);
 
         let (taken, _) = drive_takeover(
             LinkBackend::None,
             Vec::new(),
-            vec![Ok(Vec::new())],
+            vec![Ok(vec![unmanaged("lo")])],
             NETWORKD_RECHECK,
         )
         .await;
-        assert_eq!(taken, Some(Vec::new()), "from no source, any answer");
+        assert_eq!(
+            taken,
+            Some(vec!["lo".to_owned()]),
+            "from no source, any answer"
+        );
+    }
+
+    /// A reading with a link networkd has not decided about (`pending`) and
+    /// none it manages is read again after the re-check interval, with no
+    /// owner change to wake it: networkd has just started and is still
+    /// waiting on udev. The reading after that settles it (#1688).
+    ///
+    /// **Falsification:** read `NotYet` as settled (no timer) and the watch
+    /// does not end; count `pending` as managed and it ends on the first read.
+    #[tokio::test(start_paused = true)]
+    async fn an_undecided_networkd_is_read_again_on_a_timer() {
+        let started = tokio::time::Instant::now();
+        let (taken, log) = drive_takeover(
+            LinkBackend::NetworkManager,
+            Vec::new(),
+            vec![
+                Ok(vec![unmanaged("lo"), pending("eth0")]),
+                Ok(vec![unmanaged("lo"), managed("eth0")]),
+            ],
+            NETWORKD_RECHECK * 3,
+        )
+        .await;
+        assert_eq!(taken, Some(vec!["lo".to_owned(), "eth0".to_owned()]));
+        assert_eq!(log, ["subscribe", "rule installed", "read", "read"]);
+        assert_eq!(started.elapsed(), NETWORKD_RECHECK);
     }
 
     /// A read that fails for a reason other than networkd not running is
@@ -1818,7 +2194,7 @@ mod tests {
             Vec::new(),
             vec![
                 Err(anyhow::anyhow!("ListLinks: call timeout")),
-                Ok(vec![link("eth0")]),
+                Ok(vec![managed("eth0")]),
             ],
             NETWORKD_RECHECK * 3,
         )
@@ -1830,7 +2206,7 @@ mod tests {
         let (taken, log) = drive_takeover(
             LinkBackend::NetworkManager,
             Vec::new(),
-            vec![not_running(), Ok(vec![link("eth0")])],
+            vec![not_running(), Ok(vec![managed("eth0")])],
             NETWORKD_RECHECK * 10,
         )
         .await;
@@ -1838,19 +2214,21 @@ mod tests {
         assert_eq!(log, ["subscribe", "rule installed", "read"]);
     }
 
-    /// Which backends a reading networkd answered replaces, as a table.
+    /// Which backends a reading networkd answered replaces, by what
+    /// [`networkd_manages`] says of it, as a table.
     ///
     /// **Falsification:** take over from `NetworkManager` on any answer and
-    /// the empty-reading row fails; require links from no source and the
-    /// last `None` row does.
+    /// the `No` and `NotYet` rows fail; require a managed link from no source
+    /// and the last two `None` rows do.
     #[test]
     fn the_takeover_rule() {
-        let some = [link("eth0")];
-        assert!(takes_over(LinkBackend::NetworkManager, &some));
-        assert!(!takes_over(LinkBackend::NetworkManager, &[]));
-        assert!(takes_over(LinkBackend::None, &some));
-        assert!(takes_over(LinkBackend::None, &[]));
-        assert!(!takes_over(LinkBackend::Networkd, &some));
+        assert!(takes_over(LinkBackend::NetworkManager, Manages::Yes));
+        assert!(!takes_over(LinkBackend::NetworkManager, Manages::No));
+        assert!(!takes_over(LinkBackend::NetworkManager, Manages::NotYet));
+        assert!(takes_over(LinkBackend::None, Manages::Yes));
+        assert!(takes_over(LinkBackend::None, Manages::No));
+        assert!(takes_over(LinkBackend::None, Manages::NotYet));
+        assert!(!takes_over(LinkBackend::Networkd, Manages::Yes));
     }
 }
 

@@ -326,6 +326,10 @@ struct Script {
     networks: Vec<(&'static str, &'static str)>,
     /// A `GetOrderedNetworks` the fake holds.
     hold: Option<Hold>,
+    /// The call, as `(member, path)`, on which the fake drops off the bus
+    /// without answering: iwd exiting with that call in flight, which the
+    /// bus answers `NoReply` (#1688).
+    leave_on: Option<(&'static str, &'static str)>,
 }
 
 /// The `nth` `GetOrderedNetworks` (from 1): the fake sends on `held`, then
@@ -414,6 +418,7 @@ async fn fake_iwd(address: &str, script: Script) -> (zbus::Connection, Arc<Mutex
             invalidated_after_first_read,
             networks,
             mut hold,
+            leave_on,
         } = script;
         let station = Mutex::new(station);
         let mut after_snapshot = Some(after_snapshot);
@@ -430,6 +435,10 @@ async fn fake_iwd(address: &str, script: Script) -> (zbus::Connection, Arc<Mutex
                 .lock()
                 .expect("calls")
                 .push(format!("{member} {at}"));
+            if leave_on == Some((member.as_str(), at.as_str())) {
+                let _ = task_conn.close().await;
+                return;
+            }
             match member.as_str() {
                 "GetManagedObjects" => {
                     let reply = managed_objects(&station.lock().expect("station"));
@@ -3097,5 +3106,208 @@ async fn w8_with_two_stations_a_rediscovery_keeps_the_published_one() {
     );
     watcher.task.abort();
     fake.abort();
+    println!("{CHILD_OK} {}", test_name(TEST));
+}
+
+// ── #1688: what the wait says, and NoReply in the network read ──────────────
+
+/// Wait until `done` holds, polling every 20 ms; `Err` if it never does.
+async fn eventually(done: impl Fn() -> bool) -> Result<(), ()> {
+    tokio::time::timeout(BUDGET, async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .map_err(|_| ())
+}
+
+/// The watcher's wait for iwd says which iwd it waits for (#1688), worded as
+/// `bluetooth`'s watcher words it. A shell started with iwd stopped waits
+/// for one "to start": its first discovery is refused and the next pass's
+/// wait finds no owner. Once that iwd has started, been picked up and
+/// stopped cleanly (its station removed, then its name released, the order
+/// #1551 saw from a real iwd), the pass after the removal finds no owner and
+/// waits for it "to return". Until #1688 both said "to start". The watcher
+/// runs under the capture's dispatcher (`WithSubscriber`), so its lines are
+/// captured on whichever worker thread polls it. Nothing starts iwd.
+///
+/// **Falsification:** never set `seen = Seen::Before` in `run_wifi_watcher`
+/// and the stop says "to start"; set it before the snapshot is answered (at
+/// the top of each pass) and the cold start's wait says "to return".
+#[tokio::test(flavor = "multi_thread")]
+async fn w11_the_wait_says_whether_iwd_is_to_start_or_to_return() {
+    use tracing::instrument::WithSubscriber;
+    const TEST: &str = "w11_the_wait_says_whether_iwd_is_to_start_or_to_return";
+    const TO_START: &str = "wifi: iwd is not running; waiting for it to start";
+    const TO_RETURN: &str = "wifi: waiting for iwd to return";
+    let Some(address) = in_child(TEST) else {
+        return run_in_activating_child(TEST).await;
+    };
+    let seen = monitor(&address).await;
+    let (captured, _guard) = hytte_config::test_support::capture();
+    let said = |line: &str| {
+        captured
+            .messages_at(tracing::Level::INFO)
+            .iter()
+            .filter(|m| m.as_str() == line)
+            .count()
+    };
+    let lines = || captured.messages_at(tracing::Level::INFO);
+    let station = Mutable::new(None);
+    let task = tokio::spawn(
+        run_wifi_watcher(
+            station.clone(),
+            Mutable::new(Vec::new()),
+            Mutable::new(None),
+            Mutable::new(None),
+            IwdPaths::default(),
+        )
+        .with_subscriber(tracing::Dispatch::new(captured.clone())),
+    );
+
+    // The cold start: the second pass's wait finds no owner.
+    wait_seen(&seen, "org.freedesktop.DBus NameHasOwner net.connman.iwd").await;
+    assert!(
+        eventually(|| said(TO_START) == 1).await.is_ok(),
+        "the cold start's wait did not say iwd is to start: {:?}",
+        lines()
+    );
+    assert_eq!(said(TO_RETURN), 0, "{:?}", lines());
+
+    // iwd starts and is picked up.
+    let (iwd, calls) = fake_iwd(
+        &address,
+        Script {
+            station: station_props("connected"),
+            ..Script::default()
+        },
+    )
+    .await;
+    if let Err(last) = wait_station(&station, |st| st.state == StationState::Connected).await {
+        panic!(
+            "the iwd that started was not picked up: {last:?}; it saw {:?}",
+            calls.lock().expect("calls")
+        );
+    }
+
+    // A clean stop: the station first, then the name.
+    iwd.emit_signal(
+        None::<zbus::names::BusName<'_>>,
+        "/",
+        "org.freedesktop.DBus.ObjectManager",
+        "InterfacesRemoved",
+        &(
+            OwnedObjectPath::try_from(STATION).expect("a path"),
+            vec!["net.connman.iwd.Station".to_owned()],
+        ),
+    )
+    .await
+    .expect("emit InterfacesRemoved");
+    assert!(
+        eventually(|| station.lock_ref().is_none()).await.is_ok(),
+        "the station's removal was not read"
+    );
+    iwd.release_name("net.connman.iwd")
+        .await
+        .expect("release net.connman.iwd");
+    assert!(
+        eventually(|| said(TO_RETURN) == 1).await.is_ok(),
+        "the wait after iwd stopped did not say it is to return: {:?}",
+        lines()
+    );
+    assert_eq!(
+        said(TO_START),
+        1,
+        "a stop was said as a cold start: {:?}",
+        lines()
+    );
+    assert_eq!(activations(), 0, "nothing was started on the way");
+
+    task.abort();
+    let answer = plain_managed_objects().await;
+    assert_eq!(
+        activations(),
+        1,
+        "the broker did not count a plain call's start ({:?})",
+        answer.err()
+    );
+    println!("{CHILD_OK} {}", test_name(TEST));
+}
+
+/// iwd dropping off the bus with one of the network read's calls in flight
+/// (#1688). The bus answers that call `NoReply`, not the no-owner answer the
+/// calls after it would get, so it is the one answer #1652's arm did not
+/// cover: on `GetOrderedNetworks` it emptied the list, and on the **last**
+/// network's `GetAll` (no call after it to meet the no-owner answer) it
+/// published the list without that row, both until iwd's `Lost` cleared the
+/// panel. Now the read keeps what was published, and still `warn!`s, since a
+/// `NoReply` can also be a bus's own reply timeout on an iwd that is there.
+/// The read runs on the test's thread, so the capture sees its lines.
+///
+/// **Falsification:** drop `read_networks`' `NoReply` arm for
+/// `GetOrderedNetworks` and the first round publishes an empty list; drop
+/// the per-network one and the second publishes the list without `work`;
+/// log either at `debug!` and its round has no warning.
+#[tokio::test(flavor = "multi_thread")]
+async fn w12_iwd_leaving_with_a_network_read_in_flight_keeps_the_list() {
+    const TEST: &str = "w12_iwd_leaving_with_a_network_read_in_flight_keeps_the_list";
+    const WORK_NET: &str = "/net/connman/iwd/0/4/776f726b_psk";
+    let Some(address) = in_child(TEST) else {
+        return run_in_activating_child(TEST).await;
+    };
+    for leave_on in [("GetOrderedNetworks", STATION), ("GetAll", WORK_NET)] {
+        let (_iwd, calls) = fake_iwd(
+            &address,
+            Script {
+                networks: vec![(HOME_NET, "home"), (WORK_NET, "work")],
+                leave_on: Some(leave_on),
+                ..Script::default()
+            },
+        )
+        .await;
+        let (station, networks) = published_before();
+        let before = published(&station, &networks);
+
+        let (captured, guard) = hytte_config::test_support::capture();
+        tokio::time::timeout(
+            BUDGET,
+            crate::wifi::client::refresh_networks(STATION, &station, &networks),
+        )
+        .await
+        .expect("the network read ended");
+        drop(guard);
+
+        let asked = calls.lock().expect("calls").clone();
+        let left_on = format!("{} {}", leave_on.0, leave_on.1);
+        assert_eq!(
+            asked.last(),
+            Some(&left_on),
+            "iwd was not read up to the call it left on: {asked:?}"
+        );
+        assert_eq!(
+            published(&station, &networks),
+            before,
+            "iwd left on {leave_on:?} and the read changed what was published"
+        );
+        let warnings = captured.warnings();
+        assert!(
+            warnings.len() == 1 && warnings[0].contains("got no reply"),
+            "iwd left on {leave_on:?}: the NoReply was not warned once: {warnings:?}"
+        );
+        assert_eq!(
+            activations(),
+            0,
+            "the read started iwd (left on {leave_on:?})"
+        );
+    }
+
+    let answer = plain_managed_objects().await;
+    assert_eq!(
+        activations(),
+        1,
+        "the broker did not count a plain call's start ({:?})",
+        answer.err()
+    );
     println!("{CHILD_OK} {}", test_name(TEST));
 }

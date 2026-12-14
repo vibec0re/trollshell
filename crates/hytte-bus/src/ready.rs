@@ -57,8 +57,8 @@ impl Ready {}
 #[cfg(test)]
 mod tests {
     use super::{READY_INTERFACE, READY_PATH, Ready};
-    use zbus::object_server::Interface as _;
     use zbus::ObjectPath;
+    use zbus::object_server::Interface as _;
 
     /// The macro's name and the published const are two spellings of one
     /// thing; if they drift, the docs name an interface that nothing serves.

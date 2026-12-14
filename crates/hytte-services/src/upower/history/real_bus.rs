@@ -38,8 +38,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
-use zbus::connection::Builder;
 use zbus::OwnedObjectPath;
+use zbus::connection::Builder;
 
 /// Upper bound on any one wait. A liveness guard, not a latency assertion:
 /// the same number as this crate's other broker tests.

@@ -297,9 +297,9 @@ impl SlowCounter {
 async fn change_during_initial_get_window_is_not_lost() {
     use std::borrow::Cow;
     use std::collections::HashMap;
+    use zbus::Variant;
     use zbus::names::InterfaceName;
     use zbus::object_server::SignalEmitter;
-    use zbus::Variant;
 
     const PATH: &str = "/mov/vibec0re/test/SlowCounter";
     const IFACE: &str = "mov.vibec0re.test.SlowCounter";

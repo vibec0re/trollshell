@@ -27,10 +27,10 @@ use std::collections::HashMap;
 use std::sync::mpsc as std_mpsc;
 use std::time::Duration;
 use tokio::sync::mpsc;
+use zbus::OwnedVariant;
 use zbus::connection::Builder;
 use zbus::message::{Message, Type};
 use zbus::names::{BusName, UniqueName};
-use zbus::OwnedVariant;
 
 // ── The race ──────────────────────────────────────────────────────────────────
 
@@ -634,13 +634,14 @@ async fn assert_ready_is_served(address: &str, unique: &str, kind: BusKind, when
         "GetAll",
         &("mov.vibec0re.hytte.Ready",),
     );
-    let properties: HashMap<String, OwnedVariant> = tokio::time::timeout(INTROSPECT_BUDGET, get_all)
-        .await
-        .expect("GetAll on the Ready placeholder got no reply")
-        .expect("GetAll on the Ready placeholder")
-        .body()
-        .deserialize()
-        .expect("GetAll returns a{sv}");
+    let properties: HashMap<String, OwnedVariant> =
+        tokio::time::timeout(INTROSPECT_BUDGET, get_all)
+            .await
+            .expect("GetAll on the Ready placeholder got no reply")
+            .expect("GetAll on the Ready placeholder")
+            .body()
+            .deserialize()
+            .expect("GetAll returns a{sv}");
     assert!(
         properties.is_empty(),
         "{kind:?} after {when}: mov.vibec0re.hytte.Ready has properties: {properties:?}"

@@ -974,7 +974,8 @@ mod system_tests {
     /// `0x1`, `ALLOW_INTERACTION`.
     fn nm_psk_request() -> (ConnectionDict, OwnedObjectPath, String, Vec<String>, u32) {
         let owned = |v: Variant<'static>| v.try_to_owned().expect("to OwnedVariant");
-        let wireless = HashMap::from([("ssid".to_owned(), owned(Variant::from(b"NM-net".to_vec())))]);
+        let wireless =
+            HashMap::from([("ssid".to_owned(), owned(Variant::from(b"NM-net".to_vec())))]);
         let security = HashMap::from([(
             "key-mgmt".to_owned(),
             owned(Variant::from("wpa-psk".to_owned())),
@@ -1007,7 +1008,11 @@ mod system_tests {
             // zbus 6 reports a reply whose name `fdo::Error` defines as
             // `Error::FDO`, every other name as a `MethodError` (#1469).
             Err(zbus::Error::FDO(fdo)) => {
-                assert_eq!(zbus::DBusError::name(&**fdo).as_str(), expected, "{method}: wrong error");
+                assert_eq!(
+                    zbus::DBusError::name(&**fdo).as_str(),
+                    expected,
+                    "{method}: wrong error"
+                );
             }
             Err(other) => panic!("{method}: expected MethodError {expected:?}, got {other:?}"),
             Ok(value) => panic!("{method}: expected MethodError {expected:?}, got Ok({value:?})"),

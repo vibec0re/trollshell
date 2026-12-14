@@ -1513,7 +1513,10 @@ mod system_tests {
         let to_owned = |v: Variant<'static>| v.try_to_owned().expect("to OwnedVariant");
         let mut connection: HashMap<String, OwnedVariant> = HashMap::new();
         connection.insert("id".to_string(), to_owned(Variant::from(id.to_string())));
-        connection.insert("type".to_string(), to_owned(Variant::from("vpn".to_string())));
+        connection.insert(
+            "type".to_string(),
+            to_owned(Variant::from("vpn".to_string())),
+        );
         let mut vpn: HashMap<String, OwnedVariant> = HashMap::new();
         vpn.insert(
             "service-type".to_string(),

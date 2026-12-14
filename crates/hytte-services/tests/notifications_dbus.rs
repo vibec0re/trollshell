@@ -66,8 +66,8 @@ use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use zbus::message::Type;
-use zbus::{DynamicType, OwnedVariant};
 use zbus::{Connection, MatchRule, Message, MessageStream};
+use zbus::{DynamicType, OwnedVariant};
 
 /// Upper bound on any single round trip, on owning the name, or on a signal
 /// arriving. A liveness guard, not a latency assertion: the same number and

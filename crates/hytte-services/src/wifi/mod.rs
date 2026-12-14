@@ -1567,12 +1567,13 @@ async fn do_network_call(path: &str, method: &str) -> Result<(), hytte_bus::BusE
 }
 
 async fn do_set_powered(adapter_path: &str, on: bool) -> Result<(), hytte_bus::BusError> {
-    let value = zbus::Variant::from(on)
-        .try_to_owned()
-        .map_err(|e| hytte_bus::BusError::Permanent {
-            reason: e.to_string(),
-            dbus_name: None,
-        })?;
+    let value =
+        zbus::Variant::from(on)
+            .try_to_owned()
+            .map_err(|e| hytte_bus::BusError::Permanent {
+                reason: e.to_string(),
+                dbus_name: None,
+            })?;
     hytte_bus::call(BusKind::System, "net.connman.iwd")
         .at_path(adapter_path.to_string())
         .iface("org.freedesktop.DBus.Properties")

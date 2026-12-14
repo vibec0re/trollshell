@@ -1991,11 +1991,11 @@ fn char_reference(s: &str) -> Option<(char, usize)> {
 mod tests {
     use super::{
         DEFAULT_TIMEOUT, HashMap, HashSet, HistoryEntry, LocalActionMap, MIN_RESUME, Mutable,
-        Notification, NotificationImage, NotificationsIface, OwnedVariant, RateLimitMap, TimerAction,
-        TimerEntry, TimerMap, TimerState, Urgency, apply_expiry, apply_pause, clear_local_actions,
-        clear_timer, closable, forget_replaced_local_actions, image_data_consistent,
-        mount_live_set, notify_id, parse_image, parse_urgency, rate_limit_check,
-        register_local_action, resolve_timeout, strip_markup, take_local_action,
+        Notification, NotificationImage, NotificationsIface, OwnedVariant, RateLimitMap,
+        TimerAction, TimerEntry, TimerMap, TimerState, Urgency, apply_expiry, apply_pause,
+        clear_local_actions, clear_timer, closable, forget_replaced_local_actions,
+        image_data_consistent, mount_live_set, notify_id, parse_image, parse_urgency,
+        rate_limit_check, register_local_action, resolve_timeout, strip_markup, take_local_action,
     };
     use std::cell::Cell;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};

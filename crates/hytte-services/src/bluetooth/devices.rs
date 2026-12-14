@@ -1609,9 +1609,9 @@ fn same_device(a: &Device, b: &Device) -> bool {
 }
 
 fn handle_adapter_props_changed(state: &State, adapter_path: &str, msg: &zbus::Message) {
-    let Ok((iface_name, changed, _)) = msg
-        .body()
-        .deserialize::<(String, HashMap<String, OwnedVariant>, Vec<String>)>()
+    let Ok((iface_name, changed, _)) =
+        msg.body()
+            .deserialize::<(String, HashMap<String, OwnedVariant>, Vec<String>)>()
     else {
         return;
     };
@@ -3212,8 +3212,9 @@ mod tests {
     /// empty `adapter_path`, which the loop never has, so it never ran.
     #[test]
     fn the_adapter_reannounced_at_its_own_path_resyncs() {
-        let ifaces =
-            |iface: &str| HashMap::from([(iface.to_owned(), HashMap::<String, OwnedVariant>::new())]);
+        let ifaces = |iface: &str| {
+            HashMap::from([(iface.to_owned(), HashMap::<String, OwnedVariant>::new())])
+        };
         let adapter = "/org/bluez/hci0";
 
         let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(RESYNC_WAKE_QUEUE);

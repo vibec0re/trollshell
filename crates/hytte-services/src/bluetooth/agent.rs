@@ -2233,8 +2233,8 @@ mod system_tests {
     use tokio::process::{Child, Command};
     use tokio::sync::Mutex as AsyncMutex;
     use zbus::Connection;
-    use zbus::connection::Builder;
     use zbus::OwnedObjectPath;
+    use zbus::connection::Builder;
 
     /// Upper bound on any one round trip. A liveness guard, not a latency
     /// assertion: the same number and the same reasoning as

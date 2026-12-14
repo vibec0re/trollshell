@@ -1587,8 +1587,7 @@ async fn read_icon_pixmap(bus_name: &str, object_path: &str) -> Option<(i32, i32
                 continue;
             };
             let bytes_val = fields.remove(0);
-            let Ok(bytes_arr) =
-                zbus::Array::try_from(OwnedVariant::try_from(bytes_val).ok()?)
+            let Ok(bytes_arr) = zbus::Array::try_from(OwnedVariant::try_from(bytes_val).ok()?)
             else {
                 continue;
             };

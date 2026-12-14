@@ -1482,10 +1482,7 @@ async fn nm_add_and_activate(device_path: &str, ap_path: &str) -> Result<(), hyt
 
 /// Parse a string into an owned D-Bus `ObjectPath`, mapping a bad path to a
 /// permanent [`hytte_bus::BusError`] (so callers `?`-propagate it).
-fn owned_object_path(
-    path: &str,
-    what: &str,
-) -> Result<zbus::OwnedObjectPath, hytte_bus::BusError> {
+fn owned_object_path(path: &str, what: &str) -> Result<zbus::OwnedObjectPath, hytte_bus::BusError> {
     Ok(zbus::ObjectPath::try_from(path)
         .map_err(|e| hytte_bus::BusError::Permanent {
             reason: format!("invalid {what}: {e}"),
@@ -1622,12 +1619,13 @@ pub(crate) async fn nm_forget(connection_path: &str) -> Result<(), hytte_bus::Bu
 ///
 /// Returns a [`hytte_bus::BusError`] if the D-Bus call fails.
 pub(crate) async fn nm_set_powered(on: bool) -> Result<(), hytte_bus::BusError> {
-    let value = zbus::Variant::from(on)
-        .try_to_owned()
-        .map_err(|e| hytte_bus::BusError::Permanent {
-            reason: e.to_string(),
-            dbus_name: None,
-        })?;
+    let value =
+        zbus::Variant::from(on)
+            .try_to_owned()
+            .map_err(|e| hytte_bus::BusError::Permanent {
+                reason: e.to_string(),
+                dbus_name: None,
+            })?;
     hytte_bus::call(BusKind::System, NM_NAME)
         .at_path(NM_PATH)
         .iface(PROPS_IFACE)

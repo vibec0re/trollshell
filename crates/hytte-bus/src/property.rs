@@ -4,8 +4,8 @@
 
 use crate::BusError;
 use crate::backoff::FailureStreak;
-use crate::error::reply_error;
 use crate::connection::SharedConnection;
+use crate::error::reply_error;
 use crate::handle::HandleTracker;
 use futures_signals::signal::{Mutable, Signal, SignalExt as _};
 use futures_util::StreamExt;

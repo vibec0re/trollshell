@@ -428,7 +428,7 @@
 //! left outstanding the task stands down, so a session whose keys all
 //! resolved at launch polls exactly zero times.
 //!
-//! **Polling is a choice, not a constraint.** oo7 0.5.0 surfaces no unlock
+//! **Polling is a choice, not a constraint.** oo7 0.7.3 surfaces no unlock
 //! signal, but the underlying `org.freedesktop.Secret.Collection` does carry a
 //! `Locked` property, so a `PropertiesChanged` subscription through `hytte-bus`
 //! is buildable. It was not built here because it would mean a second, hand-rolled

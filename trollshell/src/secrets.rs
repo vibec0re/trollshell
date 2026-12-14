@@ -30,8 +30,8 @@
 //! environment; they are **never logged** (only the slot name is), never
 //! returned by the list accessor, and reads fail *closed* — an unreadable or
 //! absent key resolves to "no key" (the plugin runs keyless, its own fallback
-//! applies) rather than surfacing anything. Every op is time-bounded so a locked
-//! or wedged keyring can't hang shell startup.
+//! applies) rather than surfacing anything. Every op is bounded by
+//! [`OP_TIMEOUT`], so a locked or wedged keyring can't hang shell startup.
 
 use std::collections::BTreeSet;
 use std::collections::HashMap;
@@ -49,6 +49,11 @@ const TYPE_ATTR: &str = "ai-api-key";
 /// Upper bound on any single keyring operation. Secret Service calls can block
 /// on an unlock prompt or a wedged daemon; a bound keeps that from stalling a
 /// plugin launch (a read that times out resolves to "no key", see [`get`]).
+///
+/// oo7 also gives the session-bus connection it opens a 30 s per-method-call
+/// timeout (`oo7-0.7.3/src/dbus/service.rs:51-57`). This bound is shorter, so
+/// it is the one that fires. It is also the only bound on waiting for a
+/// prompt's `Completed` signal, which is a signal and not a method reply.
 const OP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The attributes shared by every trollshell AI-key item — the search key for
@@ -91,23 +96,38 @@ pub fn is_valid_slot(slot: &str) -> bool {
 /// Open the default keyring collection **without unlocking it**.
 ///
 /// `Keyring::new()` only resolves the Secret Service and its default collection
-/// (`oo7-0.5.0/src/keyring.rs`'s `new_inner`: `Service::new` →
+/// (`oo7-0.7.3/src/keyring.rs:56-75` → `host` at `:172-179`: `Service::new` →
 /// `default_collection`); on any system that has ever had its login keyring
-/// unlocked once, this raises no prompt and touches no secret.
+/// unlocked once, this raises no prompt and touches no secret. `new` takes
+/// oo7's file backend instead only under flatpak or snap
+/// (`ashpd::is_sandboxed`, `ashpd-0.14.3/src/lib.rs:71-78`), which the shell
+/// never runs in, so this is the same D-Bus Secret Service [`probe`] reads.
 ///
 /// **One narrow exception (#879):** `default_collection`'s
-/// `with_alias_or_create` (`oo7-0.5.0/src/dbus/service.rs:128-139`) falls
+/// `with_alias_or_create` (`oo7-0.7.3/src/dbus/service.rs:149-176`) falls
 /// through to `create_collection` — which *does* carry a prompt path
-/// (`Prompt::new` → `receive_completed` → `Prompt.Prompt("")`) — when
-/// `ReadAlias("default")` finds no default collection at all (no login
-/// keyring was ever created, or it was deleted). That's an acceptable trade
-/// for [`keyring`]'s callers: a human is already waiting on the control-center
-/// AI Keys tab or a plugin launch, so a one-time "create a keyring?" prompt is
-/// in the same spirit as the unlock prompt [`keyring`] already allows. It is
-/// **not** acceptable for [`probe`], which polls every 30s with nobody
-/// watching — see [`default_collection_no_create`], which it uses instead.
+/// (`src/dbus/api/service.rs:115-138`: `Prompt::new` → `receive_completed` →
+/// `Prompt.Prompt("")`) — when `ReadAlias("default")` finds no default
+/// collection at all (no login keyring was ever created, or it was deleted).
+/// That's an acceptable trade for [`keyring`]'s callers: a human is already
+/// waiting on the control-center AI Keys tab or a plugin launch, so a one-time
+/// "create a keyring?" prompt is in the same spirit as the unlock prompt
+/// [`keyring`] already allows. It is **not** acceptable for [`probe`], which
+/// polls every 30s with nobody watching — see [`default_collection_no_create`],
+/// which it uses instead.
 async fn keyring_no_prompt() -> anyhow::Result<Keyring> {
-    tokio::time::timeout(OP_TIMEOUT, Keyring::new())
+    // Boxed **and type-erased** because oo7 0.7.3's constructor future (`new` →
+    // `host` → `Service::new` → zbus 6's connection builder) nests deep enough
+    // that `control.rs`'s `start_plugin`, which reaches it through the
+    // launcher's `resolve_secret_env` → `get`, overflowed rustc's query depth
+    // limit ("queries overflow the depth limit!" computing that future's
+    // layout). A plain `Box::pin` ends the layout chain but not the `Send`
+    // proof, which still walked all of oo7/ashpd/zbus 6 and sat 9 levels under
+    // the default `recursion_limit` (#1678 review). The `dyn Future + Send`
+    // ends both, at the same one allocation per open.
+    let open: std::pin::Pin<Box<dyn Future<Output = oo7::Result<Keyring>> + Send>> =
+        Box::pin(Keyring::new());
+    tokio::time::timeout(OP_TIMEOUT, open)
         .await
         .context("opening the secret service timed out")?
         .context("opening the secret service")
@@ -116,6 +136,9 @@ async fn keyring_no_prompt() -> anyhow::Result<Keyring> {
 /// Open + unlock the default keyring collection. `unlock` is a no-op when the
 /// collection is already unlocked (gnome-keyring auto-unlocks at login via PAM,
 /// the normal case); it can prompt when locked, which [`OP_TIMEOUT`] bounds.
+/// oo7 sends `Unlock` and runs a prompt only when the service hands one back
+/// (`oo7-0.7.3/src/keyring.rs:192-194` → `src/dbus/collection.rs:172-181` →
+/// `src/dbus/api/service.rs:160-180`).
 ///
 /// **Only for paths a human is waiting on** — the control-center's AI Keys tab
 /// and a plugin launch. A prompt raised here is one somebody just asked for, and
@@ -206,22 +229,26 @@ pub enum SecretProbe {
 /// # Why this cannot go through [`get`]
 ///
 /// [`get`] → [`read`] → [`keyring`] calls `unlock()`, which on a locked
-/// collection walks oo7's `Service::unlock` → `Prompt.Prompt("")` and **raises
-/// the interactive gcr password dialog**. [`OP_TIMEOUT`] then drops that future
-/// without calling `dismiss()`, abandoning the prompt. The launcher's watcher
-/// polls this every 30s precisely *because* the ring is locked, so routing it
-/// through `get` would put an abandoned password dialog on the user's screen
-/// twice a minute for the life of the session — turning the feature into the
-/// worst bug in this PR.
+/// collection walks oo7's `Service::unlock` → `Prompt.Prompt("")`
+/// (`oo7-0.7.3/src/dbus/api/service.rs:160-180` → `src/dbus/api/prompt.rs:56-99`)
+/// and **raises the interactive gcr password dialog**. [`OP_TIMEOUT`] then
+/// drops that future without calling `dismiss()`, abandoning the prompt: oo7
+/// never calls its `Prompt::dismiss` itself, and `Prompt` has no `Drop` that
+/// would. The launcher's watcher polls this every 30s precisely *because* the
+/// ring is locked, so routing it through `get` would put an abandoned password
+/// dialog on the user's screen twice a minute for the life of the session —
+/// turning the feature into the worst bug in this PR.
 ///
 /// So the probe opens the collection with [`default_collection_no_create`] —
 /// **not** [`keyring_no_prompt`], which can itself fall through to a
 /// collection-creating prompt when no default collection alias exists yet
 /// (#879; see that function's docs) — and asks three prompt-free questions
 /// instead: `SearchItems` (a collection method that works on a locked
-/// collection and does not unlock — `oo7-0.5.0`'s
-/// `dbus::Collection::search_items`), the item's `Locked` **property**, and
-/// only then `GetSecret`, which is reached only once `Locked` is false.
+/// collection and does not unlock — `oo7-0.7.3/src/dbus/collection.rs:121-131`
+/// → `src/dbus/api/collection.rs:144-153`), the item's `Locked` **property**
+/// (`src/dbus/api/item.rs:66-71`, a `Properties.Get` on every call since
+/// `Locked` is one of the item proxy's uncached properties, `:40`), and only
+/// then `GetSecret`, which is reached only once `Locked` is false.
 ///
 /// One deliberate imprecision: a Secret Service implementation that hides items
 /// under a locked collection would make this answer [`SecretProbe::Absent`]
@@ -245,14 +272,22 @@ pub async fn probe(slot: &str) -> SecretProbe {
 /// callers should keep going through [`Keyring::new`] instead. Where
 /// `Keyring::new` resolves the default collection via
 /// `Service::default_collection` → `with_alias_or_create`
-/// (`oo7-0.5.0/src/dbus/service.rs:128-139`), which falls through to
+/// (`oo7-0.7.3/src/dbus/service.rs:149-176`), which falls through to
 /// `create_collection` — a prompt path — when no `"default"` alias exists at
 /// all, this goes one level down to [`oo7::dbus::Service::new`] +
 /// [`oo7::dbus::Service::with_alias`], which only *reads* the alias via
-/// `ReadAlias` and never creates. `Ok(None)` — no default collection exists —
-/// is handled by [`probe_inner`] exactly like a locked one: keep waiting, no
-/// create, no prompt (#879).
-async fn default_collection_no_create() -> anyhow::Result<Option<oo7::dbus::Collection<'static>>> {
+/// `ReadAlias` and never creates (`src/dbus/service.rs:181-187` →
+/// `src/dbus/api/service.rs:234-249`). `Ok(None)` — no default collection
+/// exists — is handled by [`probe_inner`] exactly like a locked one: keep
+/// waiting, no create, no prompt (#879).
+///
+/// When the alias is absent or unreadable, the `Service` dropped on the way
+/// out is the last holder of its Secret Service session, and oo7's `Drop` for
+/// it (`src/dbus/service.rs:265-286`) `tokio::spawn`s a `Session.Close`. That
+/// is one more D-Bus call and no prompt. It needs a tokio runtime at drop
+/// time, which every caller here already has, since `tokio::time::timeout`
+/// needs one too.
+async fn default_collection_no_create() -> anyhow::Result<Option<oo7::dbus::Collection>> {
     let service = tokio::time::timeout(OP_TIMEOUT, oo7::dbus::Service::new())
         .await
         .context("opening the secret service timed out")?
@@ -346,8 +381,11 @@ pub async fn list() -> anyhow::Result<Vec<String>> {
     let mut slots = BTreeSet::new();
     for item in items {
         // An item whose attributes we can't read is skipped rather than failing
-        // the whole list — one broken item shouldn't hide the rest.
-        if let Ok(attrs) = item.attributes().await
+        // the whole list — one broken item shouldn't hide the rest. A read that
+        // runs out [`OP_TIMEOUT`] is skipped the same way: under oo7 0.7.3 it
+        // is a `GetAll` plus a live `Get`, each of which oo7 alone would let
+        // run 30 s (#1678 review).
+        if let Ok(Ok(attrs)) = tokio::time::timeout(OP_TIMEOUT, item.attributes()).await
             && let Some(slot) = attrs.get("slot")
         {
             slots.insert(slot.clone());

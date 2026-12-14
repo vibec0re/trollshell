@@ -40,7 +40,7 @@ license = "MPL-2.0"
 repository = "https://git.hannig.cc/choom/trollshell"
 # Every member inherits this via `rust-version.workspace = true` (#453) — kept
 # next to `edition.workspace = true`. Not independently CI-gated (the
-# devShell/crane toolchain floats on nixpkgs' current rustc, ~1.95); this is a
+# devShell/crane toolchain floats on nixpkgs' current rustc, ~1.99); this is a
 # floor declaration, not a pinned-toolchain guarantee.
 #
 # #453 found the previously-declared "1.85" was fictional in the other
@@ -64,7 +64,13 @@ repository = "https://git.hannig.cc/choom/trollshell"
 # generated, and this lockfile is pinned. So a 1.91 toolchain cannot build this
 # workspace at all, and leaving the declaration at 1.91 would have made it
 # provably false rather than merely stale.
-rust-version = "1.92"
+#
+# **1.95 since #1469 step A**, enforced the same way: `oo7` 0.7.3 (like every
+# 0.7.x, the line that moved to zbus 6) declares `rust-version = "1.95"` (and
+# `cargo update` reports it as "requires Rust 1.95"), so a 1.92-1.94 toolchain
+# cannot build the shell any more and 1.92 would have become the provably
+# false declaration #1130 refused to leave behind.
+rust-version = "1.95"
 
 # hytte-ecal and hytte-gl hand-mirror this table (crates/hytte-ecal/Cargo.toml,
 # crates/hytte-gl/Cargo.toml) instead of `[lints] workspace = true`, because
@@ -211,9 +217,13 @@ nix = { version = "0.29", default-features = false, features = ["fs"] }
 # used only by the `trollshell` binary's `secrets.rs`. Pure-Rust (RustCrypto via
 # `native_crypto`, no native `libsecret` link → no nix buildInputs change) and
 # tokio-async, so it drops onto the shell's runtime alongside the launcher /
-# control handlers. `default-features = false` drops the `async-std` default so
-# no second runtime is pulled; it speaks zbus 5.x, unifying with the workspace's.
-oo7 = { version = "0.5", default-features = false, features = [
+# control handlers. 0.7.3's defaults are exactly the two features named here;
+# `default-features = false` keeps a later default (its other runtime is
+# `async-std`) from arriving with a bump. Since 0.7.3 it speaks zbus 6, through
+# `ashpd` 0.14, so it does NOT unify with the workspace's zbus 5: the tree
+# carries both majors until step B of #1469 moves our crates to zbus 6 as well.
+# 0.7.3 is also what sets the `rust-version` floor above (1.95).
+oo7 = { version = "0.7.3", default-features = false, features = [
   "tokio",
   "native_crypto",
 ] }

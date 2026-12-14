@@ -1365,7 +1365,11 @@ pub fn link_source() -> impl Signal<Item = LinkSource> {
 struct DescribeLink {
     addresses: Vec<DescribeAddress>,
     route_data: Vec<DescribeRoute>,
-    /// `AdministrativeState` (#1688): empty when the key is missing.
+    /// `AdministrativeState` (#1688): empty when the key is missing. systemd
+    /// 249 named the same `link_state_to_string` value `SetupState`
+    /// (`src/network/networkd-json.c` at v249); v250 renamed it, so an
+    /// Ubuntu 22.04 networkd would otherwise read as managing nothing.
+    #[serde(alias = "SetupState")]
     administrative_state: String,
 }
 
@@ -1642,6 +1646,24 @@ mod tests {
         );
         assert_eq!(parsed.gateway_v6, None);
         assert_eq!(parsed.routes.len(), 2);
+        assert_eq!(parsed.administrative, AdministrativeState::Configured);
+    }
+
+    /// systemd 249 (Ubuntu 22.04) spells the key `SetupState`; the values are
+    /// the same `link_state_to_string` names.
+    ///
+    /// **Falsification:** drop the `alias = "SetupState"` on
+    /// `DescribeLink::administrative_state` and this reads `Unknown`.
+    #[test]
+    fn parses_systemd_249s_setup_state() {
+        let json = r#"{
+            "Index": 2,
+            "Name": "enp0s1",
+            "SetupState": "configured",
+            "OperationalState": "routable",
+            "Addresses": []
+        }"#;
+        let parsed = parse_describe(json).expect("parse");
         assert_eq!(parsed.administrative, AdministrativeState::Configured);
     }
 

@@ -82,7 +82,7 @@ impl BusError {
     /// equivalent is `zbus::Error::FDO(Box<fdo::Error::Disconnected>)`.
     ///
     /// An error **reply** to a method call this crate made itself does not
-    /// come here as zbus hands it over: [`reply_error`] re-tags it first,
+    /// come here as zbus hands it over: `reply_error` re-tags it first,
     /// which is what keeps its `dbus_name` (see there, #1469).
     #[must_use]
     pub fn from_zbus(err: zbus::Error) -> Self {
@@ -98,7 +98,7 @@ impl BusError {
                 reason: msg.clone().unwrap_or_else(|| name.to_string()),
                 dbus_name: Some(name.to_string()),
             },
-            // An error reply [`reply_error`] re-tagged, or any other D-Bus
+            // An error reply `reply_error` re-tagged, or any other D-Bus
             // error zbus carries by name: the shape a `MethodError` maps to.
             zbus::Error::DBus(dbus_err) => {
                 let name = dbus_err.name().to_string();
@@ -168,9 +168,16 @@ pub(crate) fn is_transient_zbus_error(err: &zbus::Error) -> bool {
 
 /// Re-tag the error a **method call** this crate sent came back with, so it
 /// maps as zbus 5 mapped it (#1469). Apply it to the outcome of
-/// `Connection::call_method` / `Proxy::call` / `Proxy::call_with_flags`, and
-/// to nothing else: `call()`, [`BusProxy::call`](crate::BusProxy::call) and
-/// [`CallerCheck`](crate::CallerCheck)'s `GetNameOwner`.
+/// `Connection::call_method` / `Proxy::call` / `Proxy::call_with_flags`:
+/// `call()`, [`BusProxy::call`](crate::BusProxy::call) and
+/// [`CallerCheck`](crate::CallerCheck)'s `GetNameOwner`; and to every
+/// subscription, whose `AddMatch` zbus sends through `call_method` too
+/// (`connection/mod.rs:1380-1388`): `signals()`, `property()`'s
+/// `PropertiesChanged`, and the `NameOwnerChanged` streams of `BusProxy` and
+/// `own_name`. Not to anything that answers through an `fdo::Result`
+/// (`property()`'s `Get`, `own_name`'s `RequestName`): zbus 5 turned an
+/// `fdo`-named reply into `Error::FDO` there as well, so its shape is
+/// unchanged and re-tagging it would change it.
 ///
 /// zbus 5 reported every error reply to such a call as
 /// `Error::MethodError(name, detail, reply)`, which [`BusError::from_zbus`]
@@ -408,10 +415,11 @@ mod tests {
     }
 
     /// Off the method-call paths an `FDO` keeps the shape it always had:
-    /// `property()` and `signals()` get theirs through `fdo::Result` APIs
-    /// (`PropertiesProxy::get`, `AddMatch`), which zbus 5 turned into
-    /// `Error::FDO` as well, with no `dbus_name` and `name: detail` as the
-    /// reason. `reply_error` is not applied there, so that does not change.
+    /// `property()`'s `Get` and `own_name`'s `RequestName` get theirs through
+    /// `fdo::Result` APIs (`PropertiesProxy::get`, `DBusProxy`), which zbus 5
+    /// turned into `Error::FDO` as well, with no `dbus_name` and `name: detail`
+    /// as the reason. `reply_error` is not applied there, so that does not
+    /// change.
     #[test]
     fn an_fdo_error_off_the_call_paths_keeps_its_shape() {
         match BusError::from_zbus(reply("org.freedesktop.DBus.Error.ServiceUnknown", "gone")) {

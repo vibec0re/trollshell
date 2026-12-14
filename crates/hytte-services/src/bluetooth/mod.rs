@@ -347,15 +347,13 @@ impl Service for BluetoothService {
             let path_store = path_store.clone();
             async move {
                 let mut backoff = retry::ReconnectBackoff::new();
-                // The shell's first watch sends its snapshot plain, which
-                // starts a bluetoothd that is not running, as it always has.
-                // Every later one follows a `wait_for_bluez` that saw an
-                // owner, and asks without starting one (#1651 review).
-                let mut snapshot = devices::Snapshot::MayStart;
+                // No watch's snapshot starts bluetoothd, the first one
+                // included (#1652): with nothing owning `org.bluez` it ends
+                // `DaemonExited`, and the wait below picks bluetoothd up
+                // once it starts.
                 loop {
                     let started = std::time::Instant::now();
-                    let outcome =
-                        listen(&adapter_mutable, &devices_mutable, &path_store, snapshot).await;
+                    let outcome = listen(&adapter_mutable, &devices_mutable, &path_store).await;
                     let delay = backoff.delay_after_run(started.elapsed());
                     match outcome {
                         Ok(ListenEnd::StreamClosed) => {
@@ -388,8 +386,11 @@ impl Service for BluetoothService {
                     // call starts fresh.
                     set_adapter_path_local("").await;
                     // Back off, then reconnect only to a bluetoothd that is
-                    // running. The next listen() calls org.bluez, and a plain
-                    // call would D-Bus-activate a stopped one. This applies
+                    // running. The next listen() calls org.bluez: sent
+                    // `no_auto_start()` it starts nothing (#1652), but with
+                    // bluetoothd stopped it would only end again, so the
+                    // wait is what keeps that from becoming a poll, and what
+                    // picks up a bluetoothd that starts later. This applies
                     // to every exit, not only `DaemonExited`: a dying
                     // bluetoothd can remove its adapter just before it lets
                     // go of the name. The backoff comes first, so the owner
@@ -397,7 +398,6 @@ impl Service for BluetoothService {
                     // snapshot goes out (#1651 review); with bluetoothd up,
                     // that wait is one round trip to the bus.
                     wait_for_bluez(delay).await;
-                    snapshot = devices::Snapshot::NoAutoStart;
                 }
             }
         });

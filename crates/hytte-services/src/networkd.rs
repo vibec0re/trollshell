@@ -256,6 +256,15 @@ async fn probe_link_backend() -> LinkBackend {
     // the network1 name isn't on the bus; an Ok-but-empty result means networkd
     // is running but not managing anything (e.g. NM-managed box where networkd
     // is installed-but-idle). Either way, prefer NM if it can fill the list.
+    //
+    // The read is sent `no_auto_start()` (#1652), so a networkd that is
+    // enabled but stopped answers `NameHasNoOwner` here rather than being
+    // started by the probe: an error like any other, so it takes the same
+    // `Err` arm a networkd that is not enabled always took. With no
+    // NetworkManager either, the verdict is then `LinkBackend::None`, as for
+    // a networkd that is not enabled, and the probe is not made again: a
+    // networkd started after the shell is picked up on the shell's next
+    // start, not before.
     let networkd_has_links = match read_networkd_links().await {
         Ok(links) if !links.is_empty() => return LinkBackend::Networkd,
         Ok(_) => {
@@ -589,18 +598,18 @@ async fn listen(
     // Discard the immediate first tick (we already polled above).
     interval.tick().await;
 
+    // networkd not running is said once, not every 5 s (#1652).
+    let mut not_running = retry::FailureLatch::new();
     loop {
         tokio::select! {
             _ = events.next() => {
                 tracing::debug!("networkd StateChanged; refreshing links");
-                if let Err(e) = refresh(links_out, primary_out, source_out).await {
-                    tracing::warn!(error = ?e, "networkd refresh after StateChanged failed");
-                }
+                let outcome = refresh(links_out, primary_out, source_out).await;
+                log_refresh(&outcome, &mut not_running, "networkd refresh after StateChanged failed");
             }
             _ = interval.tick() => {
-                if let Err(e) = refresh(links_out, primary_out, source_out).await {
-                    tracing::warn!(error = ?e, "networkd periodic refresh failed");
-                }
+                let outcome = refresh(links_out, primary_out, source_out).await;
+                log_refresh(&outcome, &mut not_running, "networkd periodic refresh failed");
             }
         }
     }
@@ -644,6 +653,24 @@ async fn refresh(
 /// Returns an error when the `org.freedesktop.network1` name is not on the bus
 /// (e.g. networkd isn't running) — callers use that to fall back to the
 /// `NetworkManager` source. There is no `/sys` fallback (rejected on #80/#91).
+///
+/// Every call is sent with `no_auto_start()` (#1652). The shell reads the
+/// links on its own: the backend probe at start-up, the seed, every
+/// `StateChanged` and the 5 s poll. networkd ships a D-Bus activation file
+/// (`org.freedesktop.network1` → `dbus-org.freedesktop.network1.service`,
+/// the unit alias `NixOS` installs when networkd is enabled), so a plain call
+/// to the name with no owner started a networkd the user had stopped, and the
+/// 5 s poll did so within 5 s. With the flag the bus answers
+/// `NameHasNoOwner` ([`is_no_owner`]) instead: an error, as a networkd that
+/// is not installed or not enabled always answered (`ServiceUnknown`, or the
+/// failed activation's error), so the probe falls back to `NetworkManager`
+/// on it the same way, and [`refresh`] keeps the links and retracts the
+/// source.
+///
+/// That answer to a `Describe` or an `OperationalState` read is an error
+/// for the whole read, not a link without addresses or state: networkd left
+/// after answering `ListLinks`, and a list of every link address-less and
+/// `Missing` is not what it had.
 async fn read_networkd_links() -> Result<Vec<Link>> {
     // ListLinks returns array of (idx: i32, name: String, path: ObjectPath).
     let list: Vec<(i32, String, zbus::zvariant::OwnedObjectPath)> =
@@ -651,6 +678,7 @@ async fn read_networkd_links() -> Result<Vec<Link>> {
             .at_path(MANAGER_PATH)
             .iface(MANAGER_IFACE)
             .method("ListLinks")
+            .no_auto_start()
             .args(())
             .send()
             .await
@@ -660,28 +688,38 @@ async fn read_networkd_links() -> Result<Vec<Link>> {
     for (idx, name, path) in list {
         let path_str = path.as_str().to_string();
 
-        let describe_json: String = call(BusKind::System, NETWORKD_NAME)
+        let describe_json: String = match call(BusKind::System, NETWORKD_NAME)
             .at_path(path_str.clone())
             .iface(LINK_IFACE)
             .method("Describe")
+            .no_auto_start()
             .args(())
-            .send()
+            .send::<String>()
             .await
-            .inspect_err(|e| tracing::warn!(error = ?e, link = %name, "networkd Describe failed; treating link as address-less"))
-            .unwrap_or_default();
+        {
+            Ok(json) => json,
+            Err(e) if is_no_owner(&e) => return Err(e).context("Describe"),
+            Err(e) => {
+                tracing::warn!(error = ?e, link = %name, "networkd Describe failed; treating link as address-less");
+                String::new()
+            }
+        };
 
         // OperationalState is also in the Describe JSON, but older networkd
         // only exposes it as a property.  Read it directly so we always have it.
-        let op_prop: String = call(BusKind::System, NETWORKD_NAME)
+        let op_prop: String = match call(BusKind::System, NETWORKD_NAME)
             .at_path(path_str.clone())
             .iface("org.freedesktop.DBus.Properties")
             .method("Get")
+            .no_auto_start()
             .args((LINK_IFACE, "OperationalState"))
             .send::<zbus::zvariant::OwnedValue>()
             .await
-            .ok()
-            .and_then(|v| String::try_from(v).ok())
-            .unwrap_or_default();
+        {
+            Ok(v) => String::try_from(v).unwrap_or_default(),
+            Err(e) if is_no_owner(&e) => return Err(e).context("Get OperationalState"),
+            Err(_) => String::new(),
+        };
 
         // The `Describe` method returns a JSON blob; parse addresses & routes.
         let parsed = parse_describe(&describe_json)
@@ -699,6 +737,61 @@ async fn read_networkd_links() -> Result<Vec<Link>> {
         });
     }
     Ok(out)
+}
+
+/// Is this the bus's answer that nothing owns networkd's name, to a call sent
+/// `no_auto_start()` (#1652)? `NameHasNoOwner` is what `dbus-daemon` and
+/// `dbus-broker` both answer; `ServiceUnknown` is accepted as the same answer
+/// from a bus that words it so, as `bluetooth`'s and `wifi`'s readers do.
+/// Either is the bus's own and says nothing about a link.
+fn is_no_owner(e: &hytte_bus::BusError) -> bool {
+    matches!(
+        e,
+        hytte_bus::BusError::Permanent { dbus_name: Some(name), .. }
+            if matches!(
+                name.as_str(),
+                "org.freedesktop.DBus.Error.NameHasNoOwner"
+                    | "org.freedesktop.DBus.Error.ServiceUnknown"
+            )
+    )
+}
+
+/// Did [`read_networkd_links`] fail because networkd is not running
+/// ([`is_no_owner`], under whichever call's context)?
+fn networkd_not_running(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<hytte_bus::BusError>()
+        .is_some_and(is_no_owner)
+}
+
+/// Say what one of [`listen`]'s refreshes is worth saying.
+///
+/// networkd not running ([`networkd_not_running`]) is said once at `info!`,
+/// then at `debug!` for as long as it lasts, and its end once at `info!`
+/// ([`retry::FailureLatch`]). Since #1652 the reads no longer start a
+/// networkd that was stopped, so with one stopped every refresh fails that
+/// way, and as a `warn!` each it was one line every 5 s. Any other failure is
+/// a `warn!` each time, as before.
+fn log_refresh(outcome: &Result<()>, not_running: &mut retry::FailureLatch, failed: &str) {
+    match outcome {
+        Ok(()) => {
+            if matches!(not_running.record(true), retry::Report::Recovered) {
+                tracing::info!("networkd answers again; the link list is live");
+            }
+        }
+        Err(e) if networkd_not_running(e) => {
+            if matches!(not_running.record(false), retry::Report::Opened) {
+                tracing::info!(
+                    error = ?e,
+                    "networkd is not running (stopped?): keeping the last link list, marked as \
+                     unanswered, and reading it every 5 s without starting networkd; this line \
+                     does not repeat while networkd stays down"
+                );
+            } else {
+                tracing::debug!(error = ?e, "networkd still not running");
+            }
+        }
+        Err(e) => tracing::warn!(error = ?e, "{failed}"),
+    }
 }
 
 #[must_use]
@@ -1062,4 +1155,60 @@ mod tests {
             Some(std::net::Ipv4Addr::new(192, 168, 0, 1))
         );
     }
+
+    // --- networkd not running (#1652) ---
+
+    fn refused(name: &str) -> hytte_bus::BusError {
+        hytte_bus::BusError::Permanent {
+            reason: name.rsplit('.').next().unwrap_or(name).to_owned(),
+            dbus_name: Some(name.to_owned()),
+        }
+    }
+
+    /// The bus's no-owner answer is recognised through the context each of
+    /// `read_networkd_links`' three calls wraps it in, and nothing else is
+    /// read as networkd not running: not a networkd that answered with an
+    /// error of its own, not the failed activation's error a plain call got,
+    /// and not the right name in a `reason` alone.
+    ///
+    /// **Falsification:** match the name in the error's text instead
+    /// (`e.to_string().contains("NameHasNoOwner")`, which shows only the
+    /// context) and the wrapped answers are not recognised; let `is_no_owner`
+    /// accept any `Permanent` and the other errors are.
+    #[test]
+    fn only_the_buses_no_owner_answer_reads_as_networkd_not_running() {
+        for name in [
+            "org.freedesktop.DBus.Error.NameHasNoOwner",
+            "org.freedesktop.DBus.Error.ServiceUnknown",
+        ] {
+            for call in ["ListLinks", "Describe", "Get OperationalState"] {
+                let e = Err::<(), _>(refused(name)).context(call).unwrap_err();
+                assert!(networkd_not_running(&e), "{call}: {name}");
+            }
+        }
+        for name in [
+            "org.freedesktop.DBus.Error.AccessDenied",
+            "org.freedesktop.DBus.Error.Spawn.ChildExited",
+            "org.freedesktop.systemd1.NoSuchUnit",
+            "org.freedesktop.DBus.Error.UnknownObject",
+        ] {
+            let e = Err::<(), _>(refused(name))
+                .context("ListLinks")
+                .unwrap_err();
+            assert!(!networkd_not_running(&e), "{name}");
+        }
+        let in_reason_only = anyhow::Error::new(hytte_bus::BusError::Permanent {
+            reason: "org.freedesktop.DBus.Error.NameHasNoOwner".to_owned(),
+            dbus_name: None,
+        });
+        assert!(!networkd_not_running(&in_reason_only));
+        assert!(!networkd_not_running(&anyhow::anyhow!("ListLinks")));
+    }
 }
+
+// The production reads, through the process-global system connection, against
+// a real `dbus-daemon` that counts its `org.freedesktop.network1` activations
+// and a scripted networkd, in a re-exec'd child (#1652). A child module, not a
+// file under `tests/`, because the reads are private.
+#[cfg(all(test, feature = "system-tests"))]
+mod real_bus;

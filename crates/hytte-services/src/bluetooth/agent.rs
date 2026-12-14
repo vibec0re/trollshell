@@ -21,6 +21,7 @@
 use super::shared_state;
 use super::trust::{self, DeviceBus, Pairings};
 use super::types::{AgentReply, PairPrompt, PromptKind};
+use crate::handshake::Handshake;
 use crate::retry;
 use futures_signals::signal::Mutable;
 use futures_util::{Stream, StreamExt};
@@ -692,15 +693,22 @@ fn clear_banner_if(banner: &Mutable<Option<PairPrompt>>, id: u64) {
 /// ([`register_until_accepted`]), and register again on every [`AgentWake`]:
 /// bluetoothd gaining a new owner, or a hole in the owner stream.
 ///
+/// Every registration is sent `no_auto_start()` ([`register_agent_once`],
+/// #1652), the start-up one included, so none of them starts a bluetoothd
+/// that is not running. The registration that meets no owner ends, and
+/// bluetoothd's own `NameOwnerChanged` registers once it starts.
+///
 /// The `ownership` handle is passed in (created in `Service::start` and also
 /// stored in `BluetoothHandles`) to keep the interface alive for the duration
 /// of this task.
 pub(super) async fn run_agent(_ownership: hytte_bus::OwnNameSignal) {
     // The receiver is taken before the start-up registration, so an owner
-    // change made while that registration runs is not missed.
+    // change made while that registration runs is not missed. `agent_loop`
+    // waits for the bus to have the rule before it registers.
     let owner_sub = super::devices::name_owner_changed();
     let mut owner_items = owner_sub.items();
     agent_loop(
+        &owner_sub,
         &mut owner_items,
         register_agent_once,
         super::devices::bluez_has_owner,
@@ -750,8 +758,9 @@ fn agent_wake(item: &SignalItem) -> Option<AgentWake> {
     }
 }
 
-/// [`run_agent`]'s body, with the registration, the bus question and the
-/// retry ramp injected so a test can drive it under paused time.
+/// [`run_agent`]'s body, with the owner subscription's handshake, the
+/// registration, the bus question and the retry ramp injected so a test can
+/// drive it under paused time.
 ///
 /// Registers once at start-up, then on every [`AgentWake::Register`]. A wake
 /// that lands while a registration is still retrying starts it over;
@@ -760,20 +769,33 @@ fn agent_wake(item: &SignalItem) -> Option<AgentWake> {
 /// reconnect of the shell's own bus connection bluetoothd had no agent until
 /// it next restarted, and a pairing that needed a confirmation failed with no
 /// prompt.
-async fn agent_loop<S, R, RF, H, HF>(
+///
+/// The start-up registration waits for the bus to have `owner_items`' match
+/// rule (`rule`, #1652). It used to be what started a bluetoothd that was not
+/// running yet; sent `no_auto_start()` it now meets no owner instead and
+/// ends, so the `NameOwnerChanged` of the bluetoothd that starts later is
+/// the only thing that registers the agent with it, and the rule has to be
+/// in place before the bus answers that registration. The wait has no
+/// deadline. A bus that refuses this one rule leaves the agent unregistered;
+/// without the rule it could not follow a bluetoothd restart either, and the
+/// device watch parks on the same rule (`devices::wait_for_bluez`).
+async fn agent_loop<W, S, R, RF, H, HF>(
+    rule: &W,
     owner_items: &mut S,
     register: R,
     has_owner: H,
     policy: retry::Policy,
 ) where
+    W: Handshake,
     S: Stream<Item = SignalItem> + Unpin,
     R: Fn() -> RF,
     RF: Future<Output = Result<(), hytte_bus::BusError>>,
     H: Fn() -> HF,
     HF: Future<Output = Result<bool, hytte_bus::BusError>>,
 {
-    // The start-up registration, unasked, as before: it is what starts an
-    // activatable bluetoothd that is not running yet.
+    rule.subscribed().await;
+    // The start-up registration, unasked. It no longer starts bluetoothd
+    // (#1652): see this function's doc.
     let mut want = true;
     loop {
         if !want {
@@ -826,6 +848,16 @@ async fn agent_loop<S, R, RF, H, HF>(
 /// `debug!` ([`retry::FailureLatch`]). Each retry first asks the bus whether
 /// bluetoothd is running (`has_owner`), never bluetoothd itself, so a retry
 /// never starts one that was stopped.
+///
+/// The bus's own no-owner answer ([`super::devices::bus_found_no_owner`])
+/// ends the registration at once, without a `warn!`, a wait or a retry
+/// (#1652), as the iwd watcher's registration does (#1657 review). Every
+/// registration is sent `no_auto_start()` ([`register_agent_once`]), so that
+/// answer means bluetoothd is not running: there is nothing to retry until
+/// it starts, and its `NameOwnerChanged` is what registers then. Until #1652
+/// the registration was sent plain. Its first attempt asks no `has_owner`
+/// (the attempt after a reconnect of the shell's own connection among them),
+/// so on a bus where bluetoothd had no owner that attempt started it.
 async fn register_until_accepted<R, RF, H, HF>(register: &R, has_owner: &H, policy: retry::Policy)
 where
     R: Fn() -> RF,
@@ -838,7 +870,16 @@ where
     // weighed, per `retry::Policy::step`.
     let mut attempt: u32 = 1;
     loop {
-        let outcome = register().await;
+        let outcome = match register().await {
+            Err(e) if super::devices::bus_found_no_owner(&e) => {
+                tracing::debug!(
+                    attempt,
+                    "bluetooth agent: bluetoothd is not running; registering when it starts"
+                );
+                return;
+            }
+            other => other,
+        };
         let verdict = policy.step(&outcome, attempt);
         log_registration(&outcome, latch.record(outcome.is_ok()), attempt, verdict);
         match verdict {
@@ -906,6 +947,16 @@ fn log_registration(
 /// connection already has one (`register_agent`, `src/agent.c`), which is what
 /// a re-registration after a `Lagged` hole meets when nothing was lost.
 /// `RequestDefaultAgent` still follows, so the agent is the default either way.
+///
+/// Both calls are sent with `no_auto_start()` (#1652). The shell registers on
+/// its own, never because the user asked: at start-up, on bluetoothd's new
+/// owner, after a hole in the owner stream (a reconnect of the shell's own
+/// connection among them) and on the retry ramp. A plain call to `org.bluez`
+/// with no owner D-Bus-activates `bluetooth.service`, so any of those could
+/// bring back a bluetoothd the user had stopped. With the flag the bus
+/// answers `NameHasNoOwner` instead, which ends the registration
+/// ([`register_until_accepted`]). That holds for `RequestDefaultAgent` too:
+/// bluetoothd can exit between the two calls.
 async fn register_agent_once() -> Result<(), hytte_bus::BusError> {
     let agent_op = zbus::zvariant::ObjectPath::try_from(AGENT_PATH)
         .map_err(|e| hytte_bus::BusError::Permanent {
@@ -920,6 +971,7 @@ async fn register_agent_once() -> Result<(), hytte_bus::BusError> {
         .at_path("/org/bluez")
         .iface("org.bluez.AgentManager1")
         .method("RegisterAgent")
+        .no_auto_start()
         .args((agent_op.clone(), "DisplayYesNo".to_string()))
         .send::<()>()
         .await
@@ -938,6 +990,7 @@ async fn register_agent_once() -> Result<(), hytte_bus::BusError> {
         .at_path("/org/bluez")
         .iface("org.bluez.AgentManager1")
         .method("RequestDefaultAgent")
+        .no_auto_start()
         .args((agent_op,))
         .send::<()>()
         .await
@@ -1810,6 +1863,7 @@ mod authorize_service_tests {
 #[cfg(test)]
 mod registration_tests {
     use super::{AgentWake, agent_loop, agent_wake, register_until_accepted};
+    use crate::handshake::Handshake;
     use crate::retry;
     use hytte_bus::{BusError, SignalEvent, SignalItem};
     use std::cell::{Cell, RefCell};
@@ -1823,6 +1877,28 @@ mod registration_tests {
         initial: Duration::from_secs(1),
         max_backoff: Duration::from_secs(4),
     };
+
+    /// An owner subscription whose match rule is already installed.
+    struct Installed;
+
+    impl Handshake for Installed {
+        fn subscribed(&self) -> impl Future<Output = ()> {
+            std::future::ready(())
+        }
+    }
+
+    /// An owner subscription whose match rule is installed once the test
+    /// opens the gate.
+    struct Gated(tokio::sync::watch::Receiver<bool>);
+
+    impl Handshake for Gated {
+        fn subscribed(&self) -> impl Future<Output = ()> {
+            let mut installed = self.0.clone();
+            async move {
+                let _ = installed.wait_for(|installed| *installed).await;
+            }
+        }
+    }
 
     fn refused(name: &str) -> BusError {
         BusError::Permanent {
@@ -1889,6 +1965,7 @@ mod registration_tests {
         let (tx, mut items) = futures_channel::mpsc::unbounded::<SignalItem>();
 
         let looping = agent_loop(
+            &Installed,
             &mut items,
             || {
                 registrations.set(registrations.get() + 1);
@@ -1960,6 +2037,10 @@ mod registration_tests {
     /// so it never D-Bus-activates a bluetoothd that was stopped on purpose.
     /// Its return is the wake that registers again.
     ///
+    /// The refusal is bluetoothd's own (`Failed`), not the bus's no-owner
+    /// answer, which ends the registration before any question
+    /// (`a_registration_that_meets_no_owner_ends_at_once`).
+    ///
     /// **Falsification:** drop the `has_owner` check and the registration
     /// keeps calling `org.bluez` for the whole minute.
     #[tokio::test(start_paused = true)]
@@ -1970,7 +2051,7 @@ mod registration_tests {
             register_until_accepted(
                 &|| {
                     attempts.set(attempts.get() + 1);
-                    async { Err(refused("org.freedesktop.DBus.Error.ServiceUnknown")) }
+                    async { Err(refused("org.bluez.Error.Failed")) }
                 },
                 &|| async { Ok(false) },
                 TEST_RAMP,
@@ -1979,6 +2060,105 @@ mod registration_tests {
         .await
         .expect("no owner must end the retry");
         assert_eq!(attempts.get(), 1, "only the attempt before the question");
+    }
+
+    /// The bus answering that nothing owns `org.bluez` ends the registration
+    /// on that attempt: no wait on the ramp, no `has_owner` question, no
+    /// retry (#1652). Every registration is sent `no_auto_start()`, so that
+    /// answer is bluetoothd not running, and its `NameOwnerChanged` registers
+    /// once it starts. `ServiceUnknown` is the same answer worded another
+    /// way.
+    ///
+    /// `has_owner` answers `true` here, which is the race the arm closes:
+    /// bluetoothd gone when the registration went out, back by the time a
+    /// retry would ask.
+    ///
+    /// **Falsification:** drop the no-owner arm in `register_until_accepted`
+    /// and the answer is retried on the ramp: the question is asked and the
+    /// registration is sent again until the minute runs out.
+    #[tokio::test(start_paused = true)]
+    async fn a_registration_that_meets_no_owner_ends_at_once() {
+        for name in [
+            "org.freedesktop.DBus.Error.NameHasNoOwner",
+            "org.freedesktop.DBus.Error.ServiceUnknown",
+        ] {
+            let attempts = Cell::new(0_u32);
+            let questions = Cell::new(0_u32);
+            let started = tokio::time::Instant::now();
+            tokio::time::timeout(
+                Duration::from_mins(1),
+                register_until_accepted(
+                    &|| {
+                        attempts.set(attempts.get() + 1);
+                        async move { Err(refused(name)) }
+                    },
+                    &|| {
+                        questions.set(questions.get() + 1);
+                        async { Ok(true) }
+                    },
+                    TEST_RAMP,
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{name}: a no-owner answer was retried"));
+            assert_eq!(attempts.get(), 1, "{name}: one attempt");
+            assert_eq!(questions.get(), 0, "{name}: no question asked");
+            assert_eq!(started.elapsed(), Duration::ZERO, "{name}: no wait");
+        }
+    }
+
+    /// The start-up registration goes out only once the bus has the owner
+    /// subscription's match rule (#1652). Sent `no_auto_start()`, it meets
+    /// no owner when bluetoothd is not running, and ends; the
+    /// `NameOwnerChanged` of the bluetoothd that starts later is then the one
+    /// thing that registers, so the rule must be in place before the bus
+    /// answers. Once the rule is in, a later owner registers.
+    ///
+    /// **Falsification:** drop `agent_loop`'s `rule.subscribed()` wait and
+    /// the start-up registration is made while the rule is not installed.
+    #[tokio::test(start_paused = true)]
+    async fn the_start_up_registration_waits_for_the_owner_rule() {
+        let registrations = Cell::new(0_u32);
+        let (installed_tx, installed_rx) = tokio::sync::watch::channel(false);
+        let (tx, mut items) = futures_channel::mpsc::unbounded::<SignalItem>();
+        let rule = Gated(installed_rx);
+
+        let looping = agent_loop(
+            &rule,
+            &mut items,
+            || {
+                registrations.set(registrations.get() + 1);
+                async { Err(refused("org.freedesktop.DBus.Error.NameHasNoOwner")) }
+            },
+            || async { Ok(true) },
+            TEST_RAMP,
+        );
+        let script = async {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            assert_eq!(
+                registrations.get(),
+                0,
+                "the start-up registration went out before the owner rule was installed"
+            );
+            installed_tx.send_replace(true);
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            assert_eq!(registrations.get(), 1, "the start-up registration");
+            // It met no owner and ended: nothing more until bluetoothd starts.
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            assert_eq!(registrations.get(), 1, "a no-owner answer was retried");
+            tx.unbounded_send(noc_item("org.bluez", "", ":1.7"))
+                .expect("loop is listening");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            assert_eq!(
+                registrations.get(),
+                2,
+                "the bluetoothd that started registers"
+            );
+        };
+        tokio::select! {
+            () = looping => panic!("the loop never ends while its stream is open"),
+            () = script => {}
+        }
     }
 
     /// bluetoothd going away while a registration is retrying stops it, and
@@ -1992,6 +2172,7 @@ mod registration_tests {
         let (tx, mut items) = futures_channel::mpsc::unbounded::<SignalItem>();
 
         let looping = agent_loop(
+            &Installed,
             &mut items,
             || {
                 attempts.set(attempts.get() + 1);
@@ -2559,3 +2740,13 @@ mod system_tests {
         }
     }
 }
+
+// ── System tests: the registration through the system connection ────────────
+//
+// The production registration, through the process-global system connection,
+// against a real `dbus-daemon` that counts its `org.bluez` activations, in a
+// re-exec'd child (#1652). A child module, not a file under `tests/`, because
+// the registration is private; and not `system_tests` above, whose agent is
+// mounted on a test connection rather than the system one.
+#[cfg(all(test, feature = "system-tests"))]
+mod real_bus;

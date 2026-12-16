@@ -3022,9 +3022,7 @@ impl DropBudgets {
             .extract_if(..=(now, u64::MAX), |_, id| {
                 #[cfg(test)]
                 tests::RETIRE_ASKED.with(|asked| asked.set(asked.get() + 1));
-                per_id
-                    .get(id)
-                    .is_none_or(|audit| audit.bucket.is_full(now))
+                per_id.get(id).is_none_or(|audit| audit.bucket.is_full(now))
             })
             .map(|(_, id)| id)
             .collect();
@@ -4143,10 +4141,10 @@ mod tests {
     /// still owed it, so a flood whose connection never tore down cleanly is
     /// still counted.
     ///
-    /// **Falsified** by retiring partly-spent entries too (every filed entry,
-    /// `range(..)` and no `is_full` check in `DropBudgets::retire_refilled`):
-    /// the busy entry disappears. Or by dropping the owed counts: the returned
-    /// list is empty.
+    /// **Falsified** by never retiring (both idle entries stay), and by
+    /// removing a different entry than the one `by_refill` named
+    /// (`per_id.pop_first()` in `DropBudgets::retire_refilled`: the busy
+    /// entry goes).
     #[test]
     fn the_drop_audit_sweep_keeps_spent_budgets_and_closes_refilled_ones() {
         let t0 = Instant::now();
@@ -4909,7 +4907,11 @@ mod tests {
         assert!(budgets.retire_refilled(at(29_999)).is_empty());
         assert_eq!(tracked(&budgets), ["b"], "c refilled at 20 s");
         assert!(budgets.retire_refilled(at(39_999)).is_empty());
-        assert_eq!(tracked(&budgets), ["b"], "b's spend moved its refill to 40 s");
+        assert_eq!(
+            tracked(&budgets),
+            ["b"],
+            "b's spend moved its refill to 40 s"
+        );
         assert!(budgets.retire_refilled(at(40_000)).is_empty());
         assert!(budgets.per_id.is_empty() && budgets.by_refill.is_empty());
 
@@ -4972,9 +4974,21 @@ mod tests {
         let audit = budgets.per_id.get_mut("due").expect("tracked");
         assert!(audit.bucket.allow(t0), "a second token, not refiled");
 
-        assert!(budgets.retire_refilled(t0 + Duration::from_secs(10)).is_empty());
-        assert_eq!(tracked(&budgets), ["due"], "filed as due, still partly spent");
-        assert!(budgets.retire_refilled(t0 + Duration::from_secs(20)).is_empty());
+        assert!(
+            budgets
+                .retire_refilled(t0 + Duration::from_secs(10))
+                .is_empty()
+        );
+        assert_eq!(
+            tracked(&budgets),
+            ["due"],
+            "filed as due, still partly spent"
+        );
+        assert!(
+            budgets
+                .retire_refilled(t0 + Duration::from_secs(20))
+                .is_empty()
+        );
         assert!(budgets.per_id.is_empty() && budgets.by_refill.is_empty());
     }
 
@@ -5028,7 +5042,9 @@ mod tests {
                 );
                 if oldest + 1 < MAX_TRACKED_DROP_AUDITS {
                     assert!(
-                        budgets.per_id.contains_key(&format!("flood-{}", oldest + 1)),
+                        budgets
+                            .per_id
+                            .contains_key(&format!("flood-{}", oldest + 1)),
                         "drop {n}: and the next one, a step short of its refill, is not",
                     );
                 }
@@ -5085,7 +5101,11 @@ mod tests {
                 budgets.per_id.insert(
                     plugin_id.to_owned(),
                     DropAudit {
-                        bucket: TokenBucket::new_at(now, AUDIT_DROP_BURST, super::AUDIT_DROP_PER_SEC),
+                        bucket: TokenBucket::new_at(
+                            now,
+                            AUDIT_DROP_BURST,
+                            super::AUDIT_DROP_PER_SEC,
+                        ),
                         suppressed: 0,
                         refill_key: (now, 0),
                     },
@@ -5120,9 +5140,11 @@ mod tests {
     /// files every entry at its bucket's refill instant throughout.
     ///
     /// **Falsified** by removing a different entry than the one `by_refill`
-    /// named, by never retiring, by dropping the sort in
-    /// `DropBudgets::retire_refilled`, and by not refiling an entry when it
-    /// spends a token (`assert_filed`).
+    /// named (`per_id.pop_first()` in `DropBudgets::retire_refilled`), by
+    /// never retiring, and by not refiling an entry when it spends a token
+    /// (`assert_filed`). Not by dropping the sort: these schedules do not
+    /// retire two owing entries out of id order in one sweep, which
+    /// [`counts_retired_together_come_back_in_id_order`] does on purpose.
     #[test]
     fn retiring_matches_the_whole_table_walk_on_random_schedules() {
         const SEEDS: u64 = 24;
@@ -5180,7 +5202,10 @@ mod tests {
                             .per_id
                             .iter()
                             .map(|(id, audit)| (id, audit.suppressed))
-                            .eq(walked.per_id.iter().map(|(id, audit)| (id, audit.suppressed))),
+                            .eq(walked
+                                .per_id
+                                .iter()
+                                .map(|(id, audit)| (id, audit.suppressed))),
                         "{context}: the same entries, owing the same",
                     );
                     assert_filed(&indexed, &context);

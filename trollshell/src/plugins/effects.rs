@@ -2677,7 +2677,8 @@ fn sanitize_field(s: &str) -> String {
 /// `n` drops can be of any kind and for either drop reason.
 ///
 /// A per-id one closes a run at connection teardown ([`flush_drop_audit`]) or
-/// when the sweep retires an entry that still owed one. The `plugin=*` one
+/// when an entry that still owed one is retired
+/// ([`DropBudgets::retire_refilled`]). The `plugin=*` one
 /// carries the drops [`DropBudgets::global`] refused, whatever their ids.
 fn format_drop_summary(ts: &str, plugin_id: Option<&str>, suppressed: u64) -> String {
     let id = plugin_id.map_or_else(|| "*".to_owned(), sanitize_field);
@@ -2737,12 +2738,11 @@ fn record_audit_at(
             // the drops it counts came before this record.
             //
             // This runs on the GTK thread for every brokered effect, so it
-            // never waits for the budgets' lock: a reader thread recording a
-            // drop from an untracked id holds it while it sweeps the whole
-            // per-id table, about 10 ms with the table full. While the lock
-            // is held the offer is skipped, and the count waits for the next
-            // audit event that finds it free, the wait it already has while
-            // the global bucket is empty.
+            // never waits for the budgets' lock: the reader threads take it
+            // for every drop, back to back in a flood. While the lock is held
+            // the offer is skipped, and the count waits for the next audit
+            // event that finds it free, the wait it already has while the
+            // global bucket is empty.
             if let Some(suppressed) =
                 try_with_drop_budgets(|budgets| budgets.flush_global(now)).flatten()
             {
@@ -2833,6 +2833,36 @@ struct DropAudit {
     bucket: TokenBucket,
     /// Drop records refused by `bucket` since the last line that was written.
     suppressed: u64,
+    /// Where this entry is filed in [`DropBudgets::by_refill`].
+    refill_key: RefillKey,
+}
+
+/// A key of [`DropBudgets::by_refill`]: the instant an entry's bucket will
+/// have refilled to its full burst, then a serial that keeps two entries
+/// refilling at the same instant apart.
+type RefillKey = (Instant, u64);
+
+impl DropAudit {
+    /// Spend one of `bucket`'s tokens, if it has one, and move the refill
+    /// instant with it. `Some((from, to))`: spent, and the entry's key moved
+    /// from `from` to `to`, for the caller to refile it under.
+    ///
+    /// The move follows [`TokenBucket::allow`], which adds back the time since
+    /// its last call at [`AUDIT_DROP_PER_SEC`], capped at the burst, then
+    /// spends one token. A bucket that had refilled by `now` is left one token
+    /// short, so it refills one token's time (ten seconds) after `now`. One
+    /// that had not is one token further from full than it was, so its refill
+    /// moves one token's time later. A refused call spends nothing, and the
+    /// refill stays where it was.
+    fn spend(&mut self, now: Instant) -> Option<(RefillKey, RefillKey)> {
+        if !self.bucket.allow(now) {
+            return None;
+        }
+        let from = self.refill_key;
+        let token = Duration::from_secs_f64(AUDIT_DROP_PER_SEC.recip());
+        self.refill_key = (from.0.max(now) + token, from.1);
+        Some((from, self.refill_key))
+    }
 }
 
 /// One drop-related line the budgets let through, for the caller to format.
@@ -2876,6 +2906,12 @@ struct DropBudgets {
     global_suppressed: u64,
     /// The per-id budgets.
     per_id: std::collections::BTreeMap<String, DropAudit>,
+    /// `per_id`'s ids, filed by the instant each one's bucket refills
+    /// ([`DropAudit::refill_key`]). The entries due to be retired are the
+    /// ones at its front ([`retire_refilled`](Self::retire_refilled)).
+    by_refill: std::collections::BTreeMap<RefillKey, String>,
+    /// The serial the next tracked id is filed under.
+    next_serial: u64,
 }
 
 impl DropBudgets {
@@ -2884,6 +2920,8 @@ impl DropBudgets {
             global: TokenBucket::new_at(now, AUDIT_DROP_GLOBAL_BURST, AUDIT_DROP_GLOBAL_PER_SEC),
             global_suppressed: 0,
             per_id: std::collections::BTreeMap::new(),
+            by_refill: std::collections::BTreeMap::new(),
+            next_serial: 0,
         }
     }
 
@@ -2905,7 +2943,7 @@ impl DropBudgets {
             // A new id is the one moment the table can grow, so it is the
             // moment to retire the entries that have refilled (#1165 item 4's
             // sweep rule).
-            for (id, owed) in sweep_drop_audits(&mut self.per_id, now) {
+            for (id, owed) in self.retire_refilled(now) {
                 let count = DropLine::Count {
                     plugin: Some(id),
                     suppressed: owed,
@@ -2913,13 +2951,7 @@ impl DropBudgets {
                 lines.extend(self.through_global(count, owed, now));
             }
             if self.per_id.len() < MAX_TRACKED_DROP_AUDITS {
-                self.per_id.insert(
-                    plugin_id.to_owned(),
-                    DropAudit {
-                        bucket: TokenBucket::new_at(now, AUDIT_DROP_BURST, AUDIT_DROP_PER_SEC),
-                        suppressed: 0,
-                    },
-                );
+                self.track(plugin_id, now);
             }
         }
         let Some(audit) = self.per_id.get_mut(plugin_id) else {
@@ -2927,16 +2959,84 @@ impl DropBudgets {
             self.global_suppressed = self.global_suppressed.saturating_add(1);
             return lines;
         };
-        if !audit.bucket.allow(now) {
+        let Some((from, to)) = audit.spend(now) else {
             audit.suppressed = audit.suppressed.saturating_add(1);
             return lines;
-        }
+        };
         let earlier = std::mem::take(&mut audit.suppressed);
+        if let Some(id) = self.by_refill.remove(&from) {
+            self.by_refill.insert(to, id);
+        }
         let record = DropLine::Record {
             suppressed: earlier,
         };
         lines.extend(self.through_global(record, earlier.saturating_add(1), now));
         lines
+    }
+
+    /// Track `plugin_id` with a fresh budget. A fresh bucket is full, so it is
+    /// filed as refilled at `now` until its first spend moves it.
+    fn track(&mut self, plugin_id: &str, now: Instant) {
+        let refill_key = (now, self.next_serial);
+        self.next_serial = self.next_serial.wrapping_add(1);
+        self.by_refill.insert(refill_key, plugin_id.to_owned());
+        self.per_id.insert(
+            plugin_id.to_owned(),
+            DropAudit {
+                bucket: TokenBucket::new_at(now, AUDIT_DROP_BURST, AUDIT_DROP_PER_SEC),
+                suppressed: 0,
+                refill_key,
+            },
+        );
+    }
+
+    /// Forget every entry whose bucket has refilled by `now`, and return the
+    /// id and pending count of each that still owed one, in id order.
+    ///
+    /// The rule is #1165 item 4's: a full bucket is indistinguishable from a
+    /// fresh one (see [`TokenBucket::is_full`]), so forgetting it changes no
+    /// decision, while forgetting a partly spent one would hand its owner a
+    /// fresh burst. What #1555 changed is how the entries are found. This used
+    /// to walk the whole table, under the lock, on every drop from an id the
+    /// table does not track: with the table full that is all 1024 entries, on
+    /// every drop of the #1529 cycling-ids flood. Now it reads the entries due
+    /// by `now` off the front of [`by_refill`](Self::by_refill), so it asks
+    /// about the entries it retires and no others, but for the rounding
+    /// below.
+    ///
+    /// The bucket still has the last word. The filed instant is whole
+    /// nanoseconds, worked out by [`DropAudit::spend`]; the bucket's tokens
+    /// are `f64`, so the two can disagree by a rounding. An entry filed as due
+    /// that its bucket says is not full yet stays where it is filed, and is
+    /// asked again at the next sweep. One whose bucket refilled a rounding
+    /// before its filed instant is retired at the first sweep after that
+    /// instant, as if the drop had come a rounding earlier.
+    ///
+    /// The counts come back in id order, the order the walk wrote them in, so
+    /// when several retire at once, which of them the global bucket admits is
+    /// what it was.
+    fn retire_refilled(&mut self, now: Instant) -> Vec<(String, u64)> {
+        let per_id = &self.per_id;
+        let due: Vec<String> = self
+            .by_refill
+            .extract_if(..=(now, u64::MAX), |_, id| {
+                #[cfg(test)]
+                tests::RETIRE_ASKED.with(|asked| asked.set(asked.get() + 1));
+                per_id
+                    .get(id)
+                    .is_none_or(|audit| audit.bucket.is_full(now))
+            })
+            .map(|(_, id)| id)
+            .collect();
+        let mut owed: Vec<(String, u64)> = due
+            .into_iter()
+            .filter_map(|id| {
+                let audit = self.per_id.remove(&id)?;
+                (audit.suppressed > 0).then_some((id, audit.suppressed))
+            })
+            .collect();
+        owed.sort_unstable();
+        owed
     }
 
     /// `plugin_id`'s closing count, if it owes one, through the global bucket.
@@ -3030,9 +3130,14 @@ thread_local! {
 ///   held, so it never waits.
 ///
 /// The lock is held for arithmetic only: no line is formatted or sent while it
-/// is held. The longest hold is a drop from an id the per-id table does not
-/// track, which sweeps the whole table first ([`DropBudgets::admit`]). A
-/// poisoned lock is used as is: the state is counters, and
+/// is held. A drop from an id the per-id table does not track also retires the
+/// entries that have refilled ([`DropBudgets::retire_refilled`]), reading them
+/// off the front of an index kept in refill order: a few lookups, plus one per
+/// entry it retires, however full the table is. Until #1555 it walked the
+/// whole table, all [`MAX_TRACKED_DROP_AUDITS`] entries of it on every drop
+/// of the #1529 cycling-ids flood.
+///
+/// A poisoned lock is used as is: the state is counters, and
 /// [`flush_drop_audit`] runs from a drop guard, where a second panic would
 /// abort the process.
 ///
@@ -3057,12 +3162,12 @@ fn with_drop_budgets<R>(f: impl FnOnce(&mut DropBudgets) -> R) -> R {
 /// running `f`, while another caller holds the lock.
 ///
 /// For the GTK thread's offer of the global count on every `allowed` record
-/// (#1555). With the per-id table full, a reader thread's drop from an
-/// untracked id holds the lock while it sweeps all
-/// [`MAX_TRACKED_DROP_AUDITS`] entries, measured in the #1702 review at up to
-/// about 10 ms. The offer is opportunistic, so skipping it costs only time:
-/// the count waits for the next audit event that finds the lock free and a
-/// global token.
+/// (#1555). The reader threads take the lock for every drop, back to back in
+/// a flood, and a caller that waits for it waits behind them: the #1702
+/// review measured up to about 10 ms, while each drop from an untracked id
+/// still walked the whole per-id table. The offer is opportunistic, so
+/// skipping it costs only time: the count waits for the next audit event that
+/// finds the lock free and a global token.
 ///
 /// Under `cfg(test)` the budgets are a per-thread `RefCell`, so "held" means
 /// borrowed further up this thread's stack.
@@ -3090,27 +3195,6 @@ fn lock_unless_held<T>(mutex: &Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>>
         Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
         Err(std::sync::TryLockError::WouldBlock) => None,
     }
-}
-
-/// Remove every entry whose bucket has refilled — a full bucket changes no
-/// decision, see [`TokenBucket::is_full`] — and return the id and pending count
-/// of any that still owed one. Pure over the map so the rule is testable on
-/// its own.
-fn sweep_drop_audits(
-    audits: &mut std::collections::BTreeMap<String, DropAudit>,
-    now: Instant,
-) -> Vec<(String, u64)> {
-    let mut owed = Vec::new();
-    audits.retain(|plugin_id, audit| {
-        if !audit.bucket.is_full(now) {
-            return true;
-        }
-        if audit.suppressed > 0 {
-            owed.push((plugin_id.clone(), audit.suppressed));
-        }
-        false
-    });
-    owed
 }
 
 /// Write the closing count of `plugin_id`'s suppressed drop records, if it owes
@@ -3396,8 +3480,8 @@ mod tests {
     use super::DatasourceRouter;
     use super::{
         AUDIT_DROP_BURST, AUDIT_DROP_GLOBAL_BURST, AuditPriority, AuditSink, DropAudit,
-        flush_drop_audit, flush_drop_audit_at, record_audit_at, run_audit_writer,
-        sweep_drop_audits, with_drop_budgets,
+        DropBudgets, DropLine, MAX_TRACKED_DROP_AUDITS, flush_drop_audit, flush_drop_audit_at,
+        record_audit_at, run_audit_writer, with_drop_budgets,
     };
     use super::{
         AuditDecision, AuditLog, CLICK_ORIGIN_WINDOW, EffectOutcome, FORWARDED_ENV, LaunchReport,
@@ -3449,6 +3533,9 @@ mod tests {
         /// [`capture_audit_with_priority`]); `None` collects nothing.
         pub(super) static AUDIT_CAPTURE: RefCell<Option<Vec<(String, AuditPriority)>>> =
             const { RefCell::new(None) };
+        /// How many entries `DropBudgets::retire_refilled` has asked its
+        /// bucket about on this thread (see [`asked`]).
+        pub(super) static RETIRE_ASKED: Cell<u64> = const { Cell::new(0) };
     }
 
     /// Clear both #964 capture cells. Every test that reads them starts by
@@ -4056,36 +4143,25 @@ mod tests {
     /// still owed it, so a flood whose connection never tore down cleanly is
     /// still counted.
     ///
-    /// **Falsified** by sweeping partly-spent entries too (the `is_full`
-    /// check): the busy entry disappears. Or by dropping the push: the
-    /// returned list is empty.
+    /// **Falsified** by retiring partly-spent entries too (every filed entry,
+    /// `range(..)` and no `is_full` check in `DropBudgets::retire_refilled`):
+    /// the busy entry disappears. Or by dropping the owed counts: the returned
+    /// list is empty.
     #[test]
     fn the_drop_audit_sweep_keeps_spent_budgets_and_closes_refilled_ones() {
         let t0 = Instant::now();
-        let mut audits = std::collections::BTreeMap::new();
-        let mut busy = DropAudit {
-            bucket: TokenBucket::new_at(t0, AUDIT_DROP_BURST, super::AUDIT_DROP_PER_SEC),
-            suppressed: 3,
-        };
-        assert!(busy.bucket.allow(t0), "spend one token");
-        audits.insert("busy".to_owned(), busy);
-        audits.insert(
-            "idle-owing".to_owned(),
-            DropAudit {
-                bucket: TokenBucket::new_at(t0, AUDIT_DROP_BURST, super::AUDIT_DROP_PER_SEC),
-                suppressed: 7,
-            },
-        );
-        audits.insert(
-            "idle".to_owned(),
-            DropAudit {
-                bucket: TokenBucket::new_at(t0, AUDIT_DROP_BURST, super::AUDIT_DROP_PER_SEC),
-                suppressed: 0,
-            },
-        );
-        let owed = sweep_drop_audits(&mut audits, t0);
+        let mut budgets = DropBudgets::new_at(t0);
+        // `idle-owing` spends its whole burst and owes seven more: it refills
+        // 160 s on. `idle` spends one token and owes nothing.
+        for _ in 0..u64::from(AUDIT_DROP_BURST) + 7 {
+            budgets.admit("idle-owing", t0);
+        }
+        budgets.admit("idle", t0);
+        // `busy` spends one five seconds before `idle-owing` refills.
+        budgets.admit("busy", t0 + Duration::from_secs(155));
+        let owed = budgets.retire_refilled(t0 + Duration::from_secs(160));
         assert_eq!(
-            audits.keys().map(String::as_str).collect::<Vec<_>>(),
+            tracked(&budgets),
             ["busy"],
             "only the partly-spent entry is kept",
         );
@@ -4481,9 +4557,8 @@ mod tests {
 
     /// **The GTK thread never waits for the drop budgets.** An `allowed`
     /// record offers the global count on the GTK thread for every brokered
-    /// effect, and a reader thread recording a drop from an untracked id can
-    /// hold the budgets for about 10 ms while it sweeps the full per-id table.
-    /// So the offer takes them only if they are free. While they are held it
+    /// effect, and the reader threads take the budgets for every drop, back to
+    /// back in a flood. So the offer takes them only if they are free. While they are held it
     /// is skipped: the `allowed` line is written on its own and the count
     /// stays pending, for the next record that finds them free.
     ///
@@ -4743,6 +4818,455 @@ mod tests {
             drop_times.len()
         );
         assert_eq!(written + pending_drop_records(), IDS * PER_ID);
+    }
+
+    // ── #1555: retiring refilled entries without walking the table ───────────
+
+    /// How many drop records one [`DropLine`] stands for, as [`records_in`]
+    /// counts a written line.
+    fn records_of(line: &DropLine) -> u64 {
+        match line {
+            DropLine::Record { suppressed } => suppressed + 1,
+            DropLine::Count { suppressed, .. } => *suppressed,
+        }
+    }
+
+    /// The ids `budgets` tracks, in id order.
+    fn tracked(budgets: &DropBudgets) -> Vec<&str> {
+        budgets.per_id.keys().map(String::as_str).collect()
+    }
+
+    /// `by_refill` files every tracked entry, and nothing else, at the
+    /// instant its bucket refills: full a microsecond after it, not full a
+    /// microsecond before. (A microsecond either way, because the filed
+    /// instant is whole nanoseconds and the bucket's tokens are `f64`.)
+    fn assert_filed(budgets: &DropBudgets, context: &str) {
+        let tick = Duration::from_micros(1);
+        assert_eq!(
+            budgets.by_refill.len(),
+            budgets.per_id.len(),
+            "{context}: one filed key per entry",
+        );
+        for (id, audit) in &budgets.per_id {
+            let (refill, _) = audit.refill_key;
+            assert_eq!(
+                budgets.by_refill.get(&audit.refill_key),
+                Some(id),
+                "{context}: {id} is filed under its own key",
+            );
+            assert!(
+                audit.bucket.is_full(refill + tick),
+                "{context}: {id}'s bucket has refilled by its filed instant",
+            );
+            if let Some(before) = refill.checked_sub(tick) {
+                assert!(
+                    !audit.bucket.is_full(before),
+                    "{context}: {id}'s bucket has not refilled before its filed instant",
+                );
+            }
+        }
+    }
+
+    /// The entries [`DropBudgets::retire_refilled`] asks about, counted from
+    /// here, so a test can see that a sweep reads the index's front and not
+    /// the whole table.
+    fn asked() -> u64 {
+        RETIRE_ASKED.with(Cell::get)
+    }
+
+    /// **Retiring follows the refill order, and a spend moves it.** Three
+    /// entries that spent one, three and two tokens refill 10, 20 and 30
+    /// seconds on, and each is retired at its own instant and not a
+    /// nanosecond before. A fourth token spent by `b` at 25 s moves its
+    /// refill from 30 s to 40 s. And an entry whose bucket had already
+    /// refilled refills one token's time after its next spend.
+    ///
+    /// **Falsified** by removing a different entry than the one `by_refill`
+    /// named (`per_id.pop_first()` in `DropBudgets::retire_refilled`), by
+    /// never retiring, and by not refiling an entry when it spends a token
+    /// (its filed instant stays where it was).
+    #[test]
+    fn retiring_follows_the_refill_order_and_a_spend_moves_it() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut budgets = DropBudgets::new_at(t0);
+        budgets.admit("a", t0);
+        for _ in 0..3 {
+            budgets.admit("b", t0);
+        }
+        for _ in 0..2 {
+            budgets.admit("c", t0);
+        }
+        assert_filed(&budgets, "three entries");
+
+        assert!(budgets.retire_refilled(at(9_999)).is_empty());
+        assert_eq!(tracked(&budgets), ["a", "b", "c"], "nothing refilled yet");
+        assert!(budgets.retire_refilled(at(10_000)).is_empty());
+        assert_eq!(tracked(&budgets), ["b", "c"], "a refills first");
+
+        budgets.admit("b", at(25_000));
+        assert_filed(&budgets, "b spent a fourth token");
+        assert!(budgets.retire_refilled(at(29_999)).is_empty());
+        assert_eq!(tracked(&budgets), ["b"], "c refilled at 20 s");
+        assert!(budgets.retire_refilled(at(39_999)).is_empty());
+        assert_eq!(tracked(&budgets), ["b"], "b's spend moved its refill to 40 s");
+        assert!(budgets.retire_refilled(at(40_000)).is_empty());
+        assert!(budgets.per_id.is_empty() && budgets.by_refill.is_empty());
+
+        // Spent at 100 s, refilled at 110 s, spent again at 500 s: filed for
+        // 510 s, not 120 s.
+        budgets.admit("a", at(100_000));
+        budgets.admit("a", at(500_000));
+        assert_filed(&budgets, "a spent again after its refill");
+        assert!(budgets.retire_refilled(at(509_999)).is_empty());
+        assert_eq!(tracked(&budgets), ["a"]);
+    }
+
+    /// **Several counts retire in id order.** Entries that owe a count and
+    /// refill in the reverse of their id order come back from one sweep in
+    /// id order, the order the whole-table walk wrote them in, so which of
+    /// them the global bucket admits is what it was.
+    ///
+    /// **Falsified** by dropping the sort in `DropBudgets::retire_refilled`.
+    #[test]
+    fn counts_retired_together_come_back_in_id_order() {
+        let t0 = Instant::now();
+        let mut budgets = DropBudgets::new_at(t0);
+        // `z` refills first (160 s), `m` 5 s later, `a` 10 s later; they owe
+        // one, two and three records.
+        for (n, id) in (0u64..).zip(["z", "m", "a"]) {
+            let at = t0 + Duration::from_secs(5 * n);
+            for _ in 0..=u64::from(AUDIT_DROP_BURST) + n {
+                budgets.admit(id, at);
+            }
+        }
+        let owed = budgets.retire_refilled(t0 + Duration::from_secs(170));
+        assert_eq!(
+            owed,
+            [
+                ("a".to_owned(), 3),
+                ("m".to_owned(), 2),
+                ("z".to_owned(), 1)
+            ]
+        );
+    }
+
+    /// **The bucket has the last word.** `by_refill` only names the entries
+    /// that may have refilled; [`TokenBucket::is_full`] decides. Here an
+    /// entry's bucket spends a token behind the index's back, which is what a
+    /// rounding between the index's nanoseconds and the bucket's `f64`
+    /// tokens would look like, made large: filed as due, not yet full. It
+    /// stays, so no partly spent budget is ever forgotten, and is retired
+    /// once its bucket says it is full.
+    ///
+    /// **Falsified** by retiring every due entry without asking its bucket
+    /// (the `is_full` check in `DropBudgets::retire_refilled`).
+    #[test]
+    fn the_bucket_has_the_last_word_on_a_due_entry() {
+        let t0 = Instant::now();
+        let mut budgets = DropBudgets::new_at(t0);
+        assert_eq!(
+            budgets.admit("due", t0),
+            [DropLine::Record { suppressed: 0 }]
+        );
+        let audit = budgets.per_id.get_mut("due").expect("tracked");
+        assert!(audit.bucket.allow(t0), "a second token, not refiled");
+
+        assert!(budgets.retire_refilled(t0 + Duration::from_secs(10)).is_empty());
+        assert_eq!(tracked(&budgets), ["due"], "filed as due, still partly spent");
+        assert!(budgets.retire_refilled(t0 + Duration::from_secs(20)).is_empty());
+        assert!(budgets.per_id.is_empty() && budgets.by_refill.is_empty());
+    }
+
+    /// **A cycling-ids flood keeps the table at the cap, and no sweep walks
+    /// it.** The #1529 adversary: every drop from a fresh id, 50 µs apart.
+    /// The first [`MAX_TRACKED_DROP_AUDITS`] fill the table. Until the first
+    /// of them refills (10 s on), the ids after them find no room and join
+    /// the global count. From then on each fresh id retires the entry that
+    /// refilled, the oldest and only that one, and takes its slot, so the
+    /// table stays full. All the while a sweep asks about the entries that
+    /// are due and no others, where the whole-table walk asked about all
+    /// 1024 on every one of these drops; and every drop is in a line or a
+    /// pending count.
+    ///
+    /// **Falsified** by never retiring (the fresh ids after 10 s find no
+    /// room), by removing a different entry than the one `by_refill` named,
+    /// by not refiling an entry when it spends a token (every entry stays
+    /// due, and every sweep asks about all of them), and by walking the whole
+    /// index again (`range(..)` in `DropBudgets::retire_refilled`).
+    #[test]
+    fn a_cycling_ids_flood_keeps_the_drop_table_at_the_cap() {
+        const STEP: Duration = Duration::from_micros(50);
+        /// Drops in one token's refill: 10 s at 50 µs a drop.
+        const REFILL: usize = 200_000;
+        const DROPS: usize = REFILL + 2 * MAX_TRACKED_DROP_AUDITS;
+        let t0 = Instant::now();
+        let mut budgets = DropBudgets::new_at(t0);
+        let mut written = 0u64;
+        let mut now = t0;
+        for n in 0..DROPS {
+            let id = format!("flood-{n}");
+            let before = asked();
+            written += budgets.admit(&id, now).iter().map(records_of).sum::<u64>();
+            let asked = asked() - before;
+
+            let generation = n % REFILL;
+            let fresh_slot = generation < MAX_TRACKED_DROP_AUDITS;
+            assert_eq!(
+                budgets.per_id.contains_key(&id),
+                fresh_slot,
+                "drop {n}: a fresh id is tracked exactly when a slot is free",
+            );
+            if n >= MAX_TRACKED_DROP_AUDITS {
+                assert_eq!(budgets.per_id.len(), MAX_TRACKED_DROP_AUDITS, "drop {n}");
+            }
+            if n >= REFILL && fresh_slot {
+                let oldest = n - REFILL;
+                assert!(
+                    !budgets.per_id.contains_key(&format!("flood-{oldest}")),
+                    "drop {n}: the entry that refilled is retired",
+                );
+                if oldest + 1 < MAX_TRACKED_DROP_AUDITS {
+                    assert!(
+                        budgets.per_id.contains_key(&format!("flood-{}", oldest + 1)),
+                        "drop {n}: and the next one, a step short of its refill, is not",
+                    );
+                }
+            }
+            assert!(
+                asked <= 1,
+                "drop {n}: the sweep asked about {asked} entries, one is due at most",
+            );
+            assert!(
+                budgets.by_refill.range(..=(now, u64::MAX)).next().is_none(),
+                "drop {n}: nothing due is left filed",
+            );
+            now += STEP;
+        }
+        assert_filed(&budgets, "after the flood");
+        let pending = budgets.global_suppressed
+            + budgets
+                .per_id
+                .values()
+                .map(|audit| audit.suppressed)
+                .sum::<u64>();
+        let drops = u64::try_from(DROPS).expect("a drop count");
+        assert_eq!(written + pending, drops, "every drop is accounted for");
+    }
+
+    /// The drop path as it was before #1555, for
+    /// [`retiring_matches_the_whole_table_walk_on_random_schedules`] to hold
+    /// the index to: a drop from an id the table does not track walks the
+    /// whole table and forgets every entry whose bucket has refilled, in id
+    /// order, each that still owed a count writing it through the global
+    /// bucket. It never reads `by_refill` or `refill_key`, which it leaves
+    /// stale; the rest of `DropBudgets` it shares, as nothing else changed.
+    fn admit_by_walking(budgets: &mut DropBudgets, plugin_id: &str, now: Instant) -> Vec<DropLine> {
+        let mut lines = Vec::new();
+        if !budgets.per_id.contains_key(plugin_id) {
+            let mut owed = Vec::new();
+            budgets.per_id.retain(|id, audit| {
+                if !audit.bucket.is_full(now) {
+                    return true;
+                }
+                if audit.suppressed > 0 {
+                    owed.push((id.clone(), audit.suppressed));
+                }
+                false
+            });
+            for (id, suppressed) in owed {
+                let count = DropLine::Count {
+                    plugin: Some(id),
+                    suppressed,
+                };
+                lines.extend(budgets.through_global(count, suppressed, now));
+            }
+            if budgets.per_id.len() < MAX_TRACKED_DROP_AUDITS {
+                budgets.per_id.insert(
+                    plugin_id.to_owned(),
+                    DropAudit {
+                        bucket: TokenBucket::new_at(now, AUDIT_DROP_BURST, super::AUDIT_DROP_PER_SEC),
+                        suppressed: 0,
+                        refill_key: (now, 0),
+                    },
+                );
+            }
+        }
+        let Some(audit) = budgets.per_id.get_mut(plugin_id) else {
+            budgets.global_suppressed += 1;
+            return lines;
+        };
+        if !audit.bucket.allow(now) {
+            audit.suppressed += 1;
+            return lines;
+        }
+        let earlier = std::mem::take(&mut audit.suppressed);
+        let record = DropLine::Record {
+            suppressed: earlier,
+        };
+        lines.extend(budgets.through_global(record, earlier + 1, now));
+        lines
+    }
+
+    /// **The index decides exactly what the walk did.** Seeded schedules of
+    /// drops (from a few ids, or from more than the table holds), connection
+    /// ends, global offers and clock steps (up to past a full refill) run
+    /// against two budgets: one through `DropBudgets::admit`, one through the
+    /// whole-table walk it replaced ([`admit_by_walking`]). Every call
+    /// answers the same lines, and the two hold the same entries owing the
+    /// same counts and the same global count, step for step. So retiring off
+    /// the index changes nothing the bound or the accounting rest on: the
+    /// same lines, at the same moments, in the same order. And `by_refill`
+    /// files every entry at its bucket's refill instant throughout.
+    ///
+    /// **Falsified** by removing a different entry than the one `by_refill`
+    /// named, by never retiring, by dropping the sort in
+    /// `DropBudgets::retire_refilled`, and by not refiling an entry when it
+    /// spends a token (`assert_filed`).
+    #[test]
+    fn retiring_matches_the_whole_table_walk_on_random_schedules() {
+        const SEEDS: u64 = 24;
+        const STEPS: usize = 6000;
+        for seed in 1..=SEEDS {
+            let t0 = Instant::now();
+            let mut indexed = DropBudgets::new_at(t0);
+            let mut walked = DropBudgets::new_at(t0);
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            let mut t = Duration::ZERO;
+            // Odd seeds stay inside the per-id table, even ones overflow it.
+            let id_space = if seed % 2 == 0 { 1500 } else { 40 };
+            for step in 0..STEPS {
+                let id = format!("walk-{}", rng.below(id_space));
+                let now = t0 + t;
+                let context = format!("seed {seed} step {step}");
+                match rng.below(10) {
+                    0..=5 => assert_eq!(
+                        indexed.admit(&id, now),
+                        admit_by_walking(&mut walked, &id, now),
+                        "{context}: a drop from {id}",
+                    ),
+                    6 => assert_eq!(
+                        indexed.flush(&id, now),
+                        walked.flush(&id, now),
+                        "{context}: {id}'s connection ends",
+                    ),
+                    7 => assert_eq!(
+                        indexed.flush_global(now),
+                        walked.flush_global(now),
+                        "{context}: an allowed record offers the global count",
+                    ),
+                    _ => {
+                        // Mostly small steps, now and then a token's refill,
+                        // and rarely past a whole burst's.
+                        t += match rng.below(16) {
+                            0 => Duration::from_millis(rng.below(200_000)),
+                            1..=3 => Duration::from_millis(rng.below(12_000)),
+                            _ => Duration::from_millis(rng.below(300)),
+                        };
+                    }
+                }
+                assert_eq!(
+                    indexed.global_suppressed, walked.global_suppressed,
+                    "{context}: the global count",
+                );
+                assert_eq!(
+                    indexed.per_id.len(),
+                    walked.per_id.len(),
+                    "{context}: the table's size",
+                );
+                if step % 64 == 0 || step + 1 == STEPS {
+                    assert!(
+                        indexed
+                            .per_id
+                            .iter()
+                            .map(|(id, audit)| (id, audit.suppressed))
+                            .eq(walked.per_id.iter().map(|(id, audit)| (id, audit.suppressed))),
+                        "{context}: the same entries, owing the same",
+                    );
+                    assert_filed(&indexed, &context);
+                }
+            }
+        }
+    }
+
+    /// Nanosecond percentiles of `samples` (sorted in place), as one line.
+    fn percentiles(samples: &mut [u64]) -> String {
+        samples.sort_unstable();
+        // Nearest rank, in thousandths: a sample, never an interpolation.
+        let at = |permille: usize| {
+            let rank = (samples.len() * permille).div_ceil(1000);
+            samples[rank.clamp(1, samples.len()) - 1]
+        };
+        format!(
+            "n {} p50 {} ns, p99 {} ns, p99.9 {} ns, max {} ns",
+            samples.len(),
+            at(500),
+            at(990),
+            at(999),
+            samples.last().copied().unwrap_or(0),
+        )
+    }
+
+    /// **How long a drop holds the budgets' lock under the #1529 flood**
+    /// (#1555). Not a check: it prints timings, so it is `#[ignore]`d and run
+    /// by hand, in release, on an otherwise quiet machine:
+    ///
+    /// ```text
+    /// cargo test --release -p trollshell --lib cycling_ids_flood_lock_hold -- --ignored --nocapture
+    /// ```
+    ///
+    /// The flood is the #1529 adversary: every drop from a fresh plugin id,
+    /// back to back, with a clock that moves 50 µs a drop. The first
+    /// [`super::MAX_TRACKED_DROP_AUDITS`] fill the per-id table; from then on
+    /// every drop is from an id the table does not track, and from ten
+    /// seconds in (the first entries' refill) each one also retires the entry
+    /// that refilled and takes its slot, so the table stays at the cap. A
+    /// second thread meanwhile takes the same lock every 200 µs for a tracked
+    /// id, the launch-budget drop on the GTK thread, and its wait is timed
+    /// too.
+    #[test]
+    #[ignore = "a timing, not a check: run by hand in release, see the doc"]
+    fn cycling_ids_flood_lock_hold() {
+        const DROPS: u32 = 400_000;
+        const STEP: Duration = Duration::from_micros(50);
+        let ids: Vec<String> = (0..DROPS).map(|n| format!("flood-{n}")).collect();
+        let t0 = Instant::now();
+        let budgets = std::sync::Mutex::new(super::DropBudgets::new_at(t0));
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let (mut holds, mut waits, tracked) = std::thread::scope(|scope| {
+            let launch = scope.spawn(|| {
+                let mut waits = Vec::new();
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_micros(200));
+                    let asked = Instant::now();
+                    let mut guard = budgets.lock().expect("lock");
+                    waits.push(u64::try_from(asked.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                    std::hint::black_box(guard.admit("launch-budget", t0));
+                }
+                waits
+            });
+            let mut holds = Vec::with_capacity(ids.len());
+            let mut now = t0;
+            for id in &ids {
+                let mut guard = budgets.lock().expect("lock");
+                let start = Instant::now();
+                let lines = guard.admit(id, now);
+                let held = start.elapsed();
+                drop(guard);
+                std::hint::black_box(lines);
+                holds.push(u64::try_from(held.as_nanos()).unwrap_or(u64::MAX));
+                now += STEP;
+            }
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            let waits = launch.join().expect("the launch thread");
+            let tracked = budgets.lock().expect("lock").per_id.len();
+            (holds, waits, tracked)
+        });
+        let mut flood = holds.split_off(super::MAX_TRACKED_DROP_AUDITS);
+        println!("table at the end: {tracked} entries");
+        println!("fill ({} drops): {}", holds.len(), percentiles(&mut holds));
+        println!("flood hold: {}", percentiles(&mut flood));
+        println!("launch-budget wait: {}", percentiles(&mut waits));
     }
 
     /// **The bounded queue.** A line that meets a full queue is counted, not

@@ -4972,7 +4972,7 @@ mod tests {
     /// `plan(choices)` with `plan(ConsentChoices::Grant)` in
     /// `consent::request` (#1601 review, MED-1), and the record assertion
     /// fails, because the approval effect would have been drawn as the
-    /// four-button grant card with `Always` focused.
+    /// four-button grant card.
     #[test]
     fn the_broker_passes_the_effects_own_choice_set_through() {
         let router = DatasourceRouter::default();

@@ -16,7 +16,7 @@
 //!
 //! | [`ConsentChoices`] | buttons | 60 s / `Esc` / no output | keyboard default |
 //! | --- | --- | --- | --- |
-//! | `Grant` (default) | Allow once / This session / Always / Deny | **nothing is sent** | `Always` |
+//! | `Grant` (default) | Allow once / This session / Always / Deny | **nothing is sent** | none |
 //! | `Approval` | **Approve / Deny** | **nothing is sent** | none |
 //!
 //! `Grant`'s buttons are #487's, down to the byte: `GRANT_CARD` is the same
@@ -41,10 +41,14 @@
 //! [`ConsentChoices::unanswered`], which is where the rule lives so both ends
 //! read it from one place.
 //!
-//! The `Approval` card focuses **no** button: the surface takes the keyboard
-//! exclusively, so a stray `Return` must not be able to answer it either way.
-//! `Esc` dismisses it, sending nothing. The `Grant` card keeps #487's
-//! keyboard default (`Always`, never `Deny`).
+//! **Neither card focuses a button** when it opens (Annika on #1601,
+//! 2026-12-16: "none, so you have to click"). The surface takes the keyboard
+//! exclusively, so a stray `Return` or `Space` must not be able to answer it
+//! either way — on the grant card, #487's default (`Always`) let one grant an
+//! agent permanent access. `Esc` dismisses either card, sending nothing, and
+//! the buttons stay focusable, so `Tab` reaches them for a keyboard user who
+//! means to answer ("I'd prefer to tab to the button"). See
+//! [`keyboard_default`].
 //!
 //! **Bounded (60 s).** Every prompt tears down after `PROMPT_TIMEOUT`, so a
 //! wedged UI never leaves a card on screen; that teardown sends nothing (the
@@ -217,20 +221,27 @@ pub(crate) fn plan(choices: ConsentChoices) -> CardPlan {
 }
 
 /// Which button (as an index into [`card`]) takes the keyboard focus when the
-/// prompt appears, if any.
+/// prompt appears, if any: **none**, on either card (Annika on #1601,
+/// 2026-12-16: "none, so you have to click").
 ///
-/// `Grant` focuses the **least-destructive** choice — #487's rule, so a
-/// keyboard user cannot fall onto `Deny`. `Approval` focuses **nothing**: both
-/// of its buttons are consequential (one merges a config change, the other
-/// resolves the request negatively), and the surface holds the keyboard
-/// exclusively, so any default would let a stray `Return` from another window
-/// answer it. `Esc` remains the keyboard's only reach into that card, and it
-/// sends nothing.
+/// The surface holds the keyboard exclusively, so any default would let a
+/// stray `Return` or `Space` from another window answer the card. Every button
+/// on both cards is consequential: the approval card's two merge a config
+/// change or resolve the request negatively, and on the grant card the old
+/// default, `Always`, granted an agent permanent access. `Esc` dismisses
+/// either card and sends nothing.
+///
+/// No default is not no keyboard: the buttons stay focusable, so `Tab` and
+/// `Shift+Tab` reach them for a keyboard user who means to answer (Annika, the
+/// same comment: "I'd prefer to tab to the button"). Nothing here or in
+/// [`request`] may make them unfocusable.
+///
+/// Kept, with [`CardPlan::focus`], although it answers `None` throughout: the
+/// goldens pin its answer per card, and a card that ever wants a default has
+/// one place to name it.
 pub(crate) const fn keyboard_default(choices: ConsentChoices) -> Option<usize> {
     match choices {
-        // The last entry, `Always` — see `GRANT_CARD`.
-        ConsentChoices::Grant => Some(GRANT_CARD.len() - 1),
-        ConsentChoices::Approval => None,
+        ConsentChoices::Grant | ConsentChoices::Approval => None,
     }
 }
 
@@ -284,9 +295,8 @@ thread_local! {
     /// silence, so with no output to draw on both answer nothing), and this
     /// record is what still can. Recording the plan rather than the argument
     /// is the point: a `request` that ignored its `choices` — built the card
-    /// from `ConsentChoices::default()`, say, which is the grant card with
-    /// `Always` focused — would record the plan it actually drew (#1601
-    /// review, MED-1).
+    /// from `ConsentChoices::default()`, say, which is the four-button grant
+    /// card — would record the plan it actually drew (#1601 review, MED-1).
     static REQUESTED: RefCell<Vec<(u64, CardPlan)>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -602,10 +612,12 @@ pub fn request(
 
     window.set_visible(true);
     window.present();
-    // Focus the card's keyboard default, or explicitly nothing — see
-    // `keyboard_default`. The `set_focus(None)` is not redundant: GTK focuses
-    // the first focusable child of a freshly-presented window on its own, which
-    // on the approval card would be `Deny`.
+    // Focus explicitly nothing, on either card — `keyboard_default` answers
+    // `None` for both (Annika on #1601). The `set_focus(None)` is not
+    // redundant: GTK focuses the first focusable child of a freshly-presented
+    // window on its own, which on either card would be `Deny`. It only clears
+    // the focus; `Tab` still reaches every button. The `Some` arm is kept for
+    // a card that ever names a default; none does today.
     match plan.focus.and_then(|i| widgets.get(i)) {
         Some(btn) => {
             btn.grab_focus();
@@ -821,19 +833,23 @@ mod tests {
     }
 
     /// #487's card, pinned literally. #947 P3 made the buttons table-driven and
-    /// added a second card; this is the assertion that the first one did not
-    /// move by so much as a label, an order, a style class or a decision.
+    /// added a second card; this is the assertion that the first one's buttons
+    /// did not move by so much as a label, an order, a style class or a
+    /// decision.
     ///
-    /// The last line is the one thing #1542 item 5 changed: an unanswered
-    /// grant card used to send `Some(Deny)`, which the infobroker persisted as
-    /// a standing refusal. The buttons, their order, their classes and the
-    /// keyboard default are #487's, unchanged.
+    /// The last two lines are where it now differs from #487, and both are
+    /// deliberate: `unanswered=None` since #1542 item 5 (an unanswered grant
+    /// card used to send `Some(Deny)`, which the infobroker persisted as a
+    /// standing refusal), and `keyboard_default=none` since Annika's answer on
+    /// #1601, 2026-12-16 (it used to be `3`, `Always`, so a stray `Return`
+    /// granted an agent permanent access).
     ///
     /// Falsification: swap two labels, drop `destructive-action`, or re-order
     /// the table, and this goes red with a diff naming the row; give the grant
-    /// card its `Some(Deny)` silence rule back and the last line does.
+    /// card its `Some(Deny)` silence rule back and the last line does; give it
+    /// `Always` as its keyboard default back and the line above it does.
     #[test]
-    fn golden_card_grant_is_487_unchanged() {
+    fn golden_card_grant_keeps_487s_buttons() {
         assert_eq!(
             render_card(ConsentChoices::Grant),
             "\
@@ -841,7 +857,7 @@ Deny|Deny|destructive-action
 Allow once|AllowOnce|
 This session|AllowSession|
 Always|AllowAlways|suggested-action
-keyboard_default=3
+keyboard_default=none
 unanswered=None
 "
         );
@@ -885,17 +901,20 @@ unanswered=None
         }
     }
 
-    /// The approval card's silence rule is the one the keyboard must not be
-    /// able to route around, so no button may hold the default focus.
+    /// Neither card's silence rule may be routed around from the keyboard, so
+    /// no button on either holds the default focus (Annika on #1601,
+    /// 2026-12-16): a stray `Return` must answer nothing. The widget half is
+    /// pinned under a display by `gtk_tests`'
+    /// `no_card_opens_focused_and_tab_reaches_its_buttons`.
+    ///
+    /// Falsification: give the grant card `Always` (`Some(GRANT_CARD.len() -
+    /// 1)`) back as its default and this reds on the grant row.
     #[test]
-    fn the_approval_card_focuses_no_button() {
-        assert_eq!(keyboard_default(ConsentChoices::Approval), None);
-        // …and the grant card's default is an `Allow*`, never `Deny` (#487).
-        let idx = keyboard_default(ConsentChoices::Grant).expect("a default");
-        assert_ne!(
-            card(ConsentChoices::Grant)[idx].decision,
-            ConsentDecision::Deny
-        );
+    fn no_card_focuses_a_button() {
+        for choices in [ConsentChoices::Grant, ConsentChoices::Approval] {
+            assert_eq!(keyboard_default(choices), None, "{choices:?}");
+            assert_eq!(plan(choices).focus, None, "{choices:?}");
+        }
     }
 
     /// #487's sentence, unchanged whenever a datasource is named.

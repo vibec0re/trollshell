@@ -58,15 +58,16 @@ pub(crate) const REFRESH_WHILE_OPEN: Duration = Duration::from_secs(30);
 
 // Also duplicated in `hytte-plugin-caw/src/ingredients.rs` (differs on
 // purpose: 20 / 5s / 15s). Two independent implementations of the same BVG
-// fetch (the native `hytte-services` one was retired in #1709), because the
-// plugin crates can't link `hytte-services` — that would drag libpipewire +
-// evolution-data-server into a plugin. #826
+// fetch (the native `hytte-services` one was retired in #1709). Duplicated
+// rather than shared because this crate is `[[bin]]`-only: it has no library
+// target for caw to depend on. #826
 
 /// How many departures to request. Larger than the display count so a
-/// direction/line filter still has enough rows to fill the list. Native
-/// `FETCH_COUNT`.
+/// direction/line filter still has enough rows to fill the list. (Was the
+/// retired native service's `FETCH_COUNT`.)
 const FETCH_COUNT: usize = 30;
-/// How many departures to display after filtering. Native `DISPLAY_COUNT`.
+/// How many departures to display after filtering. (Was the retired native
+/// service's `DISPLAY_COUNT`.)
 const DISPLAY_COUNT: usize = 8;
 
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -256,11 +257,10 @@ fn parse_response(body: &str, now_unix: i64) -> Result<Vec<Row>, String> {
 // A single, whole-shell `[departures].endpoint` key — not per-place, since
 // which transport.rest backend answers is a property of which transit network
 // you live in. Mirrors `hytte_config::places::DEPARTURES_ENDPOINT_NAMES` /
-// `resolve_departures_endpoint`, duplicated rather than linked: this plugin
-// can't pull in the shell's config crate without weighing whether that
-// belongs in a plugin binary at all (see the module doc's "three independent
-// implementations" note), and the mapping is one string literal per name —
-// easy to keep the two copies in sync by eye.
+// `resolve_departures_endpoint`. The mapping is kept as a local copy rather
+// than called through `hytte-config` (which this crate does link, for the
+// `[[place]]` schema): it is one string literal per name, easy to keep in sync
+// by eye.
 
 /// Short names transport.rest answers for out of the box.
 const ENDPOINT_NAMES: [&str; 3] = ["bvg", "vbb", "db"];

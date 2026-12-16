@@ -1277,15 +1277,26 @@ mod tests {
     #[test]
     fn a_props_pod_with_a_channel_layout_is_published_as_a_reading() {
         let mut state = an_announced_default(42, "usb");
-        fold_props_pod(&mut state, 42, &props_pod(Some(vec![0.6, 0.6]), Some(false)));
+        fold_props_pod(
+            &mut state,
+            42,
+            &props_pod(Some(vec![0.6, 0.6]), Some(false)),
+        );
         let usb = published(&state, 42).expect("usb listed");
         assert!(usb.volume_known && usb.is_default, "{usb:?}");
         assert!((usb.volume - 0.6).abs() < 1e-6, "{usb:?}");
 
         let mut state = an_announced_default(43, "silent");
-        fold_props_pod(&mut state, 43, &props_pod(Some(vec![0.0, 0.0]), Some(false)));
+        fold_props_pod(
+            &mut state,
+            43,
+            &props_pod(Some(vec![0.0, 0.0]), Some(false)),
+        );
         let silent = published(&state, 43).expect("silent listed");
-        assert!(silent.volume_known, "a 0 % reading is a reading: {silent:?}");
+        assert!(
+            silent.volume_known,
+            "a 0 % reading is a reading: {silent:?}"
+        );
         assert!(silent.volume.abs() < 1e-6, "{silent:?}");
     }
 

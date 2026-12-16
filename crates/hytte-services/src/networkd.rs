@@ -1227,7 +1227,11 @@ where
                     tokio::time::timeout(recheck(undecided), next_networkd_owner(&mut items))
                         .await
                         .is_ok();
-                undecided = if woken { 0 } else { undecided.saturating_add(1) };
+                undecided = if woken {
+                    0
+                } else {
+                    undecided.saturating_add(1)
+                };
             }
             NextRead::Failed => {
                 // The first interval, whatever came before: a failed read
@@ -2944,11 +2948,7 @@ mod tests {
                 ],
                 "{case}"
             );
-            assert_eq!(
-                started.elapsed(),
-                Duration::from_secs(210),
-                "{case}"
-            );
+            assert_eq!(started.elapsed(), Duration::from_secs(210), "{case}");
         }
     }
 
@@ -3049,11 +3049,7 @@ mod tests {
                 Some(vec!["lo".to_owned(), "eth0".to_owned()]),
                 "{case}"
             );
-            assert_eq!(
-                started.elapsed(),
-                Duration::from_secs(ends_at),
-                "{case}"
-            );
+            assert_eq!(started.elapsed(), Duration::from_secs(ends_at), "{case}");
         }
     }
 

@@ -35,11 +35,10 @@ use hytte::gtk;
 use hytte::gtk::{gdk, gio, glib, prelude::*};
 use hytte::prelude::*;
 use hytte::services::{
-    app_usage, bluetooth, bluetooth_audio, brightness, calendar, clipboard, clock, departures,
-    display_config, displays, dnd, fullscreen_inhibit, geoclue, idle_notify, mpris, netconn,
-    networkd, nightlight, niri, notifications, notifications_mute, pipewire, places,
-    power_profiles, recorder, resolved, screensaver, sensors, systemd, tasks, tray, upower, vpn,
-    wallpaper, weather, wifi, wifiscan,
+    app_usage, bluetooth, bluetooth_audio, brightness, calendar, clipboard, clock, display_config,
+    displays, dnd, fullscreen_inhibit, geoclue, idle_notify, mpris, netconn, networkd, nightlight,
+    niri, notifications, notifications_mute, pipewire, places, power_profiles, recorder, resolved,
+    screensaver, sensors, systemd, tasks, tray, upower, vpn, wallpaper, weather, wifi, wifiscan,
 };
 
 /// trollshell's argv, driven by `clap` (#1116): `--scan-aps` (the one-shot
@@ -217,11 +216,10 @@ fn main() -> hytte::ui::Result<()> {
         .with(clock::service())
         .with(wifiscan::service())
         // wifiscan + geoclue feed `places` (the location resolver); `places`
-        // must precede departures + weather, which read its shared handles in
-        // their start() to wire re-fetch-on-place-change.
+        // must precede weather, which reads its shared handles in
+        // its start() to wire re-fetch-on-place-change.
         .with(geoclue::service())
         .with(places::service())
-        .with(departures::service())
         .with(weather::service())
         .with(niri::service())
         // Screen recording (#403): drives an external wf-recorder, exposes

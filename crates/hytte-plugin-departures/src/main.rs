@@ -3,7 +3,7 @@
 //!
 //! The **first** built-in widget to move out of the shell: a pure list UI over
 //! a fully self-contained fetch loop, with no cross-widget data coupling. It
-//! ports `hytte_services::departures` + `trollshell::widgets::departures` onto
+//! ported the (since retired, #1709) `hytte_services::departures` + `trollshell::widgets::departures` onto
 //! the [`hytte_plugin`] TEA runtime — the model below, a visibility-gated
 //! poller in [`feed`], and a `ListBox` of rows in [`Board::view`].
 //!

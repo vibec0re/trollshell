@@ -49,9 +49,9 @@ use serde::Deserialize;
 
 use crate::usage::UsageBrief;
 
-// Same BVG fetch as `hytte-services/src/departures.rs` and
-// `hytte-plugin-departures/src/feed.rs` (30 / 5s / 10s, independently
-// implemented — plugins can't link `hytte-services`). This module's
+// Same BVG fetch as `hytte-plugin-departures/src/feed.rs` (30 / 5s / 10s,
+// independently implemented — plugins can't link `hytte-services`; the
+// native copy was retired in #1709). This module's
 // numbers differ on purpose: `FETCH_COUNT` is 20 (see its own comment
 // below); the read timeout is 15s because this is a once-a-day briefing
 // fetch, not a live panel, so a slow reply delays that day's briefing

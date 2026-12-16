@@ -56,11 +56,11 @@ use crate::{BoardMsg, Cmd};
 /// no-op while closed).
 pub(crate) const REFRESH_WHILE_OPEN: Duration = Duration::from_secs(30);
 
-// Also duplicated in `hytte-services/src/departures.rs` (matches these
-// values) and `hytte-plugin-caw/src/ingredients.rs` (differs on purpose:
-// 20 / 5s / 15s). Three independent implementations of the same BVG
-// fetch, because the plugin crates can't link `hytte-services` — that
-// would drag libpipewire + evolution-data-server into a plugin. #826
+// Also duplicated in `hytte-plugin-caw/src/ingredients.rs` (differs on
+// purpose: 20 / 5s / 15s). Two independent implementations of the same BVG
+// fetch (the native `hytte-services` one was retired in #1709), because the
+// plugin crates can't link `hytte-services` — that would drag libpipewire +
+// evolution-data-server into a plugin. #826
 
 /// How many departures to request. Larger than the display count so a
 /// direction/line filter still has enough rows to fill the list. Native
@@ -188,8 +188,8 @@ fn into_row(row: ApiDeparture, now_unix: i64) -> Option<Row> {
     }
 
     let planned_raw = row.planned_when.as_deref()?;
-    // Require a parseable plannedWhen (the native filter did the same until
-    // P3d/e, #1697, moves it onto jiff too, so the two agree again then).
+    // Require a parseable plannedWhen: a row whose timestamp does not parse
+    // cannot be placed on the board (the retired native filter did the same).
     if planned_raw.parse::<jiff::Timestamp>().is_err() {
         return None;
     }

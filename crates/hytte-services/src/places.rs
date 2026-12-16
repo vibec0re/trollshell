@@ -2,7 +2,7 @@
 //!
 //! A *place* is somewhere you frequent (home, office): coordinates, a Wi-Fi
 //! fingerprint (the set of network SSIDs you see there), and optional transit
-//! config (a station + line/direction filter for [`crate::departures`]).
+//! config (a station + line/direction filter for the departures plugin).
 //! Places load from `~/.config/trollshell/places.toml`; a documented default
 //! is written on first run. The file's mtime is polled, so saved edits are
 //! picked up live — the resolver re-resolves on change, no restart needed.

@@ -2778,6 +2778,87 @@ mod tests {
         assert_eq!(started.elapsed(), Duration::from_secs(55));
     }
 
+    /// A reading that waits for the bus rather than a timer ends the count
+    /// of undecided readings, so the next undecided reading is read again
+    /// [`NETWORKD_RECHECK`] later, not [`NETWORKD_RECHECK_SLOW`] (#1688, the
+    /// #1706 review's R3 and LOW-2): networkd that stops, or answers that it
+    /// manages nothing, and is then seen again is a networkd whose links may
+    /// be about to settle.
+    ///
+    /// Four undecided readings take the count to four (the fourth waits a
+    /// minute, to 90 s). The fifth read, at 90 s, finds networkd not running,
+    /// or answering with every link `unmanaged`; either waits for the bus.
+    /// networkd gains an owner at 200 s, the read it wakes is undecided, and
+    /// the managed reading after it is at 210 s.
+    ///
+    /// **Falsification:** drop `undecided = 0` from the arm that waits for
+    /// the bus and the undecided reading at 200 s waits a minute, so both
+    /// cases end at 260 s. (The wake at 200 s resets nothing itself: only a
+    /// timed wait the bus cut short does.)
+    #[tokio::test(start_paused = true)]
+    async fn a_reading_that_waits_for_the_bus_ends_the_undecided_count() {
+        let undecided = || Ok(vec![unmanaged("lo"), pending("eth0")]);
+        let settled = || Ok(vec![unmanaged("lo"), managed("eth0")]);
+        for (case, waits_for_the_bus) in [
+            ("networkd not running", not_running()),
+            (
+                "networkd managing nothing",
+                Ok(vec![unmanaged("lo"), unmanaged("eth0")]),
+            ),
+        ] {
+            let items = futures_util::stream::iter([(
+                Duration::from_secs(200),
+                noc_item(NETWORKD_NAME, "", ":1.9"),
+            )])
+            .then(|(after, item)| async move {
+                tokio::time::sleep(after).await;
+                item
+            });
+            let started = tokio::time::Instant::now();
+            let (taken, log) = drive_takeover_over(
+                LinkBackend::NetworkManager,
+                items,
+                vec![
+                    undecided(),
+                    undecided(),
+                    undecided(),
+                    undecided(),
+                    waits_for_the_bus,
+                    undecided(),
+                    settled(),
+                ],
+                NETWORKD_RECHECK_SLOW * 10,
+            )
+            .await;
+            assert_eq!(
+                taken,
+                Some(vec!["lo".to_owned(), "eth0".to_owned()]),
+                "{case}"
+            );
+            assert_eq!(
+                log,
+                [
+                    "subscribe",
+                    "rule installed",
+                    "read",
+                    "read",
+                    "read",
+                    "read",
+                    "read",
+                    "org.freedesktop.network1 owned",
+                    "read",
+                    "read",
+                ],
+                "{case}"
+            );
+            assert_eq!(
+                started.elapsed(),
+                Duration::from_secs(210),
+                "{case}"
+            );
+        }
+    }
+
     /// A read that fails for a reason other than networkd not running is
     /// read again after the re-check interval, with no owner change to wake
     /// it: networkd may be there. One that finds networkd not running waits

@@ -70,10 +70,14 @@ fn activations_file(tmp: &TempDir) -> std::path::PathBuf {
     tmp.path().join("activations")
 }
 
-/// A fresh `dbus-daemon` with a counting `org.bluez` activation file.
-async fn broker() -> Broker {
+/// A fresh `dbus-daemon` with a counting `org.bluez` activation file, which
+/// refuses match rules past `match_limit` per connection when it is `Some`.
+async fn broker(match_limit: Option<u32>) -> Broker {
     let tmp = TempDir::new().expect("a tempdir for dbus-daemon");
     let address = format!("unix:path={}", tmp.path().join("bus").display());
+    let limit = match_limit.map_or_else(String::new, |n| {
+        format!(r#"<limit name="max_match_rules_per_connection">{n}</limit>"#)
+    });
     let services = tmp.path().join("services");
     std::fs::create_dir(&services).expect("create the service directory");
     std::fs::write(
@@ -95,6 +99,7 @@ async fn broker() -> Broker {
   <type>session</type>
   <listen>{address}</listen>
   <auth>EXTERNAL</auth>
+  {limit}
   <servicedir>{}</servicedir>
   <policy context="default">
     <allow send_destination="*" eavesdrop="true"/>
@@ -147,10 +152,11 @@ fn in_child(test: &str) -> Option<String> {
         .then(|| std::env::var("DBUS_SYSTEM_BUS_ADDRESS").expect("the broker's address"))
 }
 
-/// Run `test` in a re-exec'd child whose system bus is a fresh broker.
-async fn run_in_child(test: &str) {
+/// Run `test` in a re-exec'd child whose system bus is a fresh broker, set up
+/// with `match_limit` ([`broker`]).
+async fn run_in_child(test: &str, match_limit: Option<u32>) {
     let name = test_name(test);
-    let bus = broker().await;
+    let bus = broker(match_limit).await;
     let no_session = format!("unix:path={}", bus.tmp.path().join("no-session").display());
     let out = tokio::time::timeout(
         CHILD_BUDGET,
@@ -210,6 +216,42 @@ struct FakeBluez {
 }
 
 async fn fake_bluez(address: &str, leave_on_register: bool) -> FakeBluez {
+    let fake = serve_agent_manager(address, leave_on_register).await;
+    fake.conn
+        .request_name("org.bluez")
+        .await
+        .expect("own org.bluez");
+    fake
+}
+
+/// [`fake_bluez`] for a broker that refuses every match rule. zbus's
+/// `request_name` adds two (`NameAcquired`, `NameLost`) before it asks, so
+/// there it fails; this takes `org.bluez` with a bare `RequestName` instead.
+/// zbus's `release_name` gives up only what `request_name` took, so this one
+/// owns `org.bluez` until its connection goes.
+async fn fake_bluez_without_rules(address: &str) -> FakeBluez {
+    /// `DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER`.
+    const PRIMARY_OWNER: u32 = 1;
+    let fake = serve_agent_manager(address, false).await;
+    let reply = fake
+        .conn
+        .call_method(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus"),
+            "RequestName",
+            &("org.bluez", 0_u32),
+        )
+        .await
+        .expect("RequestName org.bluez");
+    let reply: u32 = reply.body().deserialize().expect("RequestName's reply");
+    assert_eq!(reply, PRIMARY_OWNER, "the scripted bluez owns org.bluez");
+    fake
+}
+
+/// A connection that answers `AgentManager1`'s two calls, as [`fake_bluez`]
+/// describes, and owns nothing yet. Its responder adds no match rule.
+async fn serve_agent_manager(address: &str, leave_on_register: bool) -> FakeBluez {
     let conn = zbus::connection::Builder::address(address)
         .build()
         .await
@@ -238,7 +280,6 @@ async fn fake_bluez(address: &str, leave_on_register: bool) -> FakeBluez {
             let _ = task_conn.reply(&hdr, &()).await;
         }
     });
-    conn.request_name("org.bluez").await.expect("own org.bluez");
     FakeBluez { conn, calls }
 }
 
@@ -278,7 +319,7 @@ async fn until(what: &str, done: impl Fn() -> bool) {
 async fn the_registration_never_starts_bluetoothd() {
     const TEST: &str = "the_registration_never_starts_bluetoothd";
     let Some(address) = in_child(TEST) else {
-        return run_in_child(TEST).await;
+        return run_in_child(TEST, None).await;
     };
 
     let unowned = super::register_agent_once().await;
@@ -338,7 +379,7 @@ async fn the_registration_never_starts_bluetoothd() {
 async fn the_agent_registers_with_a_bluetoothd_that_starts_later() {
     const TEST: &str = "the_agent_registers_with_a_bluetoothd_that_starts_later";
     let Some(address) = in_child(TEST) else {
-        return run_in_child(TEST).await;
+        return run_in_child(TEST, None).await;
     };
 
     let answered = Arc::new(AtomicU32::new(0));
@@ -374,10 +415,14 @@ async fn the_agent_registers_with_a_bluetoothd_that_starts_later() {
         "the start-up registration started bluetoothd"
     );
 
-    // bluetoothd starts.
+    // bluetoothd starts. Its `NameOwnerChanged` registers, and so may the
+    // loop's repeat of the start-up registration (#1680) if this start
+    // beats it, so there can be more than one `RegisterAgent`. Registered
+    // means a `RequestDefaultAgent`, which only follows a `RegisterAgent`
+    // that was taken.
     let fake = fake_bluez(&address, false).await;
     until("the agent registered with the new bluetoothd", || {
-        fake.calls() == ["RegisterAgent", "RequestDefaultAgent"]
+        fake.calls().last().map(String::as_str) == Some("RequestDefaultAgent")
     })
     .await;
     assert_eq!(activations(), 0, "nothing was started on the way");
@@ -394,6 +439,65 @@ async fn the_agent_registers_with_a_bluetoothd_that_starts_later() {
         "the control: a plain call starts bluetoothd ({:?})",
         plain.err()
     );
+    registering.abort();
+    println!("{CHILD_OK} {}", test_name(TEST));
+}
+
+/// On a bus that refuses the owner subscription's match rule, the agent
+/// still registers with a running bluetoothd (#1680). The broker allows no
+/// match rule at all (`max_match_rules_per_connection` 0), so the rule
+/// `agent_loop` follows bluetoothd by is never installed; the test checks
+/// that. From #1652 until #1680 the start-up registration waited for that
+/// rule, with no deadline, so the agent was never registered.
+///
+/// The loop runs on `run_agent`'s own pieces, as in
+/// `the_agent_registers_with_a_bluetoothd_that_starts_later`.
+///
+/// **Falsification:** put `rule.subscribed().await` back in front of the
+/// start-up registration and the agent never registers.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_agent_registers_on_a_bus_that_refuses_the_owner_rule() {
+    const TEST: &str = "the_agent_registers_on_a_bus_that_refuses_the_owner_rule";
+    let Some(address) = in_child(TEST) else {
+        return run_in_child(TEST, Some(0)).await;
+    };
+
+    // bluetoothd is running when the shell starts.
+    let fake = fake_bluez_without_rules(&address).await;
+    let owner_sub = crate::bluetooth::devices::name_owner_changed();
+    let registering = {
+        let owner_sub = owner_sub.clone();
+        tokio::spawn(async move {
+            let mut owner_items = owner_sub.items();
+            super::agent_loop(
+                &owner_sub,
+                &mut owner_items,
+                super::register_agent_once,
+                crate::bluetooth::devices::bluez_has_owner,
+                crate::wifi::nm_registrar::REGISTER_RETRY,
+            )
+            .await;
+        })
+    };
+    until("the agent registered with the running bluetoothd", || {
+        fake.calls() == ["RegisterAgent", "RequestDefaultAgent"]
+    })
+    .await;
+
+    // The control: the broker refused the rule, so the registration above
+    // did not wait for it.
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), owner_sub.subscribed())
+            .await
+            .is_err(),
+        "the broker installed the owner rule, so this test shows nothing"
+    );
+    assert_eq!(
+        fake.calls(),
+        ["RegisterAgent", "RequestDefaultAgent"],
+        "the agent registered more than once with no rule to wake it"
+    );
+    assert_eq!(activations(), 0, "nothing was started on the way");
     registering.abort();
     println!("{CHILD_OK} {}", test_name(TEST));
 }

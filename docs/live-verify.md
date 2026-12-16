@@ -5459,6 +5459,24 @@ color-scheme` → `'prefer-light'`), open the Settings drawer: the "Dark
   4. On a networkd-managed box nothing changes: start-up picks networkd, and
      `systemctl restart systemd-networkd` keeps the panel on networkd.
 
+- [ ] **(#1688)** systemd's own `.network` files do not make networkd the
+      link source. Use a NixOS box on NetworkManager with a container that
+      has `privateNetwork = true` running, and start networkd
+      (`sudo systemctl start systemd-networkd`). `networkctl list` shows the
+      container's `ve-<name>` link `configured` and every other link
+      `unmanaged`, and `networkctl status ve-<name>` names a Network File
+      under the systemd package's own
+      `/nix/store/…-systemd-…/lib/systemd/network/`. With
+      `journalctl --user -fu trollshell` open:
+  1. `systemctl --user restart trollshell`. The probe logs "networkd
+     manages none of its links; checking NetworkManager", and the panel's
+     links come from NetworkManager.
+  2. Copy that file to `/run/systemd/network/` and run
+     `sudo networkctl reload`. `networkctl status ve-<name>` now names the
+     `/run` copy, which is the operator's. Restart the shell: there is no
+     "checking NetworkManager" line, and the panel's links are networkd's.
+     Remove the copy and run `sudo networkctl reload` again afterwards.
+
 ## Wi-Fi (NetworkManager)
 
 - [ ] **(#579)** Join a **never-before-seen WPA2 network** from the Wi-Fi

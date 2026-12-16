@@ -2288,21 +2288,30 @@ pub fn offset_map(tz: &jiff::tz::TimeZone) -> impl Fn(i64) -> Option<i32> + '_ {
 /// floating `DTSTART` by (#1554), not a copy of it. Since #1590 the calendar
 /// reads a resolved `TZID` `DTSTART` by it too, in that `TZID`'s libical zone.
 ///
-/// The sub-second part of `wall` is dropped. `None` when the zone has no
-/// usable offset where the rule looks (within a day of `wall`), or in a gap
-/// when it has none a day before; or when the answer is outside jiff's
+/// The sub-second part of `wall` is dropped (floored). `None` when the zone
+/// has no usable offset where the rule looks (within a day of `wall`), or in
+/// a gap when it has none a day before; or when the answer is outside jiff's
 /// [`Timestamp`](jiff::Timestamp) range, which is checked here rather than
 /// left to the map: at the far end of the range the map has no offset a day
 /// past `wall` and none at the instant `wall` names, so the rule sees a gap
 /// even in a fixed-offset zone and reads `wall` with the offset a day
 /// earlier, past the range's end (−05:00 at 9999-12-30T21:00 named
 /// 9999-12-31T02:00Z, four hours past `Timestamp::MAX`; #1703 review).
+///
+/// Every wall clock in jiff's civil range is read, and only that range check
+/// decides at the ends: `wall` is counted in seconds on the civil calendar
+/// ([`wall_seconds`]), not as a `Timestamp`, whose range is narrower. Until
+/// #1696 it was read as a UTC `Timestamp` first, so a wall clock after
+/// 9999-12-30T22:00 had no instant even in a zone east of UTC where the
+/// instant it names is inside the range (+05:00 at 9999-12-30T23:00 names
+/// 9999-12-30T18:00Z), and likewise one before −9999-01-02T01:59:59 west of
+/// UTC (#1703 re-review). Pinned by
+/// `tests::a_wall_clock_past_the_ends_of_utc_still_names_its_instant`.
 pub fn wall_clock_to_unix(
     offset_at: impl Fn(i64) -> Option<i32>,
     wall: jiff::civil::DateTime,
 ) -> Option<i64> {
-    // The wall clock as seconds since the epoch, read as if it were UTC.
-    let wall = jiff::tz::Offset::UTC.to_timestamp(wall).ok()?.as_second();
+    let wall = wall_seconds(wall);
     let offset = match local_offsets(wall, offset_at) {
         LocalOffsets::Single(offset)
         | LocalOffsets::Fold {
@@ -2313,6 +2322,21 @@ pub fn wall_clock_to_unix(
     let unix = wall.checked_sub(i64::from(offset))?;
     jiff::Timestamp::from_second(unix).ok()?;
     Some(unix)
+}
+
+/// `wall` as whole seconds since 1970-01-01T00:00 on the same civil calendar,
+/// i.e. read as if it were UTC, its sub-second part floored away. Total over
+/// jiff's civil range (−9999-01-01 to 9999-12-31), which reaches a little
+/// past its [`Timestamp`](jiff::Timestamp) range at each end, so
+/// [`wall_clock_to_unix`] can read every wall clock it is handed.
+fn wall_seconds(wall: jiff::civil::DateTime) -> i64 {
+    const EPOCH: jiff::civil::Date = jiff::civil::Date::constant(1970, 1, 1);
+    // A civil day is exactly 24 hours.
+    let days = wall.date().duration_since(EPOCH).as_hours() / 24;
+    days * 86_400
+        + i64::from(wall.hour()) * 3_600
+        + i64::from(wall.minute()) * 60
+        + i64::from(wall.second())
 }
 
 /// How far either side of a wall clock [`local_offsets`] samples a zone's
@@ -4379,6 +4403,80 @@ mod tests {
                 "{east:?}: a second before the first instant"
             );
             assert_eq!(read(&east, first_wall), Some(first), "{east:?}: the first");
+        }
+    }
+
+    /// A wall clock past the ends of jiff's UTC readings still names its
+    /// instant where that instant is inside the range (#1703 re-review):
+    /// `wall_clock_to_unix` read the wall clock as a UTC `Timestamp` first,
+    /// so +05:00 at 9999-12-30T23:00 (9999-12-30T18:00Z) had no instant, nor
+    /// did +12:00 at 9999-12-31T10:00, which names the last second jiff has.
+    /// Mirrored at the other end in −12:00, and the sub-second part floors
+    /// before 1970 (it rounded toward the epoch). Fixed offsets and the same
+    /// zones as POSIX rules, so no tzdata is needed.
+    #[test]
+    fn a_wall_clock_past_the_ends_of_utc_still_names_its_instant() {
+        let second = jiff::SignedDuration::from_secs(1);
+        let last = jiff::Timestamp::MAX.as_second();
+        let first = jiff::Timestamp::MIN.as_second();
+        let fixed = |hours: i32| {
+            jiff::tz::Offset::from_seconds(hours * 3_600)
+                .unwrap()
+                .to_time_zone()
+        };
+        for (plus_5, plus_12, minus_12) in [
+            (fixed(5), fixed(12), fixed(-12)),
+            (
+                jiff::tz::TimeZone::posix("<+05>-5").unwrap(),
+                jiff::tz::TimeZone::posix("<+12>-12").unwrap(),
+                jiff::tz::TimeZone::posix("<-12>12").unwrap(),
+            ),
+        ] {
+            let read = |tz: &jiff::tz::TimeZone, wall: jiff::civil::DateTime| {
+                super::wall_clock_to_unix(super::offset_map(tz), wall)
+            };
+            let late = jiff::civil::date(9999, 12, 30).at(23, 0, 0, 0);
+            assert!(
+                jiff::tz::Offset::UTC.to_timestamp(late).is_err(),
+                "fixture: 9999-12-30T23:00 read as UTC is past the range"
+            );
+            assert_eq!(
+                read(&plus_5, late),
+                Some(last - 4 * 3_600),
+                "{plus_5:?}: 9999-12-30T18:00Z"
+            );
+            let last_wall = jiff::civil::date(9999, 12, 31).at(10, 0, 0, 0);
+            assert_eq!(read(&plus_12, last_wall), Some(last), "{plus_12:?}");
+            assert_eq!(
+                read(&plus_12, last_wall.checked_add(second).unwrap()),
+                None,
+                "{plus_12:?}: a second past the last instant"
+            );
+            let first_wall = jiff::tz::Offset::from_seconds(-12 * 3_600)
+                .unwrap()
+                .to_datetime(jiff::Timestamp::MIN);
+            assert!(
+                jiff::tz::Offset::UTC.to_timestamp(first_wall).is_err(),
+                "fixture: the first wall clock in −12:00 read as UTC is before the range"
+            );
+            assert_eq!(read(&minus_12, first_wall), Some(first), "{minus_12:?}");
+            assert_eq!(
+                read(&minus_12, first_wall.checked_sub(second).unwrap()),
+                None,
+                "{minus_12:?}: a second before the first instant"
+            );
+        }
+        let utc = jiff::tz::TimeZone::UTC;
+        for (wall, want) in [
+            (jiff::civil::date(1969, 12, 31).at(23, 59, 59, 500_000_000), -1),
+            (jiff::civil::date(1970, 1, 1).at(0, 0, 0, 999_999_999), 0),
+            (jiff::civil::date(2026, 7, 22).at(9, 0, 0, 1), 1_784_710_800),
+        ] {
+            assert_eq!(
+                super::wall_clock_to_unix(super::offset_map(&utc), wall),
+                Some(want),
+                "{wall}"
+            );
         }
     }
 

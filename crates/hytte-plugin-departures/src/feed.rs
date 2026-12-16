@@ -682,8 +682,7 @@ mod tests {
         ];
         let now = ts("2030-01-01T15:00:00Z");
         for (raw, unix) in accepted {
-            let r = into_row(row_planned(raw), now)
-                .unwrap_or_else(|| panic!("{raw} must be kept"));
+            let r = into_row(row_planned(raw), now).unwrap_or_else(|| panic!("{raw} must be kept"));
             assert_eq!(r.actual_unix, unix, "{raw}");
         }
         for raw in [

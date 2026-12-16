@@ -530,8 +530,12 @@ impl NetworkFile {
 ///
 /// - `/usr/lib/systemd/network/`, and `/lib/systemd/network/` on a distro
 ///   that still splits `/usr`;
-/// - `/nix/store/<hash>-systemd<…>/lib/systemd/network/`: the `systemd`
-///   package's own directory, and no other package's.
+/// - `/nix/store/<hash>-systemd-<version>/lib/systemd/network/`, or
+///   `systemd-minimal-<version>` (the two nixpkgs `pname`s of the systemd
+///   package, `pkgs/os-specific/linux/systemd/default.nix`'s
+///   `pname ? "systemd"` and `systemdMinimal`'s in `all-packages.nix`):
+///   the systemd package's own directory, and no other package's, however
+///   like systemd its name reads (`systemd-netcfg`, `systemdunits`).
 ///
 /// Everything else counts as an operator's, which keeps the rule
 /// conservative:
@@ -558,11 +562,20 @@ fn is_systemd_vendor_path(path: &str) -> bool {
         .is_some_and(|(package, rest)| {
             package
                 .split_once('-')
-                .is_some_and(|(hash, name)| hash.len() == 32 && name.starts_with("systemd"))
+                .is_some_and(|(hash, name)| hash.len() == 32 && is_systemd_store_name(name))
                 && rest
                     .strip_prefix("lib/systemd/network/")
                     .is_some_and(|file| !file.is_empty())
         })
+}
+
+/// Whether `name`, a store path's name after its hash, is the systemd
+/// package's: `systemd-` or `systemd-minimal-`, then a version, which
+/// starts with a digit ([`is_systemd_vendor_path`]).
+fn is_systemd_store_name(name: &str) -> bool {
+    name.strip_prefix("systemd-")
+        .map(|rest| rest.strip_prefix("minimal-").unwrap_or(rest))
+        .is_some_and(|version| version.starts_with(|c: char| c.is_ascii_digit()))
 }
 
 /// One link as networkd listed it: the [`Link`] the panel renders, and what
@@ -1032,14 +1045,17 @@ async fn listen_forever(
 
 // ── A networkd that starts after the shell (#1680) ───────────────────────────
 
-/// How soon [`until_networkd_takes_over`] first reads networkd's links again
+/// How soon [`until_networkd_takes_over`] reads networkd's links again
 /// without having been woken: after a read that failed for a reason other
-/// than networkd not running, and after a reading with a link networkd has
-/// not decided about yet ([`Manages::NotYet`], #1688). `bluetooth`'s
-/// `BLUEZ_RECHECK` and `wifi`'s `IWD_RECHECK` are the same number for their
-/// owner waits. After [`NETWORKD_RECHECK_FAST_TRIES`] undecided readings in
-/// a row it is [`NETWORKD_RECHECK_SLOW`] instead ([`recheck_after`]); a read
-/// that failed is always read again after this.
+/// than networkd not running, every time, and after the first
+/// [`NETWORKD_RECHECK_FAST_TRIES`] readings in a row with a link networkd
+/// has not decided about yet ([`Manages::NotYet`], #1688).
+///
+/// A failed read is read again on the same terms as `bluetooth`'s
+/// `BLUEZ_RECHECK` and `wifi`'s `IWD_RECHECK` re-ask for their owner waits:
+/// the same 10 s, every time, with no back-off. Only undecided readings,
+/// which those waits have no counterpart of, slow down to
+/// [`NETWORKD_RECHECK_SLOW`] ([`recheck_after`]).
 const NETWORKD_RECHECK: Duration = Duration::from_secs(10);
 
 /// How many undecided readings in a row ([`Manages::NotYet`])
@@ -1502,8 +1518,18 @@ async fn read_networkd_links() -> Result<Vec<NetworkdLink>> {
         };
 
         // The `Describe` method returns a JSON blob; parse addresses & routes.
+        // An empty one is what a failed `Describe` leaves (networkd answers
+        // a JSON object), which has warned above already, so its parse
+        // failure is only debug: a networkd whose `Describe` always fails
+        // logs one warning per link per read, not two.
         let parsed = parse_describe(&describe_json)
-            .inspect_err(|e| tracing::warn!(error = ?e, link = %name, "networkd Describe JSON parse failed; treating link as address-less"))
+            .inspect_err(|e| {
+                if describe_json.is_empty() {
+                    tracing::debug!(error = ?e, link = %name, "networkd Describe JSON parse failed; treating link as address-less");
+                } else {
+                    tracing::warn!(error = ?e, link = %name, "networkd Describe JSON parse failed; treating link as address-less");
+                }
+            })
             .unwrap_or_default();
 
         out.push(NetworkdLink {
@@ -2126,7 +2152,8 @@ mod tests {
     /// **Falsification:** match any `…/lib/systemd/network/` and the
     /// `/usr/local` and other-package rows fail; match on the file name
     /// (`80-container-*`) and the `/etc` and `/run` copies do; drop the store
-    /// arm and the `NixOS` rows do.
+    /// arm and the `NixOS` rows do; accept any store name that starts
+    /// `systemd` and the look-alike rows do.
     #[test]
     fn which_paths_are_systemds_own() {
         for (path, own) in [
@@ -2158,6 +2185,27 @@ mod tests {
             ),
             (
                 "/nix/store/short-systemd-262.2/lib/systemd/network/x.network",
+                false,
+            ),
+            // Store names that read like systemd's and are other packages'.
+            (
+                "/nix/store/b5yhqk2c0mj9c4z0dp3ivzy5mxb1hv6k-systemd-netcfg/lib/systemd/network/40-eth0.network",
+                false,
+            ),
+            (
+                "/nix/store/b5yhqk2c0mj9c4z0dp3ivzy5mxb1hv6k-systemd-wait-0.1.0/lib/systemd/network/40-eth0.network",
+                false,
+            ),
+            (
+                "/nix/store/b5yhqk2c0mj9c4z0dp3ivzy5mxb1hv6k-systemdunits/lib/systemd/network/40-eth0.network",
+                false,
+            ),
+            (
+                "/nix/store/b5yhqk2c0mj9c4z0dp3ivzy5mxb1hv6k-systemd-minimal-libs-262.2/lib/systemd/network/40-eth0.network",
+                false,
+            ),
+            (
+                "/nix/store/b5yhqk2c0mj9c4z0dp3ivzy5mxb1hv6k-systemd/lib/systemd/network/40-eth0.network",
                 false,
             ),
             ("/usr/lib/systemd/network/", false),

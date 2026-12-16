@@ -49,7 +49,7 @@ use std::sync::mpsc;
 use std::sync::{OnceLock, PoisonError, RwLock};
 use std::time::Duration as StdDuration;
 
-use chrono::{DateTime, Local, NaiveDateTime, TimeZone};
+use chrono::{DateTime, Local, NaiveDateTime};
 use futures_signals::signal::{Mutable, Signal};
 use hytte_ecal::sys::ECalClientSourceType;
 use hytte_ecal::{CalClient, CalClientView, MainContext, Registry, Source, Waker};
@@ -865,14 +865,21 @@ fn sort_tasks(a: &Task, b: &Task) -> std::cmp::Ordering {
     }
 }
 
+/// A task's `DUE` in the viewer's zone (jiff's
+/// [`TimeZone::system`](jiff::tz::TimeZone::system)) by [`dpt_to_zone`], as
+/// the chrono `DateTime<Local>` [`Task`] still holds until #1696: a plain UTC
+/// → local reading of the instant, with no DST choice left to make
+/// ([`local_datetime`](crate::calendar::local_datetime)).
 fn dpt_to_local(dpt: DatePerhapsTime) -> Option<(DateTime<Local>, bool)> {
-    dpt_to_zone(dpt, &Local)
+    let (due, all_day) = dpt_to_zone(dpt, &jiff::tz::TimeZone::system())?;
+    Some((crate::calendar::local_datetime(due)?, all_day))
 }
 
-/// [`dpt_to_local`] in an explicit zone, so the DST edges can be tested
-/// against real zones without touching the process-wide `TZ`. Each arm used
-/// to build its instant with `.single()?`, which is `None` when the wall
-/// clock happens twice or never, and `None` here is "no due date" (#1554):
+/// [`dpt_to_local`] in an explicit viewer zone `tz`, so the DST edges can be
+/// tested against real zones without touching the process-wide `TZ`. Each
+/// arm used to build its instant with `.single()?`, which is `None` when the
+/// wall clock happens twice or never, and `None` here is "no due date"
+/// (#1554):
 ///
 /// - A date-only `DUE` is the first instant of that day,
 ///   [`local_midnight`](crate::calendar::local_midnight): the earlier
@@ -883,36 +890,46 @@ fn dpt_to_local(dpt: DatePerhapsTime) -> Option<(DateTime<Local>, bool)> {
 ///   the gap in a gap, and at a fold's upper bound the instant that reads it
 ///   (#1579).
 /// - A `TZID` `DUE` is read by that same rule **in its own zone** (#1588),
-///   resolved with chrono-tz the way icalendar's `try_into_utc` resolves it.
-///   That call took `.single()` in the task's zone, so a wall clock in that
-///   zone's fold or gap fell through to the viewer's zone: a
-///   `TZID=America/Chicago` 01:30 on 2026-11-01, viewed from New York, read 05:30Z
-///   instead of 06:30Z (01:30 CDT). Off a transition, the rule's answer is
-///   `.single()`'s, so nothing else moves. A `TZID` chrono-tz does not know (a
+///   resolved against the host tzdb by jiff's
+///   [`TimeZone::get`](jiff::tz::TimeZone::get) (#1694). Until #1588 a
+///   `TZID=America/Chicago` 01:30 on 2026-11-01, in Chicago's fold, fell
+///   through to the viewer's zone: viewed from New York it read 05:30Z
+///   instead of 06:30Z (01:30 CDT). A `TZID` the tzdb does not know (a
 ///   Windows zone name, say) is read in the viewer's zone, like a floating
 ///   time. libical's own spelling of a builtin zone,
 ///   `/freeassociation.sourceforge.net/America/Chicago` (what Evolution
 ///   writes), is first reduced to the bare IANA name by [`bare_tzid`], so it
 ///   resolves like the plain one (#1590).
 ///
-/// `None` only when the instant is outside chrono's range.
-fn dpt_to_zone<Tz: TimeZone>(dpt: DatePerhapsTime, tz: &Tz) -> Option<(DateTime<Tz>, bool)> {
+/// Since #1694 the `TZID` is read in the **host's** tzdb, the one libical
+/// reads an event's `TZID` in, where until then chrono-tz's bundled copy
+/// lagged it (2025b against the host's 2026f, #1685): a task and an event
+/// with the same `TZID` and wall clock now name the same instant in every
+/// zone, including the ones whose rules changed after chrono-tz's copy. And
+/// the name is matched without regard to case, as jiff matches it.
+///
+/// `None` only when the instant is outside jiff's range.
+fn dpt_to_zone(dpt: DatePerhapsTime, tz: &jiff::tz::TimeZone) -> Option<(jiff::Timestamp, bool)> {
     match dpt {
-        DatePerhapsTime::Date(d) => Some((crate::calendar::local_midnight(d, tz), true)),
+        DatePerhapsTime::Date(d) => Some((
+            crate::calendar::local_midnight(civil_date(d)?, tz).timestamp(),
+            true,
+        )),
         DatePerhapsTime::DateTime(cdt) => match cdt {
-            CalendarDateTime::Utc(dt) => Some((dt.with_timezone(tz), false)),
-            CalendarDateTime::Floating(naive) => Some((wall_clock_in(tz, naive)?, false)),
-            // The zone is resolved here rather than after `try_into_utc`
-            // answers `None`: that `None` means either "unknown zone" or "a
-            // fold or gap in a known one", so telling them apart would parse
-            // the `TZID` a second time, and leave two rules for one zone.
-            CalendarDateTime::WithTimezone { date_time, tzid } => bare_tzid(&tzid)
-                .parse::<chrono_tz::Tz>()
-                .ok()
-                .and_then(|own| wall_clock_in(&own, date_time))
-                .map(|at| at.with_timezone(tz))
-                .or_else(|| wall_clock_in(tz, date_time))
-                .map(|at| (at, false)),
+            CalendarDateTime::Utc(dt) => Some((utc_timestamp(dt)?, false)),
+            CalendarDateTime::Floating(naive) => {
+                Some((wall_clock_in(tz, civil_datetime(naive)?)?, false))
+            }
+            // The `TZID`'s own zone, else (a name the tzdb does not know) the
+            // viewer's, by one rule either way.
+            CalendarDateTime::WithTimezone { date_time, tzid } => {
+                let wall = civil_datetime(date_time)?;
+                jiff::tz::TimeZone::get(bare_tzid(&tzid))
+                    .ok()
+                    .and_then(|own| wall_clock_in(&own, wall))
+                    .or_else(|| wall_clock_in(tz, wall))
+                    .map(|at| (at, false))
+            }
         },
     }
 }
@@ -924,22 +941,63 @@ fn dpt_to_zone<Tz: TimeZone>(dpt: DatePerhapsTime, tz: &Tz) -> Option<(DateTime<
 /// `icaltimezone.c`; the shipped `libical.so` also carries the
 /// `/freeassociation.sourceforge.net/Tzfile/` form its
 /// `icaltimezone_get_builtin_timezone_from_tzid` accepts), and Evolution takes
-/// its zones from that table, so its `TZID`s carry the prefix. chrono-tz parses
-/// only the bare name, here and in icalendar's own `try_into_utc`, so without
-/// this such a due fell back to the viewer's zone on every day, not just at a
-/// transition. The other `/…/` strings in that binary (`/citadel.org/`) belong
-/// to other generators, not libical's builtin table. Any other `TZID` is
-/// returned unchanged.
+/// its zones from that table, so its `TZID`s carry the prefix. jiff's
+/// [`TimeZone::get`](jiff::tz::TimeZone::get) looks up only the bare name (as
+/// chrono-tz did before #1694), so without this such a due fell back to the
+/// viewer's zone on every day, not just at a transition. The other `/…/`
+/// strings in that binary (`/citadel.org/`) belong to other generators, not
+/// libical's builtin table. Any other `TZID` is returned unchanged.
 fn bare_tzid(tzid: &str) -> &str {
     tzid.strip_prefix("/freeassociation.sourceforge.net/")
         .map_or(tzid, |rest| rest.strip_prefix("Tzfile/").unwrap_or(rest))
 }
 
-/// The instant the wall clock `naive` names in `tz`, by
-/// [`hytte_ecal::wall_clock_to_unix`]'s rule.
-fn wall_clock_in<Tz: TimeZone>(tz: &Tz, naive: NaiveDateTime) -> Option<DateTime<Tz>> {
-    let unix = hytte_ecal::wall_clock_to_unix(tz, naive)?;
-    DateTime::from_timestamp(unix, 0).map(|utc| utc.with_timezone(tz))
+/// The instant the wall clock `wall` names in `tz`, by
+/// [`hytte_ecal::wall_clock_to_unix`]'s rule over `tz`'s UTC → offset map
+/// ([`hytte_ecal::offset_map`]).
+fn wall_clock_in(tz: &jiff::tz::TimeZone, wall: jiff::civil::DateTime) -> Option<jiff::Timestamp> {
+    let unix = hytte_ecal::wall_clock_to_unix(hytte_ecal::offset_map(tz), wall)?;
+    jiff::Timestamp::from_second(unix).ok()
+}
+
+// ── The `icalendar` boundary ─────────────────────────────────────────────────
+//
+// `icalendar` hands a `DUE` back in chrono's types and has no jiff option, so
+// it stays on chrono (#1685); these three are where its values cross into the
+// jiff time-zone core. Each is exact: chrono's and jiff's civil types name the
+// same proleptic Gregorian dates and times, and an instant is an instant.
+
+/// A `DUE` date as a jiff date. `None` outside jiff's range (years −9999 to
+/// 9999), which chrono's is wider than.
+fn civil_date(date: chrono::NaiveDate) -> Option<jiff::civil::Date> {
+    use chrono::Datelike as _;
+    jiff::civil::Date::new(
+        i16::try_from(date.year()).ok()?,
+        i8::try_from(date.month()).ok()?,
+        i8::try_from(date.day()).ok()?,
+    )
+    .ok()
+}
+
+/// A `DUE` wall clock as a jiff civil datetime, to the nanosecond. chrono
+/// spells a leap second as a nanosecond count past 999 999 999, which jiff
+/// has no room for: that one is read as the last nanosecond of its second.
+fn civil_datetime(wall: NaiveDateTime) -> Option<jiff::civil::DateTime> {
+    use chrono::Timelike as _;
+    let time = jiff::civil::Time::new(
+        i8::try_from(wall.hour()).ok()?,
+        i8::try_from(wall.minute()).ok()?,
+        i8::try_from(wall.second()).ok()?,
+        i32::try_from(wall.nanosecond().min(999_999_999)).ok()?,
+    )
+    .ok()?;
+    Some(civil_date(wall.date())?.to_datetime(time))
+}
+
+/// A UTC `DUE` (`…Z`) as a jiff instant, to the nanosecond.
+fn utc_timestamp(at: DateTime<chrono::Utc>) -> Option<jiff::Timestamp> {
+    let nanos = at.timestamp_subsec_nanos().min(999_999_999);
+    jiff::Timestamp::new(at.timestamp(), i32::try_from(nanos).ok()?).ok()
 }
 
 fn date_perhaps_time_from_local(dt: DateTime<Local>) -> DatePerhapsTime {
@@ -1064,7 +1122,7 @@ fn overdue_label(delta_days: i64, day_label_str: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Duration;
+    use chrono::{Duration, TimeZone as _};
 
     fn task_with(due: Option<DateTime<Local>>) -> Task {
         Task {
@@ -1177,10 +1235,16 @@ mod tests {
     // ── A due on a DST transition (#1554, #1579) ─────────────────────────
     //
     // `dpt_to_zone` is the zone-parameterised half of `dpt_to_local`, so the
-    // hermetic tests drive it with chrono-tz zones instead of `Local`. Those
-    // never report a fold at its upper bound, which only the real `Local`
-    // does; `a_due_on_a_transition_resolves_in_local` covers that case.
+    // hermetic tests drive it with explicit jiff zones instead of the system
+    // zone: IANA ones from the host tzdb (skipped without zoneinfo, failed
+    // without it under `TROLLSHELL_REQUIRE_TZDATA=1`, #1595), and Havana's
+    // 2026 rules as a POSIX string no tzdb release can change.
+    // `a_due_on_a_transition_resolves_in_local` covers the system zone itself.
 
+    use crate::calendar::local_midnight_tests::{havana, tzdb_zone_or_skip, tzdb_zones_or_skip};
+    use jiff::tz::AmbiguousOffset;
+
+    /// A due's wall clock as icalendar hands it back.
     fn naive(y: i32, m: u32, d: u32, h: u32, mi: u32) -> NaiveDateTime {
         chrono::NaiveDate::from_ymd_opt(y, m, d)
             .unwrap()
@@ -1188,8 +1252,11 @@ mod tests {
             .unwrap()
     }
 
-    fn utc(y: i32, m: u32, d: u32, h: u32, mi: u32) -> DateTime<chrono::Utc> {
-        chrono::Utc.with_ymd_and_hms(y, m, d, h, mi, 0).unwrap()
+    /// The instant `y-m-d h:mi` UTC.
+    fn utc(y: i16, m: i8, d: i8, h: i8, mi: i8) -> jiff::Timestamp {
+        jiff::tz::Offset::UTC
+            .to_timestamp(jiff::civil::date(y, m, d).at(h, mi, 0, 0))
+            .unwrap()
     }
 
     fn date(y: i32, m: u32, d: u32) -> DatePerhapsTime {
@@ -1208,48 +1275,56 @@ mod tests {
     }
 
     /// `dpt_to_zone`'s answer as (UTC instant, all-day).
-    fn due_in<Tz: TimeZone>(
-        dpt: DatePerhapsTime,
-        tz: &Tz,
-    ) -> Option<(DateTime<chrono::Utc>, bool)> {
-        dpt_to_zone(dpt, tz).map(|(t, all_day)| (t.with_timezone(&chrono::Utc), all_day))
+    fn due_in(dpt: DatePerhapsTime, tz: &jiff::tz::TimeZone) -> Option<(jiff::Timestamp, bool)> {
+        dpt_to_zone(dpt, tz)
+    }
+
+    /// What `zone`'s own data says the wall clock `at` is: `"fold"`, `"gap"`
+    /// or `"single"`. jiff's answer, not the rule's, so a fixture checked
+    /// with it does not lean on the code under test.
+    fn kind_of(zone: &jiff::tz::TimeZone, at: NaiveDateTime) -> &'static str {
+        match zone
+            .to_ambiguous_timestamp(civil_datetime(at).unwrap())
+            .offset()
+        {
+            AmbiguousOffset::Fold { .. } => "fold",
+            AmbiguousOffset::Gap { .. } => "gap",
+            AmbiguousOffset::Unambiguous { .. } => "single",
+        }
     }
 
     /// A date-only due on a day whose midnight happens twice or never keeps
     /// its date. Both used to be `None` (`.single()`), i.e. no due date.
     #[test]
     fn a_date_only_due_on_a_doubled_or_skipped_midnight_keeps_its_date() {
-        use chrono::MappedLocalTime;
-        use chrono_tz::America::{Havana, Santiago};
-        use chrono_tz::Europe::Berlin;
-
-        assert!(
-            matches!(
-                Havana.from_local_datetime(&naive(2026, 11, 1, 0, 0)),
-                MappedLocalTime::Ambiguous(..)
-            ),
+        let Some([santiago, berlin]) = tzdb_zones_or_skip(["America/Santiago", "Europe/Berlin"])
+        else {
+            return;
+        };
+        let havana = havana();
+        assert_eq!(
+            kind_of(&havana, naive(2026, 11, 1, 0, 0)),
+            "fold",
             "fixture: Havana's 2026-11-01 midnight happens twice"
         );
-        assert!(
-            matches!(
-                Santiago.from_local_datetime(&naive(2026, 9, 6, 0, 0)),
-                MappedLocalTime::None
-            ),
+        assert_eq!(
+            kind_of(&santiago, naive(2026, 9, 6, 0, 0)),
+            "gap",
             "fixture: Santiago's 2026-09-06 midnight never happens"
         );
         // The earlier midnight, 00:00 CDT.
         assert_eq!(
-            due_in(date(2026, 11, 1), &Havana),
+            due_in(date(2026, 11, 1), &havana),
             Some((utc(2026, 11, 1, 4, 0), true))
         );
         // The day's first instant, 01:00 −03.
         assert_eq!(
-            due_in(date(2026, 9, 6), &Santiago),
+            due_in(date(2026, 9, 6), &santiago),
             Some((utc(2026, 9, 6, 4, 0), true))
         );
         // An ordinary day is local midnight.
         assert_eq!(
-            due_in(date(2026, 6, 10), &Berlin),
+            due_in(date(2026, 6, 10), &berlin),
             Some((utc(2026, 6, 9, 22, 0), true))
         );
     }
@@ -1259,56 +1334,52 @@ mod tests {
     /// to be `None`.
     #[test]
     fn a_floating_due_in_a_fold_or_a_gap_keeps_its_time() {
-        use chrono_tz::Europe::Berlin;
-
+        let Some(berlin) = tzdb_zone_or_skip("Europe/Berlin") else {
+            return;
+        };
         // 02:30 CEST, not the CET repeat at 01:30Z.
         assert_eq!(
-            due_in(floating(naive(2026, 10, 25, 2, 30)), &Berlin),
+            due_in(floating(naive(2026, 10, 25, 2, 30)), &berlin),
             Some((utc(2026, 10, 25, 0, 30), false))
         );
         // Read at +01:00: 03:30 CEST.
         assert_eq!(
-            due_in(floating(naive(2026, 3, 29, 2, 30)), &Berlin),
+            due_in(floating(naive(2026, 3, 29, 2, 30)), &berlin),
             Some((utc(2026, 3, 29, 1, 30), false))
         );
         // Off a transition, unchanged.
         assert_eq!(
-            due_in(floating(naive(2026, 7, 22, 11, 30)), &Berlin),
+            due_in(floating(naive(2026, 7, 22, 11, 30)), &berlin),
             Some((utc(2026, 7, 22, 9, 30), false))
         );
     }
 
-    /// A `TZID` icalendar cannot resolve (a Windows zone name, say) falls back
+    /// A `TZID` the tzdb does not know (a Windows zone name, say) falls back
     /// to the viewer's zone, by the same rule as a floating time. It used to
-    /// be `.single()` too. A `TZID` it does resolve is still read in that
-    /// zone.
+    /// be `.single()` too. A `TZID` it does know is still read in that zone.
     #[test]
     fn a_due_in_an_unresolvable_tzid_is_read_like_a_floating_one() {
-        use chrono_tz::Europe::Berlin;
-
         const UNKNOWN: &str = "W. Europe Standard Time";
-        assert_eq!(
-            CalendarDateTime::WithTimezone {
-                date_time: naive(2026, 10, 25, 2, 30),
-                tzid: UNKNOWN.to_string(),
-            }
-            .try_into_utc(),
-            None,
-            "fixture: icalendar must not resolve this TZID"
+        let Some(berlin) = tzdb_zone_or_skip("Europe/Berlin") else {
+            return;
+        };
+        assert!(
+            jiff::tz::TimeZone::get(bare_tzid(UNKNOWN)).is_err(),
+            "fixture: the tzdb must not know this TZID"
         );
         assert_eq!(
-            due_in(with_tzid(UNKNOWN, naive(2026, 10, 25, 2, 30)), &Berlin),
+            due_in(with_tzid(UNKNOWN, naive(2026, 10, 25, 2, 30)), &berlin),
             Some((utc(2026, 10, 25, 0, 30), false))
         );
         assert_eq!(
-            due_in(with_tzid(UNKNOWN, naive(2026, 3, 29, 2, 30)), &Berlin),
+            due_in(with_tzid(UNKNOWN, naive(2026, 3, 29, 2, 30)), &berlin),
             Some((utc(2026, 3, 29, 1, 30), false))
         );
         // 09:00 EDT, whatever the viewer's zone.
         assert_eq!(
             due_in(
                 with_tzid("America/New_York", naive(2026, 7, 22, 9, 0)),
-                &Berlin
+                &berlin
             ),
             Some((utc(2026, 7, 22, 13, 0), false))
         );
@@ -1319,57 +1390,79 @@ mod tests {
     /// an unknown zone behind the prefix still falls back to the viewer (#1590).
     #[test]
     fn a_libical_prefixed_tzid_resolves_like_its_plain_iana_name() {
-        use chrono_tz::Europe::Berlin;
-
+        let Some(berlin) = tzdb_zone_or_skip("Europe/Berlin") else {
+            return;
+        };
         for prefix in [
             "/freeassociation.sourceforge.net/",
             "/freeassociation.sourceforge.net/Tzfile/",
         ] {
             let tzid = format!("{prefix}America/Chicago");
-            assert_eq!(
-                CalendarDateTime::WithTimezone {
-                    date_time: naive(2026, 7, 22, 9, 0),
-                    tzid: tzid.clone(),
-                }
-                .try_into_utc(),
-                None,
-                "fixture: icalendar must not resolve {tzid}"
+            assert!(
+                jiff::tz::TimeZone::get(&tzid).is_err(),
+                "fixture: the tzdb must not know {tzid} as it is spelled"
             );
             // An ordinary day: 09:00 CDT, the same as the plain name.
-            let ordinary = due_in(with_tzid(&tzid, naive(2026, 7, 22, 9, 0)), &Berlin);
+            let ordinary = due_in(with_tzid(&tzid, naive(2026, 7, 22, 9, 0)), &berlin);
             assert_eq!(
                 ordinary,
                 due_in(
                     with_tzid("America/Chicago", naive(2026, 7, 22, 9, 0)),
-                    &Berlin
+                    &berlin
                 ),
                 "{tzid}, ordinary"
             );
             assert_eq!(ordinary, Some((utc(2026, 7, 22, 14, 0), false)));
             // Chicago's fold, 01:30 CDT, its first occurrence: 06:30Z.
             assert_eq!(
-                due_in(with_tzid(&tzid, naive(2026, 11, 1, 1, 30)), &Berlin),
+                due_in(with_tzid(&tzid, naive(2026, 11, 1, 1, 30)), &berlin),
                 Some((utc(2026, 11, 1, 6, 30), false)),
                 "{tzid}, fold"
             );
             // An unknown zone behind the prefix is read in the viewer's zone.
             let unknown = format!("{prefix}Nowhere/Atlantis");
             assert_eq!(
-                due_in(with_tzid(&unknown, naive(2026, 7, 22, 9, 0)), &Berlin),
+                due_in(with_tzid(&unknown, naive(2026, 7, 22, 9, 0)), &berlin),
                 Some((utc(2026, 7, 22, 7, 0), false)),
                 "{unknown}"
             );
         }
     }
 
+    /// #1694: a `TZID` is matched without regard to case, as jiff matches a
+    /// zone name. chrono-tz matched it exactly, so `TZID=america/chicago`
+    /// used to fall back to the viewer's zone.
+    #[test]
+    fn a_tzid_matches_its_zone_without_regard_to_case() {
+        let Some(berlin) = tzdb_zone_or_skip("Europe/Berlin") else {
+            return;
+        };
+        let at = naive(2026, 11, 1, 1, 30);
+        let want = Some((utc(2026, 11, 1, 6, 30), false));
+        assert_eq!(
+            due_in(floating(at), &berlin),
+            Some((utc(2026, 11, 1, 0, 30), false)),
+            "fixture: the viewer's own reading is another instant"
+        );
+        for tzid in [
+            "America/Chicago",
+            "america/chicago",
+            "AMERICA/CHICAGO",
+            "/freeassociation.sourceforge.net/america/chicago",
+        ] {
+            assert_eq!(due_in(with_tzid(tzid, at), &berlin), want, "{tzid}");
+        }
+    }
+
     const LOCAL_CHILD: &str = "HYTTE_1579_TASK_DUE_LOCAL_CHILD";
     const LOCAL_CHILD_OK: &str = "hytte-1579-task-due-local-child-reached-the-end";
 
-    /// The same against the real `Local`, the zone production passes, which
-    /// also counts a fold's upper bound as part of the fold (#1579). This
-    /// re-execs the test binary with a POSIX `TZ` string, which chrono parses
-    /// itself, so no tzdata file is needed and the parallel suite's `TZ` is
-    /// never touched (the pattern of `calendar`'s
+    /// The same against the real system zone, the one production passes,
+    /// whose answers until #1694 came from chrono's Unix `Local`, which also
+    /// counted a fold's upper bound as part of the fold (#1579). This re-execs
+    /// the test binary with a POSIX `TZ` string, which jiff's
+    /// `TimeZone::system()` parses itself, so no tzdata file is needed and the
+    /// parallel suite's `TZ` is never touched (the pattern of `calendar`'s
     /// `local_midnight_local_tests`, #1577).
     #[test]
     fn a_due_on_a_transition_resolves_in_local() {
@@ -1386,7 +1479,7 @@ mod tests {
                 "2026-10-25T03:00:00",
                 "2026-10-25T02:00:00+00:00",
             ),
-            // The same through a TZID icalendar cannot resolve.
+            // The same through a TZID the tzdb does not know.
             (
                 BERLIN,
                 "unknown-tzid",
@@ -1460,8 +1553,9 @@ mod tests {
             "{kind} {at}"
         );
         assert_eq!(got_all_day, all_day, "{kind} {at}");
-        // Read back through the zone's own UTC-to-local map: the wall clock
-        // itself, or for a date-only due, that date.
+        // Read back through chrono's `Local`, a second parser of the same `TZ`
+        // and the zone the `Task` it lands in still displays in: the wall
+        // clock itself, or for a date-only due, that date.
         let reads = due.with_timezone(&Local).naive_local();
         if all_day {
             assert_eq!(reads.date(), at.date(), "{kind} {at}: reads another day");
@@ -1473,36 +1567,35 @@ mod tests {
 
     // ── A resolved `TZID` due on its own zone's transition (#1588) ───────
     //
-    // icalendar's `try_into_utc` resolves the `TZID` with chrono-tz and then
-    // takes `.single()`, which is `None` when the wall clock happens twice or
-    // never in that zone. These pin that such a due is read by #1490's rule
-    // in the task's own zone, not in the viewer's.
+    // icalendar's `try_into_utc` resolved the `TZID` and then took
+    // `.single()`, which is `None` when the wall clock happens twice or never
+    // in that zone, and the due then fell through to the viewer's zone. These
+    // pin that such a due is read by #1490's rule in the task's own zone. They
+    // ran against chrono-tz's bundled zones until #1694; they read the host
+    // tzdb now, like everything else here.
 
     /// The UTC instant `naive` names in `zone` by `wall_clock_to_unix`'s
     /// rule, for the fixtures below.
-    fn instant_in<Tz: TimeZone>(zone: &Tz, naive: NaiveDateTime) -> DateTime<chrono::Utc> {
-        wall_clock_in(zone, naive)
-            .expect("an instant")
-            .with_timezone(&chrono::Utc)
+    fn instant_in(zone: &jiff::tz::TimeZone, naive: NaiveDateTime) -> jiff::Timestamp {
+        wall_clock_in(zone, civil_datetime(naive).unwrap()).expect("an instant")
     }
 
-    /// Asserts icalendar gives up on `tzid` at `at` (so the row reaches the
-    /// fold/gap path), and that the viewer's own reading of `at` is not
-    /// `want` (so a due read in the viewer's zone fails the row).
-    fn assert_bites<V: TimeZone>(
+    /// Asserts `at` is a fold or a gap in the `TZID`'s own zone, where a
+    /// `.single()`-style reading gives up (so the row reaches the fold/gap
+    /// path), and that the viewer's own reading of `at` is not `want` (so a
+    /// due read in the viewer's zone fails the row).
+    fn assert_bites(
         tzid: &str,
+        zone: &jiff::tz::TimeZone,
         at: NaiveDateTime,
-        viewer: &V,
-        want: DateTime<chrono::Utc>,
+        viewer: &jiff::tz::TimeZone,
+        want: jiff::Timestamp,
     ) {
-        assert_eq!(
-            CalendarDateTime::WithTimezone {
-                date_time: at,
-                tzid: tzid.to_string(),
-            }
-            .try_into_utc(),
-            None,
-            "fixture: icalendar resolves {tzid} {at} by itself"
+        assert!(
+            zone.to_ambiguous_timestamp(civil_datetime(at).unwrap())
+                .unambiguous()
+                .is_err(),
+            "fixture: {tzid} {at} happens once, so it does not reach the fold/gap path"
         );
         assert_ne!(
             instant_in(viewer, at),
@@ -1517,78 +1610,87 @@ mod tests {
     /// Read in New York's zone it was 05:30Z, an hour early.
     #[test]
     fn a_chicago_due_in_its_fold_viewed_from_new_york_is_01_30_cdt() {
-        use chrono::MappedLocalTime;
-        use chrono_tz::America::{Chicago, New_York};
-
+        let Some([chicago, new_york]) = tzdb_zones_or_skip(["America/Chicago", "America/New_York"])
+        else {
+            return;
+        };
         let at = naive(2026, 11, 1, 1, 30);
-        assert!(
-            matches!(
-                Chicago.from_local_datetime(&at),
-                MappedLocalTime::Ambiguous(..)
-            ),
+        assert_eq!(
+            kind_of(&chicago, at),
+            "fold",
             "fixture: Chicago's 01:30 on 2026-11-01 happens twice"
         );
         assert_eq!(
-            instant_in(&New_York, at),
+            instant_in(&new_york, at),
             utc(2026, 11, 1, 5, 30),
             "fixture: New York's own first 01:30 is 05:30Z"
         );
-        assert_bites("America/Chicago", at, &New_York, utc(2026, 11, 1, 6, 30));
+        assert_bites(
+            "America/Chicago",
+            &chicago,
+            at,
+            &new_york,
+            utc(2026, 11, 1, 6, 30),
+        );
         assert_eq!(
-            due_in(with_tzid("America/Chicago", at), &New_York),
+            due_in(with_tzid("America/Chicago", at), &new_york),
             Some((utc(2026, 11, 1, 6, 30), false))
         );
+    }
+
+    /// The four viewers the rows below are read from: two zones with DST
+    /// transitions of their own, one with none, and UTC. `None` where the
+    /// tzdb is missing.
+    fn viewers() -> Option<Vec<(&'static str, jiff::tz::TimeZone)>> {
+        let names = ["America/New_York", "Europe/Berlin", "Asia/Kolkata", "UTC"];
+        let zones = tzdb_zones_or_skip(names)?;
+        Some(names.into_iter().zip(zones).collect())
     }
 
     /// A due in its own zone's fold is that zone's first occurrence, whatever
     /// zone the viewer is in, including one with no transition that day.
     #[test]
     fn a_resolved_tzid_due_in_its_own_fold_is_the_first_occurrence_there() {
-        use chrono::MappedLocalTime;
-        use chrono_tz::America::{Chicago, New_York};
-        use chrono_tz::Asia::Kolkata;
-        use chrono_tz::Australia::Lord_Howe;
-        use chrono_tz::Europe::Berlin;
-
-        for (zone, tzid, at, want) in [
+        let Some(viewers) = viewers() else {
+            return;
+        };
+        for (tzid, at, want) in [
             // 01:30 CDT, not 01:30 CST (07:30Z).
             (
-                Chicago,
                 "America/Chicago",
                 naive(2026, 11, 1, 1, 30),
                 utc(2026, 11, 1, 6, 30),
             ),
             // 02:30 CEST, not 02:30 CET (01:30Z).
             (
-                Berlin,
                 "Europe/Berlin",
                 naive(2026, 10, 25, 2, 30),
                 utc(2026, 10, 25, 0, 30),
             ),
             // Lord Howe's half-hour fold: 01:45 +11:00, not +10:30 (15:15Z).
             (
-                Lord_Howe,
                 "Australia/Lord_Howe",
                 naive(2026, 4, 5, 1, 45),
                 utc(2026, 4, 4, 14, 45),
             ),
         ] {
-            assert!(
-                matches!(
-                    zone.from_local_datetime(&at),
-                    MappedLocalTime::Ambiguous(..)
-                ),
+            let Some(zone) = tzdb_zone_or_skip(tzid) else {
+                return;
+            };
+            assert_eq!(
+                kind_of(&zone, at),
+                "fold",
                 "fixture: {tzid} {at} happens twice"
             );
-            for viewer in [New_York, Berlin, Kolkata, chrono_tz::UTC] {
-                if viewer == zone {
+            for (name, viewer) in &viewers {
+                if *name == tzid {
                     continue;
                 }
-                assert_bites(tzid, at, &viewer, want);
+                assert_bites(tzid, &zone, at, viewer, want);
                 assert_eq!(
-                    due_in(with_tzid(tzid, at), &viewer),
+                    due_in(with_tzid(tzid, at), viewer),
                     Some((want, false)),
-                    "{tzid} {at} viewed from {viewer}"
+                    "{tzid} {at} viewed from {name}"
                 );
             }
             // In its own zone too, where it now reads back as the wall clock.
@@ -1597,7 +1699,11 @@ mod tests {
                 Some((want, false)),
                 "{tzid} {at} viewed from its own zone"
             );
-            assert_eq!(want.with_timezone(&zone).naive_local(), at, "{tzid} {at}");
+            assert_eq!(
+                want.to_zoned_datetime(zone.clone()).datetime(),
+                civil_datetime(at).unwrap(),
+                "{tzid} {at}"
+            );
         }
     }
 
@@ -1605,49 +1711,47 @@ mod tests {
     /// the gap (RFC 5545 §3.3.5, #1490), whatever zone the viewer is in.
     #[test]
     fn a_resolved_tzid_due_in_its_own_gap_is_read_with_the_offset_before_it() {
-        use chrono::MappedLocalTime;
-        use chrono_tz::America::{Chicago, New_York};
-        use chrono_tz::Asia::Kolkata;
-        use chrono_tz::Australia::Lord_Howe;
-        use chrono_tz::Europe::Berlin;
-
-        for (zone, tzid, at, want) in [
+        let Some(viewers) = viewers() else {
+            return;
+        };
+        for (tzid, at, want) in [
             // Read at CST −06:00: 03:30 CDT. New York springs forward at the
             // same wall time, and read there it was 07:30Z.
             (
-                Chicago,
                 "America/Chicago",
                 naive(2026, 3, 8, 2, 30),
                 utc(2026, 3, 8, 8, 30),
             ),
             // Read at CET +01:00: 03:30 CEST.
             (
-                Berlin,
                 "Europe/Berlin",
                 naive(2026, 3, 29, 2, 30),
                 utc(2026, 3, 29, 1, 30),
             ),
             // Lord Howe's half-hour gap, read at +10:30: 02:45 +11:00.
             (
-                Lord_Howe,
                 "Australia/Lord_Howe",
                 naive(2026, 10, 4, 2, 15),
                 utc(2026, 10, 3, 15, 45),
             ),
         ] {
-            assert!(
-                matches!(zone.from_local_datetime(&at), MappedLocalTime::None),
+            let Some(zone) = tzdb_zone_or_skip(tzid) else {
+                return;
+            };
+            assert_eq!(
+                kind_of(&zone, at),
+                "gap",
                 "fixture: {tzid} {at} never happens"
             );
-            for viewer in [New_York, Berlin, Kolkata, chrono_tz::UTC] {
-                if viewer == zone {
+            for (name, viewer) in &viewers {
+                if *name == tzid {
                     continue;
                 }
-                assert_bites(tzid, at, &viewer, want);
+                assert_bites(tzid, &zone, at, viewer, want);
                 assert_eq!(
-                    due_in(with_tzid(tzid, at), &viewer),
+                    due_in(with_tzid(tzid, at), viewer),
                     Some((want, false)),
-                    "{tzid} {at} viewed from {viewer}"
+                    "{tzid} {at} viewed from {name}"
                 );
             }
             assert_eq!(
@@ -1658,53 +1762,54 @@ mod tests {
         }
     }
 
-    /// What a `TZID=<tzid>` due at `at` must resolve to, worked out without
-    /// `wall_clock_to_unix`, and which case that is: icalendar's own answer
-    /// where it has one; else the earlier instant in a fold; else `at` read
-    /// with the offset three hours before it, in a gap (no zone swept here
+    /// What a `TZID` due at `at` in `zone` must resolve to, worked out without
+    /// `wall_clock_to_unix`, and which case that is: the zone's one reading
+    /// where it has one (what icalendar's `try_into_utc` answered there
+    /// before #1694); else the earlier instant in a fold; else `at` read with
+    /// the offset three hours before it, in a gap (no zone swept here
     /// changes twice within three hours).
-    fn expected_due<Tz: TimeZone>(
-        tzid: &str,
-        zone: &Tz,
+    fn expected_due(
+        zone: &jiff::tz::TimeZone,
         at: NaiveDateTime,
-    ) -> (DateTime<chrono::Utc>, &'static str) {
-        use chrono::{MappedLocalTime, Offset as _};
-
-        let icalendar = CalendarDateTime::WithTimezone {
-            date_time: at,
-            tzid: tzid.to_string(),
-        }
-        .try_into_utc();
-        match (icalendar, zone.from_local_datetime(&at)) {
-            (Some(resolved), _) => (resolved, "ordinary"),
-            (None, MappedLocalTime::Ambiguous(a, b)) => {
-                (a.min(b).with_timezone(&chrono::Utc), "fold")
+    ) -> (jiff::Timestamp, &'static str) {
+        let wall = civil_datetime(at).unwrap();
+        let ambiguous = zone.to_ambiguous_timestamp(wall);
+        match ambiguous.offset() {
+            AmbiguousOffset::Unambiguous { offset } => {
+                (offset.to_timestamp(wall).unwrap(), "ordinary")
             }
-            (None, MappedLocalTime::None) => {
-                let before = zone
-                    .offset_from_local_datetime(&(at - Duration::hours(3)))
-                    .single()
-                    .expect("no transition three hours before a gap")
-                    .fix();
-                let read = at.checked_sub_offset(before).expect("in range");
-                (read.and_utc(), "gap")
+            AmbiguousOffset::Fold { before, after } => {
+                let earlier = before
+                    .to_timestamp(wall)
+                    .unwrap()
+                    .min(after.to_timestamp(wall).unwrap());
+                (earlier, "fold")
             }
-            (None, MappedLocalTime::Single(_)) => {
-                panic!("{tzid} {at}: icalendar gave up on a time that happens once")
+            AmbiguousOffset::Gap { .. } => {
+                let three_hours_before = zone
+                    .to_ambiguous_timestamp(
+                        wall.checked_sub(jiff::SignedDuration::from_hours(3))
+                            .unwrap(),
+                    )
+                    .unambiguous()
+                    .expect("no transition three hours before a gap");
+                let offset = zone.to_offset(three_hours_before);
+                (offset.to_timestamp(wall).unwrap(), "gap")
             }
         }
     }
 
-    /// Off a transition, a resolved `TZID` due is exactly what icalendar's
-    /// `try_into_utc` resolves, as before #1588; on one, it is the zone's own
-    /// answer. Every 30 minutes of 2026 in six zones, with half-hour and
-    /// southern-hemisphere DST among them, from two viewers.
+    /// Off a transition, a resolved `TZID` due is the zone's one reading of
+    /// its wall clock, as icalendar's `try_into_utc` resolved it before
+    /// #1588; on one, it is the zone's own answer by the rule. Every 30
+    /// minutes of 2026 in six zones, with half-hour and southern-hemisphere
+    /// DST among them, from two viewers.
     #[test]
-    fn a_resolved_tzid_due_off_a_transition_is_what_icalendar_resolves() {
-        use chrono_tz::America::New_York;
-        use chrono_tz::Asia::Kolkata;
-        use chrono_tz::Tz;
-
+    fn a_resolved_tzid_due_off_a_transition_is_the_zones_one_reading() {
+        let Some([new_york, kolkata]) = tzdb_zones_or_skip(["America/New_York", "Asia/Kolkata"])
+        else {
+            return;
+        };
         let (mut ordinary, mut folds, mut gaps) = (0_u32, 0_u32, 0_u32);
         for tzid in [
             "America/Chicago",
@@ -1714,15 +1819,18 @@ mod tests {
             "America/Santiago",
             "Asia/Kolkata",
         ] {
-            let zone: Tz = tzid.parse().expect("an IANA zone");
+            let Some(zone) = tzdb_zone_or_skip(tzid) else {
+                return;
+            };
             let mut at = naive(2026, 1, 1, 0, 0);
             while at < naive(2027, 1, 1, 0, 0) {
-                let (want, kind) = expected_due(tzid, &zone, at);
-                for viewer in [New_York, Kolkata] {
+                let (want, kind) = expected_due(&zone, at);
+                for (name, viewer) in [("America/New_York", &new_york), ("Asia/Kolkata", &kolkata)]
+                {
                     assert_eq!(
-                        due_in(with_tzid(tzid, at), &viewer),
+                        due_in(with_tzid(tzid, at), viewer),
                         Some((want, false)),
-                        "{kind}: {tzid} {at} viewed from {viewer}"
+                        "{kind}: {tzid} {at} viewed from {name}"
                     );
                 }
                 match kind {
@@ -1735,7 +1843,8 @@ mod tests {
         }
         // Two 30-minute slots in each one-hour fold and gap of Chicago, New
         // York, Berlin and Santiago, one in each of Lord Howe's half-hour
-        // ones, none in Kolkata (tzdb 2025b, chrono-tz 0.10.4).
+        // ones, none in Kolkata (the same under chrono-tz's tzdb 2025b and
+        // the host's 2026f).
         assert_eq!((folds, gaps), (9, 9), "the sweep's folds and gaps");
         assert_eq!(ordinary, 6 * 365 * 48 - 18, "the sweep's ordinary slots");
     }
@@ -1743,16 +1852,20 @@ mod tests {
     const TZID_CHILD: &str = "HYTTE_1588_TZID_DUE_LOCAL_CHILD";
     const TZID_CHILD_OK: &str = "hytte-1588-tzid-due-local-child-reached-the-end";
 
-    /// The same against the real `Local` as the viewer, the zone production
-    /// passes: the answer is the task's own zone's, whatever POSIX `TZ` the
-    /// viewer runs under. This re-execs the test binary with that `TZ`, as
-    /// `a_due_on_a_transition_resolves_in_local` does, so the parallel
-    /// suite's `TZ` is never touched.
+    /// The same against the real system zone as the viewer, the one
+    /// production passes: the answer is the task's own zone's, whatever POSIX
+    /// `TZ` the viewer runs under. This re-execs the test binary with that
+    /// `TZ`, as `a_due_on_a_transition_resolves_in_local` does, so the
+    /// parallel suite's `TZ` is never touched. The `TZID`s resolve against
+    /// the host tzdb, which the child inherits through `TZDIR`.
     #[test]
     fn a_resolved_tzid_due_does_not_depend_on_the_viewers_local_zone() {
         const NEW_YORK: &str = "EST5EDT,M3.2.0,M11.1.0";
         const BERLIN: &str = "CET-1CEST,M3.5.0,M10.5.0/3";
         const UTC: &str = "UTC0";
+        if tzdb_zones_or_skip(["America/Chicago", "Europe/Berlin"]).is_none() {
+            return;
+        }
         for (viewer, tzid, at, want) in [
             // The issue's example, then the same due from two other viewers.
             (
@@ -1865,5 +1978,345 @@ mod tests {
         );
         assert!(!all_day, "TZID={tzid} {at}");
         println!("{TZID_CHILD_OK}");
+    }
+
+    // ── The host tzdb, the one events already read (#1694) ────────────────
+
+    /// The instant libical's event path gives a `DTSTART` at `wall` in the
+    /// builtin zone `/freeassociation.sourceforge.net/<zone>`, the `TZID`
+    /// Evolution writes: `hytte_ecal`'s expansion, which reads the zone from
+    /// the host's zoneinfo. `None` where libical left the `TZID` unresolved
+    /// (it then reads the time as floating, in the system zone), which is
+    /// told apart by the answer the system zone gives a floating `wall`.
+    fn event_instant(zone: &str, wall: NaiveDateTime) -> Option<jiff::Timestamp> {
+        let ical = format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//hytte-services-test//\r\n\
+             BEGIN:VEVENT\r\nUID:tzdb\r\nDTSTAMP:20260101T000000Z\r\n\
+             DTSTART;TZID=/freeassociation.sourceforge.net/{zone}:{}\r\n\
+             SUMMARY:s\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+            wall.format("%Y%m%dT%H%M%S")
+        );
+        let window = (
+            utc(2026, 1, 1, 0, 0).as_second(),
+            utc(2028, 1, 1, 0, 0).as_second(),
+        );
+        let start = hytte_ecal::expand_ical_for_test(&ical, window.0, window.1)
+            .ok()?
+            .first()?
+            .start_unix;
+        let system = jiff::tz::TimeZone::system();
+        let floating = wall_clock_in(&system, civil_datetime(wall)?)?;
+        if start == floating.as_second() && system.iana_name() != Some(zone) {
+            return None;
+        }
+        jiff::Timestamp::from_second(start).ok()
+    }
+
+    /// #1694's behaviour change: a `TZID` due reads the host's tzdb, the same
+    /// one libical reads an event's `TZID` in, so a task and an event with the
+    /// same `TZID` and wall clock land on the same instant. Until #1694 the
+    /// task read chrono-tz's bundled tzdb (2025b), and in the zones whose
+    /// rules changed after it the two disagreed by an hour: each row below is
+    /// one the #1685 spike measured moving (Vancouver's permanent −07,
+    /// Casablanca's +00, Havana's dropped 2026 fall-back, Chisinau's EU switch
+    /// times, …). Read on a host tzdb older than those changes, both sides
+    /// read the old rules and still agree, which is the point.
+    #[test]
+    fn a_tzid_due_lands_where_an_event_with_that_tzid_does() {
+        let Some(viewer) = tzdb_zone_or_skip("Asia/Kolkata") else {
+            return;
+        };
+        for (zone, wall) in [
+            ("America/Vancouver", naive(2027, 1, 15, 9, 0)),
+            ("America/Vancouver", naive(2027, 3, 14, 2, 30)),
+            ("America/Edmonton", naive(2027, 1, 15, 9, 0)),
+            ("America/Winnipeg", naive(2027, 1, 15, 9, 0)),
+            ("America/Inuvik", naive(2027, 1, 15, 9, 0)),
+            ("Africa/Casablanca", naive(2026, 12, 15, 9, 0)),
+            ("Africa/El_Aaiun", naive(2026, 12, 15, 9, 0)),
+            ("America/Havana", naive(2026, 11, 15, 9, 0)),
+            ("Europe/Chisinau", naive(2026, 3, 29, 2, 30)),
+            ("Europe/Chisinau", naive(2026, 10, 25, 3, 30)),
+        ] {
+            let Some(own) = tzdb_zone_or_skip(zone) else {
+                return;
+            };
+            let Some(event) = event_instant(zone, wall) else {
+                let required =
+                    std::env::var_os("TROLLSHELL_REQUIRE_TZDATA").is_some_and(|want| want == "1");
+                assert!(
+                    !required,
+                    "TROLLSHELL_REQUIRE_TZDATA=1, but libical cannot resolve the builtin {zone}"
+                );
+                eprintln!("skipped: libical cannot resolve the builtin {zone} here");
+                return;
+            };
+            for tzid in [
+                zone.to_string(),
+                format!("/freeassociation.sourceforge.net/{zone}"),
+            ] {
+                assert_eq!(
+                    due_in(with_tzid(&tzid, wall), &viewer),
+                    Some((event, false)),
+                    "TZID={tzid} {wall}: the task and the event must name one instant"
+                );
+            }
+            assert_eq!(
+                event,
+                instant_in(&own, wall),
+                "fixture: the event is the host tzdb's reading of {zone} {wall}"
+            );
+        }
+    }
+
+    /// The wall clocks and midnights #1490, #1554, #1577, #1579, #1585,
+    /// #1588 and #1594 pinned, through the production paths (`wall_clock_in`
+    /// and `local_midnight`) on the host tzdb's zones: the #1685 spike's
+    /// pinned table, kept. Most rows are also pinned on a hermetic model in
+    /// `hytte-ecal` or above; here they run on the real zones. Havana's
+    /// 2026 midnights read [`havana`]'s POSIX rule.
+    #[test]
+    fn the_pinned_dst_vectors_hold_on_the_host_tzdb() {
+        let walls = [
+            // hytte-ecal (#1490/#1579/#1585/#1594): Berlin, New York.
+            (
+                "Europe/Berlin",
+                naive(2026, 10, 25, 2, 0),
+                utc(2026, 10, 25, 0, 0),
+            ),
+            (
+                "Europe/Berlin",
+                naive(2026, 10, 25, 2, 30),
+                utc(2026, 10, 25, 0, 30),
+            ),
+            (
+                "Europe/Berlin",
+                naive(2026, 10, 25, 3, 0),
+                utc(2026, 10, 25, 2, 0),
+            ),
+            (
+                "Europe/Berlin",
+                naive(2026, 10, 25, 1, 59),
+                utc(2026, 10, 24, 23, 59),
+            ),
+            (
+                "Europe/Berlin",
+                naive(2026, 3, 29, 2, 0),
+                utc(2026, 3, 29, 1, 0),
+            ),
+            (
+                "Europe/Berlin",
+                naive(2026, 3, 29, 2, 30),
+                utc(2026, 3, 29, 1, 30),
+            ),
+            (
+                "Europe/Berlin",
+                naive(2026, 3, 29, 3, 0),
+                utc(2026, 3, 29, 1, 0),
+            ),
+            (
+                "Europe/Berlin",
+                naive(2026, 3, 29, 1, 59),
+                utc(2026, 3, 29, 0, 59),
+            ),
+            (
+                "Europe/Berlin",
+                naive(2026, 1, 15, 11, 30),
+                utc(2026, 1, 15, 10, 30),
+            ),
+            (
+                "Europe/Berlin",
+                naive(2026, 7, 22, 11, 30),
+                utc(2026, 7, 22, 9, 30),
+            ),
+            (
+                "America/New_York",
+                naive(2026, 11, 1, 1, 0),
+                utc(2026, 11, 1, 5, 0),
+            ),
+            (
+                "America/New_York",
+                naive(2026, 11, 1, 1, 30),
+                utc(2026, 11, 1, 5, 30),
+            ),
+            (
+                "America/New_York",
+                naive(2026, 11, 1, 2, 0),
+                utc(2026, 11, 1, 7, 0),
+            ),
+            (
+                "America/New_York",
+                naive(2026, 3, 8, 2, 30),
+                utc(2026, 3, 8, 7, 30),
+            ),
+            // #1579: a fall-back at 24:00, the day after's 00:00 happens once.
+            (
+                "Africa/Cairo",
+                naive(2026, 10, 30, 0, 0),
+                utc(2026, 10, 29, 22, 0),
+            ),
+            (
+                "Africa/Cairo",
+                naive(2026, 10, 29, 23, 30),
+                utc(2026, 10, 29, 20, 30),
+            ),
+            (
+                "America/Santiago",
+                naive(2026, 4, 5, 0, 0),
+                utc(2026, 4, 5, 4, 0),
+            ),
+            (
+                "America/Santiago",
+                naive(2026, 4, 4, 23, 30),
+                utc(2026, 4, 5, 2, 30),
+            ),
+            (
+                "America/Santiago",
+                naive(2026, 9, 6, 0, 30),
+                utc(2026, 9, 6, 4, 30),
+            ),
+            // The 24-hour gap.
+            (
+                "Pacific/Apia",
+                naive(2011, 12, 30, 12, 0),
+                utc(2011, 12, 30, 22, 0),
+            ),
+            // #1594's far-east fold.
+            (
+                "Pacific/Auckland",
+                naive(2026, 4, 5, 2, 30),
+                utc(2026, 4, 4, 13, 30),
+            ),
+            (
+                "Pacific/Auckland",
+                naive(2026, 4, 5, 3, 0),
+                utc(2026, 4, 4, 15, 0),
+            ),
+            (
+                "Pacific/Auckland",
+                naive(2026, 9, 27, 2, 30),
+                utc(2026, 9, 26, 14, 30),
+            ),
+            // tasks (#1588/#1589): Chicago, Lord Howe's half-hour DST.
+            (
+                "America/Chicago",
+                naive(2026, 11, 1, 1, 30),
+                utc(2026, 11, 1, 6, 30),
+            ),
+            (
+                "America/Chicago",
+                naive(2026, 3, 8, 2, 30),
+                utc(2026, 3, 8, 8, 30),
+            ),
+            (
+                "America/Chicago",
+                naive(2026, 7, 22, 9, 0),
+                utc(2026, 7, 22, 14, 0),
+            ),
+            (
+                "Australia/Lord_Howe",
+                naive(2026, 4, 5, 1, 45),
+                utc(2026, 4, 4, 14, 45),
+            ),
+            (
+                "Australia/Lord_Howe",
+                naive(2026, 10, 4, 2, 15),
+                utc(2026, 10, 3, 15, 45),
+            ),
+        ];
+        let midnights = [
+            // #1554's midnight gaps: the day starts at the transition.
+            ("America/Sao_Paulo", (2018, 11, 4), utc(2018, 11, 4, 3, 0)),
+            ("Havana", (2026, 3, 8), utc(2026, 3, 8, 5, 0)),
+            ("Asia/Beirut", (2026, 3, 29), utc(2026, 3, 28, 22, 0)),
+            ("America/Asuncion", (2024, 10, 6), utc(2024, 10, 6, 4, 0)),
+            ("America/Santiago", (2026, 9, 6), utc(2026, 9, 6, 4, 0)),
+            // The earlier of a doubled midnight.
+            ("Havana", (2026, 11, 1), utc(2026, 11, 1, 4, 0)),
+            // #1577: the day after a fall-back at 24:00 starts at its own 00:00.
+            ("America/Santiago", (2026, 4, 5), utc(2026, 4, 5, 4, 0)),
+            ("Africa/Cairo", (2026, 10, 30), utc(2026, 10, 29, 22, 0)),
+            ("Asia/Beirut", (2026, 10, 25), utc(2026, 10, 24, 22, 0)),
+            // A skipped day holds nothing: it and the next start at the
+            // transition.
+            ("Pacific/Apia", (2011, 12, 30), utc(2011, 12, 30, 10, 0)),
+            ("Pacific/Apia", (2011, 12, 31), utc(2011, 12, 30, 10, 0)),
+            // Ordinary days.
+            ("America/Santiago", (2026, 6, 10), utc(2026, 6, 10, 4, 0)),
+            ("Europe/Berlin", (2026, 6, 10), utc(2026, 6, 9, 22, 0)),
+        ];
+        let zone = |name: &str| {
+            if name == "Havana" {
+                Some(havana())
+            } else {
+                tzdb_zone_or_skip(name)
+            }
+        };
+        let mut bad = Vec::new();
+        for (name, wall, want) in walls {
+            let Some(tz) = zone(name) else {
+                return;
+            };
+            let got = wall_clock_in(&tz, civil_datetime(wall).unwrap());
+            if got != Some(want) {
+                bad.push(format!("{name} {wall}: {got:?}, pinned {want}"));
+            }
+        }
+        for (name, (y, m, d), want) in midnights {
+            let Some(tz) = zone(name) else {
+                return;
+            };
+            let day = jiff::civil::date(y, m, d);
+            let got = crate::calendar::local_midnight(day, &tz).timestamp();
+            if got != want {
+                bad.push(format!("{name} {day} midnight: {got}, pinned {want}"));
+            }
+        }
+        assert!(
+            bad.is_empty(),
+            "pinned rows that moved:\n{}",
+            bad.join("\n")
+        );
+    }
+
+    /// The three `icalendar` boundary conversions are exact: a date, a wall
+    /// clock to the nanosecond, and an instant to the nanosecond, before and
+    /// after the epoch.
+    #[test]
+    fn the_icalendar_boundary_conversions_are_exact() {
+        assert_eq!(
+            civil_date(chrono::NaiveDate::from_ymd_opt(2026, 11, 1).unwrap()),
+            Some(jiff::civil::date(2026, 11, 1))
+        );
+        assert_eq!(
+            civil_date(chrono::NaiveDate::from_ymd_opt(10_000, 1, 1).unwrap()),
+            None,
+            "past jiff's range"
+        );
+        let wall = chrono::NaiveDate::from_ymd_opt(2026, 3, 29)
+            .unwrap()
+            .and_hms_nano_opt(2, 30, 15, 123_456_789)
+            .unwrap();
+        assert_eq!(
+            civil_datetime(wall),
+            Some(jiff::civil::date(2026, 3, 29).at(2, 30, 15, 123_456_789))
+        );
+        for (secs, nanos) in [(1_793_500_200, 0), (1_793_500_200, 500), (-1, 999_999_999)] {
+            let at = DateTime::<chrono::Utc>::from_timestamp(secs, nanos).unwrap();
+            let got = utc_timestamp(at).unwrap();
+            assert_eq!(
+                (got.as_second(), got.subsec_nanosecond()),
+                if secs < 0 && nanos > 0 {
+                    (secs + 1, i32::try_from(nanos).unwrap() - 1_000_000_000)
+                } else {
+                    (secs, i32::try_from(nanos).unwrap())
+                },
+                "{at}"
+            );
+            assert_eq!(
+                crate::calendar::local_datetime(got),
+                Some(at.with_timezone(&Local))
+            );
+        }
     }
 }

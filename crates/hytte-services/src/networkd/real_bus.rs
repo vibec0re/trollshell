@@ -7,7 +7,10 @@
 //! the scripted networkd reports each link's `AdministrativeState`, and a
 //! networkd that lists only links it leaves alone is held to the rule that
 //! it manages nothing: at the start-up probe (N7) and mid-session (N3), with
-//! the watch's own subscription's markers pinned too (N6). A
+//! the watch's own subscription's markers pinned too (N6). N7 also holds the
+//! probe to a `pending` link, a refused `Describe`, a `failed` link with no
+//! `.network` file and a link configured only by systemd's own `.network`
+//! file (the scripted `Describe` carries `NetworkFile`). A
 //! `BecomeMonitor` connection ([`monitor`]) shows the calls the bus answers
 //! itself.
 //!
@@ -211,28 +214,56 @@ async fn plain_list_links() -> Result<Vec<(i32, String, OwnedObjectPath)>, hytte
 
 // ── A scripted networkd ─────────────────────────────────────────────────────
 
-/// One `Describe` answer for a link in administrative state `state`: an
-/// address and a default route (`networkd`'s own JSON shape, as
-/// `parse_describe` reads it; the key is systemd 262.2's
-/// `src/network/networkd-json.c:1560`, #1688).
-fn describe(state: &str) -> String {
+/// One `Describe` answer for a link in administrative state `state`,
+/// configured with the `.network` file `file` if any: an address and a
+/// default route (`networkd`'s own JSON shape, as `parse_describe` reads it;
+/// the keys are systemd 262.2's `src/network/networkd-json.c:1560` and
+/// `:449-450`, #1688). networkd writes `NetworkFile` only for a link it has a
+/// file for, so `None` leaves the key out.
+fn describe(state: &str, file: Option<&str>) -> String {
+    let file = file.map_or_else(String::new, |file| {
+        format!(r#""NetworkFile": "{file}", "NetworkFileDropins": [],"#)
+    });
     format!(
         r#"{{
     "AdministrativeState": "{state}",
-    "OperationalState": "routable",
+    "OperationalState": "routable",{file}
     "Addresses": [{{"Family": 2, "Address": [192, 168, 1, 42], "PrefixLength": 24}}],
     "RouteData": [{{"Family": 2, "Destination": [0, 0, 0, 0], "DestinationPrefixLength": 0, "Gateway": [192, 168, 1, 1]}}]
 }}"#
     )
 }
 
-/// One link of the scripted networkd: its index, its name and its
-/// `AdministrativeState`.
-type FakeLink = (i32, &'static str, &'static str);
+/// One link of the scripted networkd: its index, its name, its
+/// `AdministrativeState` and the `.network` file networkd configures it
+/// with, if any.
+type FakeLink = (i32, &'static str, &'static str, Option<&'static str>);
+
+/// The `AdministrativeState` that makes the scripted networkd refuse the
+/// link's `Describe` (`org.freedesktop.DBus.Error.Failed`), so the read
+/// costs that link its state and nothing else (#1688).
+const DESCRIBE_FAILS: &str = "<Describe fails>";
+
+/// An operator's `.network` file, where `NixOS`'s `systemd.network` and an
+/// operator put one.
+const OPERATOR_FILE: Option<&str> = Some("/etc/systemd/network/40-wired.network");
+
+/// systemd 262.2's own `80-container-ve.network`, where `NixOS` has it: the
+/// systemd package's `lib/systemd/network`.
+const VENDOR_VE: Option<&str> = Some(
+    "/nix/store/4hkhxjgvcdww7ahaiwnld5klv4m7f6py-systemd-262.2/lib/systemd/network/80-container-ve.network",
+);
+
+/// The same file copied to `/run/systemd/network`, which overrides the
+/// vendor one: an operator's (or a generator's) now.
+const RUN_VE: Option<&str> = Some("/run/systemd/network/80-container-ve.network");
 
 /// The links the scripted networkd has unless a test says otherwise: two it
 /// has configured.
-const TWO_LINKS: &[FakeLink] = &[(2, "eth0", "configured"), (3, "wlan0", "configured")];
+const TWO_LINKS: &[FakeLink] = &[
+    (2, "eth0", "configured", OPERATOR_FILE),
+    (3, "wlan0", "configured", OPERATOR_FILE),
+];
 
 /// What a networkd with no `.network` files lists (#1688): every kernel link,
 /// `lo` first, and each one `unmanaged`. On a `NetworkManager` box that is
@@ -240,18 +271,62 @@ const TWO_LINKS: &[FakeLink] = &[(2, "eth0", "configured"), (3, "wlan0", "config
 /// tests stood that networkd in with one that lists no links at all, which
 /// no running networkd does: it always lists `lo`.
 const UNMANAGED_LINKS: &[FakeLink] = &[
-    (1, "lo", "unmanaged"),
-    (2, "enp0s1", "unmanaged"),
-    (3, "wlan0", "unmanaged"),
+    (1, "lo", "unmanaged", None),
+    (2, "enp0s1", "unmanaged", None),
+    (3, "wlan0", "unmanaged", None),
 ];
 
 /// [`UNMANAGED_LINKS`] once networkd has taken one of them on: a `.network`
 /// file for `enp0s1` added and `networkctl reload` run, or the same host's
 /// networkd restarted with that file in place.
 const ONE_MANAGED: &[FakeLink] = &[
-    (1, "lo", "unmanaged"),
-    (2, "enp0s1", "configured"),
-    (3, "wlan0", "unmanaged"),
+    (1, "lo", "unmanaged", None),
+    (2, "enp0s1", "configured", OPERATOR_FILE),
+    (3, "wlan0", "unmanaged", None),
+];
+
+/// [`UNMANAGED_LINKS`] with `enp0s1` not yet processed by udev: what a
+/// networkd that has just started can list (#1688).
+const ONE_PENDING: &[FakeLink] = &[
+    (1, "lo", "unmanaged", None),
+    (2, "enp0s1", "pending", None),
+    (3, "wlan0", "unmanaged", None),
+];
+
+/// [`UNMANAGED_LINKS`] with `enp0s1`'s `Describe` refused, so its state is
+/// unread (#1688).
+const ONE_UNREAD: &[FakeLink] = &[
+    (1, "lo", "unmanaged", None),
+    (2, "enp0s1", DESCRIBE_FAILS, None),
+    (3, "wlan0", "unmanaged", None),
+];
+
+/// [`UNMANAGED_LINKS`] with `enp0s1` `failed` before networkd looked for a
+/// `.network` file, so its `Describe` names none: networkd could not process
+/// the new link at all (#1688, the #1706 review's LOW-3).
+const ONE_FAILED_UNMATCHED: &[FakeLink] = &[
+    (1, "lo", "unmanaged", None),
+    (2, "enp0s1", "failed", None),
+    (3, "wlan0", "unmanaged", None),
+];
+
+/// A `NetworkManager` box running a `NixOS` container with
+/// `privateNetwork = true` and a host address (which is what makes its
+/// `ve-` link), and a networkd (#1688): networkd configures the host side
+/// of the container's link, `ve-web`, with systemd's own
+/// `80-container-ve.network`, and leaves every other link alone.
+const CONTAINER_HOST: &[FakeLink] = &[
+    (1, "lo", "unmanaged", None),
+    (2, "enp0s1", "unmanaged", None),
+    (4, "ve-web", "configured", VENDOR_VE),
+];
+
+/// [`CONTAINER_HOST`] with the operator's copy of that file in
+/// `/run/systemd/network`.
+const CONTAINER_HOST_RUN: &[FakeLink] = &[
+    (1, "lo", "unmanaged", None),
+    (2, "enp0s1", "unmanaged", None),
+    (4, "ve-web", "configured", RUN_VE),
 ];
 
 /// The object path the scripted networkd gives the link with index `idx`.
@@ -377,7 +452,7 @@ async fn scripted_networkd(
                 "ListLinks" => {
                     let links: Vec<(i32, String, OwnedObjectPath)> = listed
                         .iter()
-                        .map(|&(idx, name, _)| {
+                        .map(|&(idx, name, _, _)| {
                             (
                                 idx,
                                 name.to_owned(),
@@ -389,11 +464,21 @@ async fn scripted_networkd(
                 }
                 "Describe" => {
                     let at = hdr.path().map(ToString::to_string).unwrap_or_default();
-                    let state = listed
+                    let (state, file) = listed
                         .iter()
-                        .find(|&&(idx, _, _)| link_path(idx) == at)
-                        .map_or("", |&(_, _, state)| state);
-                    task_conn.reply(&hdr, &describe(state)).await
+                        .find(|&&(idx, _, _, _)| link_path(idx) == at)
+                        .map_or(("", None), |&(_, _, state, file)| (state, file));
+                    if state == DESCRIBE_FAILS {
+                        task_conn
+                            .reply_error(
+                                &hdr,
+                                "org.freedesktop.DBus.Error.Failed",
+                                &"scripted: Describe fails",
+                            )
+                            .await
+                    } else {
+                        task_conn.reply(&hdr, &describe(state, file)).await
+                    }
                 }
                 "Get" => {
                     task_conn
@@ -1131,14 +1216,27 @@ async fn n6_a_hole_in_the_watch_reads_networkd_again() {
 /// alone ([`UNMANAGED_LINKS`], what a `NetworkManager` box's networkd lists)
 /// gives `NetworkManager`; once it manages one of them ([`ONE_MANAGED`]) it
 /// gives networkd, `NetworkManager` or not, so a host networkd manages is
-/// unchanged. With no `NetworkManager`, the networkd that manages nothing is
+/// unchanged. A link networkd has not decided about yet ([`ONE_PENDING`])
+/// or whose `Describe` it refused ([`ONE_UNREAD`]) is no reason to prefer
+/// it either; the mid-session watch reads it again instead. Nor is a link
+/// configured only by systemd's own `80-container-ve.network`
+/// ([`CONTAINER_HOST`]), though the same file in `/run/systemd/network`
+/// ([`CONTAINER_HOST_RUN`]) is the operator's, and is. Nor is a link
+/// networkd failed before it looked for a `.network` file
+/// ([`ONE_FAILED_UNMATCHED`]). With no `NetworkManager`, the networkd that manages nothing, or nothing yet, is
 /// still picked, as before: it answered, and nothing else can. Nothing
 /// starts networkd.
 ///
 /// **Falsification:** go back to "networkd lists a link" in
 /// `networkd_manages` (`Yes` for any non-empty reading) and the first probe
 /// picks networkd; drop `configured` from `AdministrativeState::is_managed`
-/// and the second picks `NetworkManager`.
+/// and the second picks `NetworkManager`; return `Networkd` from the probe
+/// on `Manages::NotYet` as well as `Yes` and the pending and unread rows
+/// pick networkd; count an unread state as managed and the unread row does;
+/// accept systemd's own files in `is_networkds_own` and the container host
+/// does; count a managed link that names no file and the failed one picks
+/// networkd; count every `/run` path as systemd's and its `/run` copy picks
+/// `NetworkManager`.
 #[tokio::test(flavor = "multi_thread")]
 async fn n7_the_probe_prefers_networkd_only_when_it_manages_a_link() {
     const TEST: &str = "n7_the_probe_prefers_networkd_only_when_it_manages_a_link";
@@ -1159,27 +1257,60 @@ async fn n7_the_probe_prefers_networkd_only_when_it_manages_a_link() {
             .expect("the probe answered")
     };
 
-    assert_eq!(
-        probe().await,
-        LinkBackend::NetworkManager,
-        "a networkd that manages nothing was preferred to NetworkManager"
-    );
-    *networkd.links.lock().expect("links") = ONE_MANAGED.to_vec();
-    assert_eq!(
-        probe().await,
-        LinkBackend::Networkd,
-        "a networkd that manages a link was not preferred"
-    );
+    for (links, want, why) in [
+        (
+            UNMANAGED_LINKS,
+            LinkBackend::NetworkManager,
+            "a networkd that manages nothing was preferred to NetworkManager",
+        ),
+        (
+            ONE_MANAGED,
+            LinkBackend::Networkd,
+            "a networkd that manages a link was not preferred",
+        ),
+        (
+            ONE_PENDING,
+            LinkBackend::NetworkManager,
+            "a networkd with a link still pending was preferred to NetworkManager",
+        ),
+        (
+            ONE_UNREAD,
+            LinkBackend::NetworkManager,
+            "a networkd whose Describe failed was preferred to NetworkManager",
+        ),
+        (
+            ONE_FAILED_UNMATCHED,
+            LinkBackend::NetworkManager,
+            "a networkd with a link failed before any .network file was preferred to \
+             NetworkManager",
+        ),
+        (
+            CONTAINER_HOST,
+            LinkBackend::NetworkManager,
+            "a networkd configuring only a container's link with systemd's own file was \
+             preferred to NetworkManager",
+        ),
+        (
+            CONTAINER_HOST_RUN,
+            LinkBackend::Networkd,
+            "a networkd configuring a link with an operator's file was not preferred",
+        ),
+    ] {
+        *networkd.links.lock().expect("links") = links.to_vec();
+        assert_eq!(probe().await, want, "with NetworkManager: {why}");
+    }
 
-    *networkd.links.lock().expect("links") = UNMANAGED_LINKS.to_vec();
     nm.release_name(NM_NAME)
         .await
         .expect("release org.freedesktop.NetworkManager");
-    assert_eq!(
-        probe().await,
-        LinkBackend::Networkd,
-        "with no NetworkManager, a networkd that answered was not picked"
-    );
+    for links in [UNMANAGED_LINKS, ONE_PENDING, CONTAINER_HOST] {
+        *networkd.links.lock().expect("links") = links.to_vec();
+        assert_eq!(
+            probe().await,
+            LinkBackend::Networkd,
+            "with no NetworkManager, a networkd that answered was not picked ({links:?})"
+        );
+    }
     assert_eq!(activations(), 0, "the probe started networkd");
 
     networkd

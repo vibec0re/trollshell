@@ -94,12 +94,13 @@
 //! could not be read, and none that networkd manages, is read again after a
 //! re-check interval: a networkd that has just started lists its links
 //! before it has looked at them. The interval is 10 s for the first three
-//! re-reads in a row and 60 s after that, so a link that stays undecided
-//! costs one read a minute; a sign from the bus starts it at 10 s again.
-//! From no source at
-//! all any answer from networkd will do, since the start-up probe picks
-//! networkd then too when `NetworkManager` is absent, and the session has no
-//! reading to lose.
+//! such readings in a row and 60 s after that, so a link that stays
+//! undecided costs one read a minute; any other answer from networkd, or a
+//! sign from the bus, starts it at 10 s again. A read that a running
+//! networkd failed to answer is read again after 10 s every time, however
+//! many came before it. From no source at all any answer from networkd will
+//! do, since the start-up probe picks networkd then too when
+//! `NetworkManager` is absent, and the session has no reading to lose.
 //!
 //! **What a switch publishes.** The `NetworkManager` watcher is stopped
 //! first: it is dropped, mid-call or not, before networkd's reading is
@@ -1014,29 +1015,32 @@ async fn listen_forever(
 /// than networkd not running, and after a reading with a link networkd has
 /// not decided about yet ([`Manages::NotYet`], #1688). `bluetooth`'s
 /// `BLUEZ_RECHECK` and `wifi`'s `IWD_RECHECK` are the same number for their
-/// owner waits. After [`NETWORKD_RECHECK_FAST_TRIES`] such re-reads in a row
-/// it is [`NETWORKD_RECHECK_SLOW`] instead ([`recheck_after`]).
+/// owner waits. After [`NETWORKD_RECHECK_FAST_TRIES`] undecided readings in
+/// a row it is [`NETWORKD_RECHECK_SLOW`] instead ([`recheck_after`]); a read
+/// that failed is always read again after this.
 const NETWORKD_RECHECK: Duration = Duration::from_secs(10);
 
-/// How many re-reads in a row [`until_networkd_takes_over`] makes
-/// [`NETWORKD_RECHECK`] apart before it slows down to
-/// [`NETWORKD_RECHECK_SLOW`]. Three cover a networkd that has just started:
-/// udev answers for a link in well under a second, so a link still
-/// undecided 30 s on is one that stays so (#1688).
+/// How many undecided readings in a row ([`Manages::NotYet`])
+/// [`until_networkd_takes_over`] reads again [`NETWORKD_RECHECK`] apart
+/// before it slows down to [`NETWORKD_RECHECK_SLOW`]. Three cover a networkd
+/// that has just started: udev answers for a link in well under a second,
+/// so a link still undecided 30 s on is one that stays so (#1688).
 const NETWORKD_RECHECK_FAST_TRIES: u32 = 3;
 
 /// How often [`until_networkd_takes_over`] reads networkd again once
-/// [`NETWORKD_RECHECK_FAST_TRIES`] re-reads in a row have not settled it: a
-/// link stuck `pending`, a networkd whose `Describe` keeps failing (one too
-/// old to have it leaves every link unread), or one that keeps failing to
-/// answer. Without it such a networkd was read every 10 s for the session.
+/// [`NETWORKD_RECHECK_FAST_TRIES`] undecided readings in a row have not
+/// settled it: a link stuck `pending`, or a networkd whose `Describe` keeps
+/// failing, which leaves every link unread. Without it such a networkd was
+/// read every 10 s for the session. A read that fails outright is not slowed
+/// down: networkd may be there and about to answer.
 const NETWORKD_RECHECK_SLOW: Duration = Duration::from_mins(1);
 
 /// How long [`until_networkd_takes_over`] waits before reading networkd
-/// again on its own, after `quiet` re-reads in a row that nothing from the
-/// bus woke ([`NETWORKD_RECHECK`], then [`NETWORKD_RECHECK_SLOW`]).
-fn recheck_after(quiet: u32) -> Duration {
-    if quiet < NETWORKD_RECHECK_FAST_TRIES {
+/// again on its own, after `undecided` undecided readings in a row that
+/// nothing from the bus woke ([`NETWORKD_RECHECK`], then
+/// [`NETWORKD_RECHECK_SLOW`]). A failed read waits `recheck_after(0)`.
+fn recheck_after(undecided: u32) -> Duration {
+    if undecided < NETWORKD_RECHECK_FAST_TRIES {
         NETWORKD_RECHECK
     } else {
         NETWORKD_RECHECK_SLOW
@@ -1112,12 +1116,19 @@ async fn until_networkd_takes_over(
 ///   networkd that has just started lists a link before udev's answer for it
 ///   is in, and only a later reading says whether networkd manages it.
 ///
-/// The timer is `recheck(quiet)`, where `quiet` counts the timed re-reads in
-/// a row so far: [`recheck_after`] backs off on it. A sign from the bus (an
-/// owner change or a marker), and a reading that waits for one rather than
-/// a timer (networkd not running, or managing nothing), set it back to 0,
-/// since a networkd that has started again is again one whose links may be
-/// about to settle.
+/// The timer is `recheck(n)`, and only undecided readings back off on it
+/// ([`recheck_after`]):
+///
+/// - After an undecided reading, `n` is how many undecided readings in a
+///   row came before it, each followed by a timer that ran out.
+/// - After a failed read, `n` is 0: the first interval, as before the
+///   back-off. A failed read says nothing about the links, so it neither
+///   adds to that count nor ends it.
+///
+/// The count goes back to 0 when networkd answers with anything other than
+/// "undecided", or is not running (both wait for the bus, not a timer), and
+/// on a sign from the bus (an owner change or a marker): a networkd that
+/// has started again is again one whose links may be about to settle.
 async fn takeover_reading<H, S, R, F>(
     from: LinkBackend,
     subscribe: impl FnOnce() -> (H, S),
@@ -1133,9 +1144,9 @@ where
     // The handle has to outlive the loop: its stream ends when the last
     // handle goes.
     let ((_owner_sub, mut items), mut reading) = subscribe_then_snapshot(subscribe, &read).await;
-    let mut quiet: u32 = 0;
+    let mut undecided: u32 = 0;
     loop {
-        let paced = match reading {
+        let next = match reading {
             Ok(links) => {
                 let manages = networkd_manages(&links);
                 if takes_over(from, manages) {
@@ -1147,11 +1158,15 @@ where
                     ?manages,
                     "networkd manages none of its links; keeping the link source"
                 );
-                manages == Manages::NotYet
+                if manages == Manages::NotYet {
+                    NextRead::Undecided
+                } else {
+                    NextRead::OnTheBus
+                }
             }
             Err(e) if networkd_not_running(&e) => {
                 tracing::debug!(?from, error = ?e, "networkd is not running");
-                false
+                NextRead::OnTheBus
             }
             Err(e) => {
                 tracing::debug!(
@@ -1159,20 +1174,52 @@ where
                     error = ?e,
                     "networkd did not answer; reading it again"
                 );
-                true
+                NextRead::Failed
             }
         };
-        if paced {
-            let woken = tokio::time::timeout(recheck(quiet), next_networkd_owner(&mut items))
-                .await
-                .is_ok();
-            quiet = if woken { 0 } else { quiet.saturating_add(1) };
-        } else {
-            quiet = 0;
-            next_networkd_owner(&mut items).await;
+        match next {
+            NextRead::OnTheBus => {
+                // networkd answered something other than "undecided", or is
+                // not running: whatever it answers next starts a new count.
+                undecided = 0;
+                next_networkd_owner(&mut items).await;
+            }
+            NextRead::Undecided => {
+                let woken =
+                    tokio::time::timeout(recheck(undecided), next_networkd_owner(&mut items))
+                        .await
+                        .is_ok();
+                undecided = if woken { 0 } else { undecided.saturating_add(1) };
+            }
+            NextRead::Failed => {
+                // The first interval, whatever came before: a failed read
+                // says nothing about the links, so it neither adds to the
+                // count of undecided readings nor ends it.
+                let woken = tokio::time::timeout(recheck(0), next_networkd_owner(&mut items))
+                    .await
+                    .is_ok();
+                if woken {
+                    undecided = 0;
+                }
+            }
         }
         reading = read().await;
     }
+}
+
+/// What [`takeover_reading`] waits for before it reads networkd again, from
+/// what the last read said.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NextRead {
+    /// The next sign from the bus, and no timer: networkd answered and
+    /// manages nothing ([`Manages::No`]), or is not running.
+    OnTheBus,
+    /// The bus or a timer that backs off ([`recheck_after`]): networkd
+    /// answered with a link undecided and none managed ([`Manages::NotYet`]).
+    Undecided,
+    /// The bus or the first timer ([`NETWORKD_RECHECK`]), always: the read
+    /// failed for a reason other than networkd not running.
+    Failed,
 }
 
 /// Whether a reading networkd answered makes it the link source in place of
@@ -2683,9 +2730,9 @@ mod tests {
     /// networkd changing hands 45 s in: the read it wakes is undecided too,
     /// and the next is 10 s after it, at 55 s, not a minute after it.
     ///
-    /// **Falsification:** keep counting across a wake (`quiet` not set back
-    /// to 0 when `woken`) and the last read lands at 105 s; drop the back-off
-    /// altogether and the fifth read lands at 40 s, so the watch ends on the
+    /// **Falsification:** keep counting across a wake (`undecided` not set
+    /// back to 0 when `woken`) and the last read lands at 105 s; drop the
+    /// back-off altogether and the fifth read lands at 40 s, so the watch ends on the
     /// owner change at 45 s.
     #[tokio::test(start_paused = true)]
     async fn an_owner_change_starts_the_re_reads_fast_again() {
@@ -2765,6 +2812,75 @@ mod tests {
         .await;
         assert_eq!(taken, None, "networkd not running is not polled");
         assert_eq!(log, ["subscribe", "rule installed", "read"]);
+    }
+
+    /// Only undecided readings back off: a read networkd failed to answer is
+    /// read again after [`NETWORKD_RECHECK`] every time, as before the
+    /// back-off, and the readings after it are timed from a count it did not
+    /// change (#1688, the #1706 review's LOW-1).
+    ///
+    /// - Four failed reads, then an answer: the answer is read at 40 s.
+    /// - Three failed reads, then a `pending` link from a networkd that has
+    ///   just come up, then a managed one: the managed reading is at 40 s,
+    ///   since the failures did not count towards the pending link's wait.
+    /// - Four undecided readings (the fourth waits a minute), a failed read
+    ///   at 90 s, an undecided one at 100 s and a managed one: the failed read
+    ///   waits 10 s, and the undecided reading after it a minute, at 160 s,
+    ///   because a failed read neither adds to the count nor ends it.
+    ///
+    /// **Falsification:** back failed reads off too (time them by the count
+    /// and add them to it, as the back-off first did) and the three cases
+    /// end at 90 s, 90 s and 210 s; reset the count on a failed read and the
+    /// third ends at 110 s.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_read_is_read_again_after_the_first_interval() {
+        let failed = || Err(anyhow::anyhow!("ListLinks: call timeout"));
+        let undecided = || Ok(vec![unmanaged("lo"), pending("eth0")]);
+        let settled = || Ok(vec![unmanaged("lo"), managed("eth0")]);
+        for (case, reads, ends_at) in [
+            (
+                "four failed reads, then an answer",
+                vec![failed(), failed(), failed(), failed(), settled()],
+                40,
+            ),
+            (
+                "three failed reads, then a pending link",
+                vec![failed(), failed(), failed(), undecided(), settled()],
+                40,
+            ),
+            (
+                "a failed read among undecided readings",
+                vec![
+                    undecided(),
+                    undecided(),
+                    undecided(),
+                    undecided(),
+                    failed(),
+                    undecided(),
+                    settled(),
+                ],
+                160,
+            ),
+        ] {
+            let started = tokio::time::Instant::now();
+            let (taken, _log) = drive_takeover(
+                LinkBackend::NetworkManager,
+                Vec::new(),
+                reads,
+                NETWORKD_RECHECK_SLOW * 10,
+            )
+            .await;
+            assert_eq!(
+                taken,
+                Some(vec!["lo".to_owned(), "eth0".to_owned()]),
+                "{case}"
+            );
+            assert_eq!(
+                started.elapsed(),
+                Duration::from_secs(ends_at),
+                "{case}"
+            );
+        }
     }
 
     /// Which backends a reading networkd answered replaces, by what

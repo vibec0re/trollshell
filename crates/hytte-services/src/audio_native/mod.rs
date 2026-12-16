@@ -186,14 +186,14 @@ mod tests {
             || NodeEntry::announced(AudioRole::Sink, "usb".to_owned(), "USB".to_owned(), None);
 
         let mut entry = announced();
-        assert!(!entry.props_known, "announced, not yet reported");
+        assert!(!entry.props_known(), "announced, not yet reported");
         assert!(
             !entry.apply_props(None, None),
             "a pod with neither reports nothing"
         );
-        assert!(!entry.props_known);
+        assert!(!entry.props_known());
         assert!(entry.apply_props(Some(vec![0.6, 0.6]), Some(false)));
-        assert!(entry.props_known);
+        assert!(entry.props_known());
         assert_eq!(entry.channel_volumes, vec![0.6, 0.6]);
         assert!(
             !entry.apply_props(Some(vec![0.6, 0.6]), Some(false)),
@@ -204,7 +204,7 @@ mod tests {
         // only `props_known` moves, and that alone must be published.
         let mut entry = announced();
         assert!(entry.apply_props(None, Some(false)));
-        assert!(entry.props_known);
+        assert!(entry.props_known());
     }
 
     /// A pick made before the `default` metadata binds is held, not dropped —

@@ -973,7 +973,7 @@ pub(super) fn emit_snapshots(state: &mut AudioState) {
                 volume,
                 muted: entry.mute,
                 is_default: default_sink_name == Some(entry.name.as_str()),
-                volume_known: entry.props_known,
+                volume_known: entry.props_known(),
             }),
             AudioRole::Source => sources.push(Source {
                 id: *id,

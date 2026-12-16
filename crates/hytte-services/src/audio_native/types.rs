@@ -65,13 +65,19 @@ pub(super) struct NodeEntry {
     /// Whether a `Props` pod carrying a volume or a mute has arrived yet.
     /// Until it has, `channel_volumes` and `mute` are the placeholders above.
     /// Published for a sink as `Sink::volume_known`.
-    pub(super) props_known: bool,
+    ///
+    /// Private to this module on purpose: it makes [`announced`](Self::announced)
+    /// the only way to build an entry anywhere else, and
+    /// [`apply_props`](Self::apply_props) the only way to set it. Read it
+    /// through the `props_known()` getter.
+    props_known: bool,
 }
 
 impl NodeEntry {
     /// A node as the registry announces it: who it is, with its volume and
-    /// mute not heard yet. The registry walker builds every entry here, so
-    /// a new node always starts unreported.
+    /// mute not heard yet. The registry walker builds every entry here (the
+    /// private `props_known` field leaves it no other way), so a new node
+    /// always starts unreported.
     pub(super) fn announced(
         role: AudioRole,
         name: String,
@@ -93,7 +99,7 @@ impl NodeEntry {
     /// the snapshots publish changed.
     ///
     /// A pod that carries a volume or a mute is the node's report, so the
-    /// first one sets [`props_known`](Self::props_known), and that change
+    /// first one makes the node known (`props_known`), and that change
     /// alone counts: a first report that happens to equal the placeholders
     /// (a sink at 0 %, unmuted) must still be published, or a consumer
     /// waiting for it would wait forever. A pod with neither reports
@@ -122,6 +128,12 @@ impl NodeEntry {
             changed = true;
         }
         changed
+    }
+
+    /// Whether the node has reported its volume or mute yet: what a sink
+    /// publishes as `Sink::volume_known`.
+    pub(super) fn props_known(&self) -> bool {
+        self.props_known
     }
 }
 

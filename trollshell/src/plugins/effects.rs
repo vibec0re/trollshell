@@ -2705,7 +2705,9 @@ fn format_lost_line(ts: &str, count: u64) -> String {
 /// line can (`AUDIT_ALLOWED_RESERVE`). It is already behind the effect rate
 /// cap, and it is the record the log exists for. It does offer a pending
 /// global count to the global budget first ([`DropBudgets::flush_global`]),
-/// so that count does not wait for another drop.
+/// so that count does not wait for another drop. It runs on the GTK thread,
+/// so it never waits for the budgets' lock: while another thread holds it,
+/// the offer is skipped ([`try_with_drop_budgets`]).
 ///
 /// `unit` is the transient unit a detached [`Effect::RunCommand`] is about to
 /// start (#953 M1) — `None` for every other effect, and for the drop sites,
@@ -2733,7 +2735,17 @@ fn record_audit_at(
             // #1555: a count the global bucket refused is otherwise written
             // only by a later drop line or connection end. Written first, as
             // the drops it counts came before this record.
-            if let Some(suppressed) = with_drop_budgets(|budgets| budgets.flush_global(now)) {
+            //
+            // This runs on the GTK thread for every brokered effect, so it
+            // never waits for the budgets' lock: a reader thread recording a
+            // drop from an untracked id holds it while it sweeps the whole
+            // per-id table, about 10 ms with the table full. While the lock
+            // is held the offer is skipped, and the count waits for the next
+            // audit event that finds it free, the wait it already has while
+            // the global bucket is empty.
+            if let Some(suppressed) =
+                try_with_drop_budgets(|budgets| budgets.flush_global(now)).flatten()
+            {
                 emit_drop_count(None, suppressed);
             }
             (0, AuditPriority::Allowed)
@@ -2955,8 +2967,9 @@ impl DropBudgets {
     /// the global bucket admits the line.
     ///
     /// This is how the count reaches the file when no drop follows the
-    /// refusal: an `allowed` record ([`record_audit`]) and a connection end
-    /// that owes nothing ([`flush`](Self::flush)) each offer it (#1555). It
+    /// refusal: an `allowed` record ([`record_audit`], while the lock is free)
+    /// and a connection end that owes nothing ([`flush`](Self::flush)) each
+    /// offer it (#1555). It
     /// spends a global token like every other drop-related line, so the bound
     /// is unchanged, and it checks the count first, so neither of those (which
     /// a plugin can cause at will) spends a token while nothing is owed.
@@ -2987,14 +3000,39 @@ impl DropBudgets {
     }
 }
 
-/// Run `f` on the process's [`DropBudgets`].
+/// The process's [`DropBudgets`], reached only through [`with_drop_budgets`]
+/// and [`try_with_drop_budgets`].
+#[cfg(not(test))]
+static DROP_BUDGETS: std::sync::LazyLock<Mutex<DropBudgets>> =
+    std::sync::LazyLock::new(|| Mutex::new(DropBudgets::new_at(Instant::now())));
+
+#[cfg(test)]
+thread_local! {
+    /// Per thread under `cfg(test)`: see [`with_drop_budgets`].
+    static DROP_BUDGETS: RefCell<DropBudgets> = RefCell::new(DropBudgets::new_at(Instant::now()));
+}
+
+/// Run `f` on the process's [`DropBudgets`], waiting for the lock.
 ///
 /// Process-wide and keyed by id rather than per connection, on the effect
 /// buckets' reasoning (#1165 item 4): a plugin that reconnects must not get a
-/// fresh burst of lines. Shared by both drop sites in `session` (one per
-/// tokio reader thread) and the broker's launch-budget drop on the GTK thread,
-/// hence the `Mutex`, held for arithmetic only: no line is formatted or sent
-/// while it is held. A poisoned lock is used as is: the state is counters, and
+/// fresh burst of lines. Hence the `Mutex`, which four callers take:
+///
+/// - both drop sites in `session`, through [`record_audit`], on the tokio
+///   reader threads;
+/// - the broker's launch-budget drop ([`over_launch_budget`]), through
+///   [`record_audit`], on the GTK thread;
+/// - a connection's end ([`flush_drop_audit`], from `session`'s
+///   `DropAuditFlush` guard), on the tokio thread that drops the connection;
+/// - an `allowed` record's offer of the global count ([`record_audit`], #1555),
+///   on the GTK thread for every brokered effect. That one goes through
+///   [`try_with_drop_budgets`] instead and skips the offer while the lock is
+///   held, so it never waits.
+///
+/// The lock is held for arithmetic only: no line is formatted or sent while it
+/// is held. The longest hold is a drop from an id the per-id table does not
+/// track, which sweeps the whole table first ([`DropBudgets::admit`]). A
+/// poisoned lock is used as is: the state is counters, and
 /// [`flush_drop_audit`] runs from a drop guard, where a second panic would
 /// abort the process.
 ///
@@ -3005,18 +3043,52 @@ impl DropBudgets {
 fn with_drop_budgets<R>(f: impl FnOnce(&mut DropBudgets) -> R) -> R {
     #[cfg(not(test))]
     {
-        static BUDGETS: std::sync::LazyLock<Mutex<DropBudgets>> =
-            std::sync::LazyLock::new(|| Mutex::new(DropBudgets::new_at(Instant::now())));
-        f(&mut BUDGETS
+        f(&mut DROP_BUDGETS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner))
     }
     #[cfg(test)]
     {
-        thread_local! {
-            static BUDGETS: RefCell<DropBudgets> = RefCell::new(DropBudgets::new_at(Instant::now()));
-        }
-        BUDGETS.with_borrow_mut(f)
+        DROP_BUDGETS.with_borrow_mut(f)
+    }
+}
+
+/// [`with_drop_budgets`] for a caller that must not wait: `None`, without
+/// running `f`, while another caller holds the lock.
+///
+/// For the GTK thread's offer of the global count on every `allowed` record
+/// (#1555). With the per-id table full, a reader thread's drop from an
+/// untracked id holds the lock while it sweeps all
+/// [`MAX_TRACKED_DROP_AUDITS`] entries, measured in the #1702 review at up to
+/// about 10 ms. The offer is opportunistic, so skipping it costs only time:
+/// the count waits for the next audit event that finds the lock free and a
+/// global token.
+///
+/// Under `cfg(test)` the budgets are a per-thread `RefCell`, so "held" means
+/// borrowed further up this thread's stack.
+fn try_with_drop_budgets<R>(f: impl FnOnce(&mut DropBudgets) -> R) -> Option<R> {
+    #[cfg(not(test))]
+    {
+        lock_unless_held(&DROP_BUDGETS).map(|mut budgets| f(&mut budgets))
+    }
+    #[cfg(test)]
+    {
+        DROP_BUDGETS.with(|budgets| {
+            budgets
+                .try_borrow_mut()
+                .ok()
+                .map(|mut budgets| f(&mut budgets))
+        })
+    }
+}
+
+/// `mutex`'s guard, or `None` while another caller holds it. A poisoned lock
+/// is used as is, as in [`with_drop_budgets`].
+fn lock_unless_held<T>(mutex: &Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
+    match mutex.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
     }
 }
 
@@ -4365,6 +4437,90 @@ mod tests {
             assert!(line.ends_with(tail), "expected `…{tail}`: {line}");
             assert_eq!(*priority, want, "{line}");
         }
+    }
+
+    /// **The GTK thread never waits for the drop budgets.** An `allowed`
+    /// record offers the global count on the GTK thread for every brokered
+    /// effect, and a reader thread recording a drop from an untracked id can
+    /// hold the budgets for about 10 ms while it sweeps the full per-id table.
+    /// So the offer takes them only if they are free. While they are held it
+    /// is skipped: the `allowed` line is written on its own and the count
+    /// stays pending, for the next record that finds them free.
+    ///
+    /// Under `cfg(test)` the budgets are this thread's `RefCell`, so the test
+    /// holds them by recording inside `with_drop_budgets`' closure.
+    ///
+    /// **Falsified** by taking the budgets with `with_drop_budgets` in
+    /// `record_audit_at`'s `Allowed` arm: the record waits for them, which on
+    /// this thread's `RefCell` is a borrow panic.
+    #[test]
+    fn an_allowed_record_skips_the_global_count_while_the_drop_budgets_are_held() {
+        const ID: &str = "audit-held";
+        let effect = Effect::OpenPage(Page::PowerMenu);
+        let (t0, _) = refused_closing_count(ID);
+        let t1 = t0 + Duration::from_secs(10);
+        let allowed = || {
+            capture_audit(|| {
+                record_audit_at("audit-held-clicked", &effect, AuditDecision::Allowed, None, t1);
+            })
+            .1
+        };
+
+        let lines = with_drop_budgets(|_held| allowed());
+        assert_eq!(lines.len(), 1, "only the record: {lines:?}");
+        assert!(lines[0].ends_with(" decision=allowed"), "{}", lines[0]);
+        assert_eq!(
+            with_drop_budgets(|budgets| budgets.global_suppressed),
+            REFUSED_OWED,
+            "the count waits, and the token it would have spent is still there",
+        );
+
+        let lines = allowed();
+        assert_eq!(lines.len(), 2, "the count, then the record: {lines:?}");
+        assert!(
+            lines[0].ends_with(&format!(
+                " plugin=* effect=* decision=dropped suppressed={REFUSED_OWED}"
+            )),
+            "{}",
+            lines[0],
+        );
+        assert_eq!(pending_drop_records(), 0);
+    }
+
+    /// `lock_unless_held`, the production half of `try_with_drop_budgets`
+    /// (the `cfg(test)` budgets are a `RefCell`, so the test above never
+    /// reaches it): a held lock is skipped, a free one is taken, and a
+    /// poisoned one is used as is, as `with_drop_budgets` does.
+    ///
+    /// **Falsified** by mapping a poisoned lock to `None`: one panic while the
+    /// budgets were held would stop every later offer for good.
+    #[test]
+    fn lock_unless_held_skips_only_a_held_lock() {
+        let mutex = std::sync::Mutex::new(0u32);
+        {
+            let _held = mutex.lock().expect("a fresh lock");
+            assert!(
+                super::lock_unless_held(&mutex).is_none(),
+                "held: skipped, not waited for",
+            );
+        }
+        *super::lock_unless_held(&mutex).expect("free: taken") += 1;
+        assert_eq!(*mutex.lock().expect("a healthy lock"), 1);
+
+        let poisoned = std::sync::Arc::new(std::sync::Mutex::new(7u32));
+        let holder = std::sync::Arc::clone(&poisoned);
+        std::thread::spawn(move || {
+            let _guard = holder.lock().expect("a fresh lock");
+            panic!("poison the lock on purpose");
+        })
+        .join()
+        .expect_err("the holder panics");
+        assert!(poisoned.is_poisoned());
+        assert_eq!(
+            super::lock_unless_held(&poisoned).map(|guard| *guard),
+            Some(7),
+            "poisoned: used as is",
+        );
     }
 
     // ── Seeded adversarial schedules (#1702 review) ──────────────────────────

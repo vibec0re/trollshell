@@ -1265,6 +1265,15 @@ mod tests {
         let bt = published(&state, 42).expect("bt listed");
         assert!(bt.muted, "the mute is published: {bt:?}");
         assert!(!bt.volume_known, "a mute alone is no reading: {bt:?}");
+
+        // A pod carrying only the mute, no layout field at all.
+        fold_props_pod(&mut state, 42, &props_pod(None, Some(false)));
+        let bt = published(&state, 42).expect("bt listed");
+        assert!(!bt.muted, "the unmute is published: {bt:?}");
+        fold_props_pod(&mut state, 42, &props_pod(None, Some(true)));
+        let bt = published(&state, 42).expect("bt listed");
+        assert!(bt.muted, "the mute is published: {bt:?}");
+        assert!(!bt.volume_known, "a mute-only pod is no reading: {bt:?}");
     }
 
     /// #1552, through the `Props` listener's own fold: a pod with a channel
@@ -1424,6 +1433,15 @@ mod tests {
         let mic = published_source(&state, 51).expect("mic listed");
         assert!(mic.muted, "the mute is published: {mic:?}");
         assert!(!mic.volume_known, "a mute alone is no reading: {mic:?}");
+
+        // A pod carrying only the mute, no layout field at all.
+        fold_props_pod(&mut state, 51, &props_pod(None, Some(false)));
+        let mic = published_source(&state, 51).expect("mic listed");
+        assert!(!mic.muted, "the unmute is published: {mic:?}");
+        fold_props_pod(&mut state, 51, &props_pod(None, Some(true)));
+        let mic = published_source(&state, 51).expect("mic listed");
+        assert!(mic.muted, "the mute is published: {mic:?}");
+        assert!(!mic.volume_known, "a mute-only pod is no reading: {mic:?}");
 
         fold_props_pod(&mut state, 51, &props_pod(Some(vec![0.0]), Some(true)));
         let mic = published_source(&state, 51).expect("mic listed");

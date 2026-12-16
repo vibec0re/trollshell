@@ -585,16 +585,7 @@ fn bind_node_for_params(
                 return;
             }
             let Some(pod) = pod else { return };
-            let bytes = pod.as_bytes();
-            let Some((channel_volumes, mute)) = decode_props(bytes) else {
-                return;
-            };
-            let mut s = state.borrow_mut();
-            if let Some(entry) = s.nodes.get_mut(&id)
-                && entry.apply_props(channel_volumes, mute)
-            {
-                emit_snapshots(&mut s);
-            }
+            fold_props_pod(&mut state.borrow_mut(), id, pod.as_bytes());
         })
         .register();
 
@@ -604,6 +595,25 @@ fn bind_node_for_params(
         proxy: node,
         listener,
     })
+}
+
+/// Fold one `Props` param pod for node `id` into the cache, and publish the
+/// snapshots if anything they carry changed: decode, `NodeEntry::apply_props`,
+/// `emit_snapshots`. This is the whole body of the `Props` listener that
+/// [`bind_node_for_params`] installs, lifted out so a test can feed it pod
+/// bytes; the listener itself only runs inside a live `PipeWire`.
+///
+/// A pod that does not decode, or one for a node no longer in the cache, is
+/// dropped.
+fn fold_props_pod(state: &mut AudioState, id: u32, pod: &[u8]) {
+    let Some((channel_volumes, mute)) = decode_props(pod) else {
+        return;
+    };
+    if let Some(entry) = state.nodes.get_mut(&id)
+        && entry.apply_props(channel_volumes, mute)
+    {
+        emit_snapshots(state);
+    }
 }
 
 /// Bind the `default` Metadata global and start listening for property
@@ -1187,9 +1197,9 @@ pub(super) fn send_command(cmd: Command) {
 mod tests {
     use super::{
         AudioRole, AudioState, COMMAND_TX, Command, DEFAULT_VALUE_TYPE, NodeEntry, PW_INIT,
-        PipewireHandles, SessionEnd, Sink, default_value_json, emit_snapshots, initial_slot,
-        parse_default_name, pw, reconnect_after, run_sessions_with, send_command, session_receiver,
-        supervise_sessions,
+        PipewireHandles, SessionEnd, Sink, build_props_pod, default_value_json, emit_snapshots,
+        fold_props_pod, initial_slot, parse_default_name, pw, reconnect_after, run_sessions_with,
+        send_command, session_receiver, supervise_sessions,
     };
     use crate::retry;
     use hytte_reactive::test_lock::TEST_LOCK;
@@ -1200,6 +1210,85 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
+    /// The bytes of a `Props` pod, as `PipeWire` hands one to the listener.
+    fn props_pod(channel_volumes: Option<Vec<f32>>, mute: Option<bool>) -> Vec<u8> {
+        build_props_pod(channel_volumes, mute).expect("a pod with a field serializes")
+    }
+
+    /// A state with one announced sink, `id`, that is the default.
+    fn an_announced_default(id: u32, name: &str) -> AudioState {
+        let mut state = AudioState::new(PipewireHandles::default());
+        state.nodes.insert(
+            id,
+            NodeEntry::announced(AudioRole::Sink, name.to_owned(), name.to_owned(), None),
+        );
+        state.default_sink_name = Some(name.to_owned());
+        emit_snapshots(&mut state);
+        state
+    }
+
+    /// The sink `id` as `sinks()` publishes it.
+    fn published(state: &AudioState, id: u32) -> Option<Sink> {
+        state
+            .handles
+            .sinks
+            .get_cloned()
+            .into_iter()
+            .find(|s| s.id == id)
+    }
+
+    /// #1552, through the `Props` listener's own fold: `PipeWire`'s pre-layout
+    /// pod, `{mute: false, channelVolumes: []}`, is no reading. An adapter
+    /// node posts it until the session manager configures its ports, and a
+    /// Bluetooth sink, created without `audio.position`, posts exactly that.
+    /// So a default that has posted only that is still published
+    /// `volume_known: false`, and the OSD does not seed on its `0.0`. A mute
+    /// in such a pod is published as a mute, with the volume still unknown.
+    ///
+    /// Falsify by counting any pod that carries a field as the report (#1692's
+    /// review: this was red at its head), or by skipping `apply_props` in
+    /// `fold_props_pod`: either reds.
+    #[test]
+    fn an_empty_channel_volumes_pod_is_not_a_volume_reading() {
+        let mut state = an_announced_default(42, "bt");
+
+        fold_props_pod(&mut state, 42, &props_pod(Some(Vec::new()), Some(false)));
+        let bt = published(&state, 42).expect("bt listed");
+        assert!(bt.is_default, "{bt:?}");
+        assert!(
+            !bt.volume_known,
+            "published as a reading at the placeholder: {bt:?}"
+        );
+
+        fold_props_pod(&mut state, 42, &props_pod(Some(Vec::new()), Some(true)));
+        let bt = published(&state, 42).expect("bt listed");
+        assert!(bt.muted, "the mute is published: {bt:?}");
+        assert!(!bt.volume_known, "a mute alone is no reading: {bt:?}");
+    }
+
+    /// #1552, through the `Props` listener's own fold: a pod with a channel
+    /// layout is the sink's reading. It is published, and the sink turns
+    /// known at that volume, even when the reading is 0 %, the placeholder's
+    /// own level: an empty cache never equals a layout, so the first one is
+    /// always a change.
+    ///
+    /// Falsify by skipping `apply_props` in `fold_props_pod`, or by comparing
+    /// a pod's channels by their average level: either reds.
+    #[test]
+    fn a_props_pod_with_a_channel_layout_is_published_as_a_reading() {
+        let mut state = an_announced_default(42, "usb");
+        fold_props_pod(&mut state, 42, &props_pod(Some(vec![0.6, 0.6]), Some(false)));
+        let usb = published(&state, 42).expect("usb listed");
+        assert!(usb.volume_known && usb.is_default, "{usb:?}");
+        assert!((usb.volume - 0.6).abs() < 1e-6, "{usb:?}");
+
+        let mut state = an_announced_default(43, "silent");
+        fold_props_pod(&mut state, 43, &props_pod(Some(vec![0.0, 0.0]), Some(false)));
+        let silent = published(&state, 43).expect("silent listed");
+        assert!(silent.volume_known, "a 0 % reading is a reading: {silent:?}");
+        assert!(silent.volume.abs() < 1e-6, "{silent:?}");
+    }
+
     /// #1552: a hot-plugged sink that the session manager makes the default
     /// before its first `Props` is published as the default with
     /// `volume_known: false`, because its `0.0` is a placeholder. Saying so is
@@ -1209,8 +1298,9 @@ mod tests {
     ///
     /// Takes the steps the registry walker, the metadata listener and the
     /// `Props` listener take (`NodeEntry::announced`, the default's name,
-    /// `NodeEntry::apply_props`), each followed by the `emit_snapshots` they
-    /// call. The callbacks themselves need a live `PipeWire`.
+    /// `fold_props_pod` on a serialized pod), each followed by the
+    /// `emit_snapshots` they call. The callbacks themselves need a live
+    /// `PipeWire`.
     ///
     /// Falsify with a non-empty `channel_volumes` in `NodeEntry::announced`,
     /// or `volume_known: true` in `emit_snapshots`: either reds.
@@ -1220,18 +1310,8 @@ mod tests {
         let sink = |name: &str| {
             NodeEntry::announced(AudioRole::Sink, name.to_owned(), name.to_owned(), None)
         };
-        let published = |state: &AudioState, id: u32| {
-            state
-                .handles
-                .sinks
-                .get_cloned()
-                .into_iter()
-                .find(|s| s.id == id)
-        };
         let report = |state: &mut AudioState, id: u32, gain: f32| {
-            let entry = state.nodes.get_mut(&id).expect("an announced node");
-            assert!(entry.apply_props(Some(vec![gain, gain]), Some(false)));
-            emit_snapshots(state);
+            fold_props_pod(state, id, &props_pod(Some(vec![gain, gain]), Some(false)));
         };
 
         // The analog sink is announced, reports, and is the default.

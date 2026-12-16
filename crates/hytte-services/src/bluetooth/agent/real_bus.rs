@@ -371,10 +371,19 @@ async fn the_registration_never_starts_bluetoothd() {
 /// it starts bluetoothd. The positive control is a plain call to
 /// `org.bluez` once bluetoothd has left again ([`plain_call_to_bluez`]).
 ///
+/// Since #1680 the start-up registration does not wait for the owner rule,
+/// and on this fresh broker the bluetoothd started after its answer is
+/// there before the rule is: its `NameOwnerChanged` reaches nobody, and it
+/// is the loop's repeat of the start-up registration, once the rule is in,
+/// that registers with it (8 of 8 runs with the repeat dropped never
+/// registered). Which of the two registers is down to how fast the rule
+/// lands, so this test takes either; the `NameOwnerChanged` path alone is
+/// `a_bluetoothd_that_starts_after_the_owner_rule_is_registered_on_its_owner_change`'s.
+///
 /// **Falsification:** drop `no_auto_start()` from `RegisterAgent` in
 /// `register_agent_once` and the start-up registration starts bluetoothd;
-/// stop a new owner from waking the loop (`agent_wake`'s `Register` arm) and
-/// the bluetoothd that starts is never registered with.
+/// drop the repeat (`agent_loop`'s `rule.subscribed()` arm owes no
+/// `Pass::Repeat`) and the bluetoothd that starts is never registered with.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_agent_registers_with_a_bluetoothd_that_starts_later() {
     const TEST: &str = "the_agent_registers_with_a_bluetoothd_that_starts_later";
@@ -415,11 +424,10 @@ async fn the_agent_registers_with_a_bluetoothd_that_starts_later() {
         "the start-up registration started bluetoothd"
     );
 
-    // bluetoothd starts. Its `NameOwnerChanged` registers, and so may the
-    // loop's repeat of the start-up registration (#1680) if this start
-    // beats it, so there can be more than one `RegisterAgent`. Registered
-    // means a `RequestDefaultAgent`, which only follows a `RegisterAgent`
-    // that was taken.
+    // bluetoothd starts. The loop's repeat registers with it, or its
+    // `NameOwnerChanged` does, or both, so there can be more than one
+    // `RegisterAgent`. Registered means a `RequestDefaultAgent`, which only
+    // follows a `RegisterAgent` that was taken.
     let fake = fake_bluez(&address, false).await;
     until("the agent registered with the new bluetoothd", || {
         fake.calls().last().map(String::as_str) == Some("RequestDefaultAgent")
@@ -439,6 +447,71 @@ async fn the_agent_registers_with_a_bluetoothd_that_starts_later() {
         "the control: a plain call starts bluetoothd ({:?})",
         plain.err()
     );
+    registering.abort();
+    println!("{CHILD_OK} {}", test_name(TEST));
+}
+
+/// With the owner rule installed before the start-up registration goes out,
+/// a bluetoothd that starts later is registered with by its
+/// `NameOwnerChanged` (#1652), and nothing is repeated: the registration
+/// went out with the rule in (#1680). The test waits for the rule before it
+/// starts the loop, which is how every registration after the start-up one
+/// goes out, since the wakes come through the rule.
+///
+/// **Falsification:** let a new owner not wake the waiting loop (its
+/// `AgentWake::Register` arm sets nothing) and the bluetoothd that starts is
+/// never registered with.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bluetoothd_that_starts_after_the_owner_rule_is_registered_on_its_owner_change() {
+    const TEST: &str =
+        "a_bluetoothd_that_starts_after_the_owner_rule_is_registered_on_its_owner_change";
+    let Some(address) = in_child(TEST) else {
+        return run_in_child(TEST, None).await;
+    };
+
+    let owner_sub = crate::bluetooth::devices::name_owner_changed();
+    let mut owner_items = owner_sub.items();
+    tokio::time::timeout(BUDGET, owner_sub.subscribed())
+        .await
+        .expect("the broker installs the owner rule");
+    let answered = Arc::new(AtomicU32::new(0));
+    let registering = {
+        let answered = answered.clone();
+        tokio::spawn(async move {
+            super::agent_loop(
+                &owner_sub,
+                &mut owner_items,
+                || {
+                    let answered = answered.clone();
+                    async move {
+                        let answer = super::register_agent_once().await;
+                        answered.fetch_add(1, Ordering::SeqCst);
+                        answer
+                    }
+                },
+                crate::bluetooth::devices::bluez_has_owner,
+                crate::wifi::nm_registrar::REGISTER_RETRY,
+            )
+            .await;
+        })
+    };
+    until("the start-up registration answered", || {
+        answered.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+
+    // bluetoothd starts.
+    let fake = fake_bluez(&address, false).await;
+    until("the registration its owner change asked for answered", || {
+        answered.load(Ordering::SeqCst) >= 2
+    })
+    .await;
+    assert_eq!(
+        fake.calls(),
+        ["RegisterAgent", "RequestDefaultAgent"],
+        "the agent registered with the new bluetoothd once"
+    );
+    assert_eq!(activations(), 0, "nothing was started on the way");
     registering.abort();
     println!("{CHILD_OK} {}", test_name(TEST));
 }

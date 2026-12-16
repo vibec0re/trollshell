@@ -304,9 +304,10 @@ fn fmt_notif_time(unix_secs: u64) -> String {
     fmt_notif_time_in(unix_secs, &jiff::tz::TimeZone::system())
 }
 
-/// `HH:MM` of `unix_secs` in `tz`. A second past jiff's range (year 9999)
-/// reads `--:--` rather than panicking, as the chrono conversion it replaces
-/// could.
+/// `HH:MM` of `unix_secs` in `tz`. Past jiff's range (the second after
+/// 9999-12-30T22:00:00Z; chrono read on to `8_210_266_876_799` and panicked
+/// beyond that) it reads `--:--`. Unreachable in practice: a row's time is
+/// `now()`.
 fn fmt_notif_time_in(unix_secs: u64, tz: &jiff::tz::TimeZone) -> String {
     i64::try_from(unix_secs)
         .ok()
@@ -338,6 +339,9 @@ mod time_tests {
         assert_eq!(fmt_notif_time_in(23 * 3600 + 59 * 60, &berlin), "00:59");
         // Winter reading of the same zone: +01:00.
         assert_eq!(fmt_notif_time_in(1_767_268_800, &berlin), "13:00");
+        // The last second jiff can name, and the one after it.
+        assert_eq!(fmt_notif_time_in(253_402_207_200, &TimeZone::UTC), "22:00");
+        assert_eq!(fmt_notif_time_in(253_402_207_201, &TimeZone::UTC), "--:--");
         assert_eq!(fmt_notif_time_in(u64::MAX, &TimeZone::UTC), "--:--");
     }
 }
@@ -704,5 +708,40 @@ mod markup_tests {
         let row = build_history_app_row_shell("Tom & Jerry", &[&e]);
         assert_shows(&row, "Tom & Jerry");
         assert_shows(&row, "<b>Fish & Chips</b>");
+    }
+}
+
+/// Pins the one line [`fmt_notif_time`] adds over [`fmt_notif_time_in`]: that
+/// it reads the *system* zone. A child re-exec'd under a POSIX `TZ`, because
+/// the zone is process state and jiff caches it on first read.
+#[cfg(test)]
+mod zone_tests {
+    use super::fmt_notif_time;
+
+    const ZONE_CHILD: &str = "TROLLSHELL_NOTIF_ZONE_CHILD";
+
+    #[test]
+    fn the_wrapper_reads_the_system_zone() {
+        if std::env::var_os(ZONE_CHILD).is_some() {
+            // 2026-07-22T13:05:09Z, summer time in Berlin: UTC would say 13:05.
+            assert_eq!(fmt_notif_time(1_784_725_509), "15:05");
+            return;
+        }
+        let exe = std::env::current_exe().expect("this test binary's own path");
+        let out = std::process::Command::new(exe)
+            .args(["--exact", "--nocapture", "--test-threads=1"])
+            .arg("panels::notifications::zone_tests::the_wrapper_reads_the_system_zone")
+            .env(ZONE_CHILD, "1")
+            .env("TZ", "CET-1CEST,M3.5.0,M10.5.0/3")
+            .output()
+            .expect("re-exec this test binary");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "child failed\n{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // The filter must have matched: a child that ran 0 tests passes too.
+        assert!(stdout.contains("1 passed"), "{stdout}");
     }
 }

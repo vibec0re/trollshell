@@ -1737,15 +1737,8 @@ pub(crate) mod local_midnight_tests {
 
     #[test]
     fn an_ordinary_midnight_is_local_00_00() {
-        let Some(santiago) = tzdb_zone_or_skip("America/Santiago") else {
-            return;
-        };
         let day = ymd(2026, 6, 10);
-        // Both zones are on -04 in June.
-        assert_eq!(
-            local_midnight(day, &santiago).timestamp(),
-            utc(2026, 6, 10, 4)
-        );
+        // Havana's POSIX rule is on -04 in June.
         assert_eq!(
             local_midnight(day, &havana()).timestamp(),
             utc(2026, 6, 10, 4)
@@ -1762,6 +1755,15 @@ pub(crate) mod local_midnight_tests {
             utc(2026, 6, 9, 18)
                 .checked_add(SignedDuration::from_mins(30))
                 .unwrap()
+        );
+        // The tzdb row last, so a host without zoneinfo still runs the
+        // hermetic ones above (#1703 review). Santiago is on -04 in June too.
+        let Some(santiago) = tzdb_zone_or_skip("America/Santiago") else {
+            return;
+        };
+        assert_eq!(
+            local_midnight(day, &santiago).timestamp(),
+            utc(2026, 6, 10, 4)
         );
     }
 
@@ -1948,22 +1950,7 @@ pub(crate) mod local_midnight_tests {
 
     #[test]
     fn next_day_start_lands_on_the_next_days_first_instant() {
-        let Some(santiago) = tzdb_zone_or_skip("America/Santiago") else {
-            return;
-        };
-        // Out of a day that began at 01:00 because its midnight was skipped:
-        // the next day still starts at its own 00:00, not at 01:00.
-        let gap_day = local_midnight(ymd(2026, 9, 6), &santiago);
-        let next = next_day_start(&gap_day);
-        assert_eq!(
-            next.datetime(),
-            ymd(2026, 9, 7).to_datetime(jiff::civil::Time::midnight())
-        );
-        // Into a skipped midnight, and into a doubled one.
-        assert_eq!(
-            next_day_start(&local_midnight(ymd(2026, 9, 5), &santiago)).timestamp(),
-            utc(2026, 9, 6, 4)
-        );
+        // Into a doubled midnight.
         assert_eq!(
             next_day_start(&local_midnight(ymd(2026, 10, 31), &havana())).timestamp(),
             utc(2026, 11, 1, 4)
@@ -1975,6 +1962,24 @@ pub(crate) mod local_midnight_tests {
             last.timestamp()
                 .checked_add(SignedDuration::from_hours(24))
                 .unwrap_or(last.timestamp())
+        );
+        // The tzdb rows last, so a host without zoneinfo still runs the
+        // hermetic ones above (#1703 review).
+        let Some(santiago) = tzdb_zone_or_skip("America/Santiago") else {
+            return;
+        };
+        // Out of a day that began at 01:00 because its midnight was skipped:
+        // the next day still starts at its own 00:00, not at 01:00.
+        let gap_day = local_midnight(ymd(2026, 9, 6), &santiago);
+        let next = next_day_start(&gap_day);
+        assert_eq!(
+            next.datetime(),
+            ymd(2026, 9, 7).to_datetime(jiff::civil::Time::midnight())
+        );
+        // Into a skipped midnight.
+        assert_eq!(
+            next_day_start(&local_midnight(ymd(2026, 9, 5), &santiago)).timestamp(),
+            utc(2026, 9, 6, 4)
         );
     }
 

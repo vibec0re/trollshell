@@ -1,4 +1,4 @@
-//! Saf wrappers around the minimal libecal / libedataserver / libical-glib
+//! Safe wrappers around the minimal libecal / libedataserver / libical-glib
 //! subset we need to drive Evolution Data Server task lists. Reads + writes
 //! work against ANY backend (local, CalDAV, Google, EWS, …) — libecal does
 //! the per-backend translation.

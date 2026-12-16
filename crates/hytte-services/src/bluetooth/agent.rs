@@ -862,7 +862,12 @@ fn agent_wake(item: &SignalItem) -> Option<AgentWake> {
 /// the wake came through it, so it is the start-up one that is repeated. (A
 /// `Resubscribed` marker is queued just before its rule reads as in again,
 /// so the registration it asks for can read as sent before the rule. That
-/// costs one repeat, not a missed owner.)
+/// costs one repeat, not a missed owner.) The read can also take a rule that
+/// is in for one that is not: tokio's `watch` wait is budgeted
+/// (`cooperative`), so on a task that has spent its budget `now_or_never`
+/// gets `Pending` before the watch is even looked at. That errs the safe
+/// way, at the cost of at most one extra repeat: the wait that follows finds
+/// the rule in and sends it at once (#1707 review, NIT-3).
 ///
 /// The wait for the rule has no deadline, and nothing is held up by it.
 /// While it lasts, the registration is also made again on a timer

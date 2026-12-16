@@ -385,61 +385,109 @@ impl Worker {
         let viewed = *VIEWED_MONTH
             .lock()
             .expect("calendar VIEWED_MONTH lock poisoned");
-        let (zone, scan_start, scan_end) = begin_pass(viewed);
-
-        let start_unix = scan_start.as_second();
-        let end_unix = scan_end.as_second();
 
         // Re-read the source list each pass so a calendar added/removed at
         // runtime (e.g. a new Nextcloud calendar discovered under the
         // collection source) is picked up without a restart.
-        let sources = self.registry.calendars();
+        let sources: Vec<PassSource> = self
+            .registry
+            .calendars()
+            .iter()
+            .map(|src| PassSource {
+                uid: src.uid(),
+                name: src.display_name(),
+                // Read once per source per scan, not once per instance — the
+                // colour is a property of the source, and every event it
+                // yields carries the same one.
+                color: src.color(),
+            })
+            .collect();
         // Drop cached clients for sources that no longer exist — a removed
         // calendar's handle would otherwise sit dead in the cache forever
         // (#432).
-        let live: HashSet<String> = sources.iter().map(hytte_ecal::Source::uid).collect();
-        self.clients.retain(|uid, _| live.contains(uid));
-        let mut failed = 0usize;
-        let mut out: Vec<CalendarEvent> = Vec::new();
-        for src in &sources {
-            let source_uid = src.uid();
-            let calendar_name = src.display_name();
-            // Read once per source per scan, not once per instance — the
-            // colour is a property of the source, and every event it yields
-            // carries the same one.
-            let calendar_color = src.color();
-            // Ask libecal to EXPAND every component over the window: each
-            // recurring event yields one instance per occurrence inside
-            // [start_unix, end_unix), with authoritative per-instance
-            // start/end (RRULE/RDATE applied, EXDATE removed). Non-recurring
-            // events come back as a single instance. This replaces the old
-            // `get_object_strings("#t")` master-only path — see the
-            // module-level "Recurrence expansion" note (#29).
-            let instances = match self.instances(&source_uid, start_unix, end_unix, &zone) {
-                Ok(v) => v,
-                Err(e) => {
-                    tracing::warn!(source = %source_uid, error = %e, "calendar: source scan failed; will reconnect on the next refresh");
-                    failed += 1;
-                    continue;
-                }
-            };
-            out.extend(source_instances_to_events(
-                &instances,
-                &calendar_name,
-                calendar_color.as_deref(),
-                scan_start,
-                out.len(),
-                &zone,
-            ));
-        }
+        let live: HashSet<&str> = sources.iter().map(|src| src.uid.as_str()).collect();
+        self.clients.retain(|uid, _| live.contains(uid.as_str()));
+        let (out, failed) = scan_pass(viewed, &sources, |uid, start, end, zone| {
+            self.instances(uid, start, end, zone)
+        });
         // Every source failing repeatedly means the registry session itself
         // is likely dead — schedule a full rebuild (#432).
         if self.failure_streak.record(sources.len(), failed) {
             self.rebuild_pending = true;
         }
-        out.sort_by(|a, b| a.start.cmp(&b.start));
         out
     }
+}
+
+/// One calendar source as a pass reads it: what [`Worker::scan_all`] takes off
+/// each [`hytte_ecal::Source`] before the pass, so [`scan_pass`] runs without
+/// a live EDS.
+struct PassSource {
+    /// The source's UID, which [`Worker::instances`] connects by.
+    uid: String,
+    /// Its `DisplayName=`, every event's [`CalendarEvent::calendar_name`].
+    name: String,
+    /// Its `[Calendar] Color=`, every event's
+    /// [`CalendarEvent::calendar_color`] (#1223 item 1).
+    color: Option<String>,
+}
+
+/// One calendar pass over `sources`, sorted ascending by start, and how many
+/// sources failed. `instances` is [`Worker::instances`]: a source's expanded
+/// instances over `[start, end)`, its floating times read in the zone handed.
+///
+/// The pass reads the viewer's zone once ([`begin_pass`]) and hands **that**
+/// zone to every source it asks about and to every event it builds, never the
+/// system zone: jiff's cache of the system zone is process-wide, so a reset
+/// by another thread (the tasks pass, the due picker, the clock's tick) can
+/// land between two sources, and a second read would split the pass across
+/// two zones (#1703 review). Pinned by
+/// `local_midnight_local_tests::a_pass_hands_its_one_zone_to_every_source_and_event`,
+/// whose child moves the system zone in the middle of a pass; out of
+/// [`Worker::scan_all`] so that needs no EDS (#1703 re-review: there,
+/// passing `TimeZone::system()` instead stayed green).
+fn scan_pass(
+    viewed: Option<(i32, u32)>,
+    sources: &[PassSource],
+    mut instances: impl FnMut(
+        &str,
+        i64,
+        i64,
+        &jiff::tz::TimeZone,
+    ) -> anyhow::Result<Vec<EventInstance>>,
+) -> (Vec<CalendarEvent>, usize) {
+    let (zone, scan_start, scan_end) = begin_pass(viewed);
+    let start_unix = scan_start.as_second();
+    let end_unix = scan_end.as_second();
+    let mut failed = 0usize;
+    let mut out: Vec<CalendarEvent> = Vec::new();
+    for src in sources {
+        // Ask libecal to EXPAND every component over the window: each
+        // recurring event yields one instance per occurrence inside
+        // [start_unix, end_unix), with authoritative per-instance
+        // start/end (RRULE/RDATE applied, EXDATE removed). Non-recurring
+        // events come back as a single instance. This replaces the old
+        // `get_object_strings("#t")` master-only path — see the
+        // module-level "Recurrence expansion" note (#29).
+        let found = match instances(&src.uid, start_unix, end_unix, &zone) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(source = %src.uid, error = %e, "calendar: source scan failed; will reconnect on the next refresh");
+                failed += 1;
+                continue;
+            }
+        };
+        out.extend(source_instances_to_events(
+            &found,
+            &src.name,
+            src.color.as_deref(),
+            scan_start,
+            out.len(),
+            &zone,
+        ));
+    }
+    out.sort_by(|a, b| a.start.cmp(&b.start));
+    (out, failed)
 }
 
 /// The viewer's zone as the host has it now: jiff's
@@ -549,9 +597,10 @@ fn scan_window(
 /// so the synthesised UIDs [`instance_to_calendar_event`] mints for
 /// UID-less components stay unique across sources.
 ///
-/// Hoisted out of [`Worker::scan_all`]'s loop to give "the colour is read once
-/// per source per scan and threaded onto *every* event that source yields" a
-/// pure home a test can call: dropping `calendar_color` on the way in fails
+/// Hoisted out of the pass's loop (then in [`Worker::scan_all`], now in
+/// [`scan_pass`]) to give "the colour is read once per source per scan and
+/// threaded onto *every* event that source yields" a pure home a test can
+/// call: dropping `calendar_color` on the way in fails
 /// `every_event_of_a_source_carries_that_sources_colour`, where inside the loop
 /// it was green (#1223 review, MED-4).
 ///
@@ -1063,7 +1112,7 @@ mod tests {
     }
 
     /// Every event a source yields in one scan carries **that source's**
-    /// colour — the fan-out `scan_all` performs, with the colour read once per
+    /// colour — the fan-out `scan_pass` performs, with the colour read once per
     /// source and threaded onto each instance. Dropping the argument on the way
     /// through was green before this existed (#1223 review, MED-4); the
     /// `base_index` assertion keeps the anon-UID counter honest across sources
@@ -2350,5 +2399,104 @@ mod local_midnight_local_tests {
         );
         assert_eq!(start, utc(27, 5), "the next pass, in -05:00");
         println!("{PASS_CHILD_OK}");
+    }
+
+    const SCAN_CHILD: &str = "HYTTE_1696_SCAN_ZONE_CHILD";
+    const SCAN_CHILD_OK: &str = "hytte-1696-scan-zone-child-reached-the-end";
+
+    /// One pass hands the zone it read to every source it asks libecal about
+    /// and to every event it builds, not the system zone (#1703 re-review:
+    /// the hand-down in `scan_all` was unpinned, so passing
+    /// `TimeZone::system()` there stayed green). The child runs with `TZ`
+    /// naming a scratch `TZif` file in +01:00; while the pass asks its first
+    /// source, the file becomes a −05:00 zone and jiff's cache is reset, as
+    /// another thread's pass or the clock's tick can do mid-pass. The second
+    /// source must still be asked in +01:00, and both sources' all-day events
+    /// must start at +01:00's midnight.
+    #[test]
+    fn a_pass_hands_its_one_zone_to_every_source_and_event() {
+        let dir = tempfile::tempdir().expect("a scratch dir");
+        let zone = dir.path().join("localtime");
+        std::fs::write(&zone, fixed_offset_tzif(3_600)).expect("write the zone");
+        let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+                "calendar::local_midnight_local_tests::scan_zone_child",
+            ])
+            .env("TZ", &zone)
+            .env(SCAN_CHILD, &zone)
+            .output()
+            .expect("re-exec the test binary");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains(SCAN_CHILD_OK) && stdout.contains("1 passed"),
+            "--- stdout ---\n{stdout}\n--- stderr ---\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// The child half of the test above; a no-op outside its child.
+    #[test]
+    fn scan_zone_child() {
+        let Some(zone) = std::env::var_os(SCAN_CHILD) else {
+            return;
+        };
+        let zone = std::path::Path::new(&zone);
+        let offset = |seconds| jiff::tz::Offset::from_seconds(seconds).unwrap();
+        let utc = |d: i8, h: i8| {
+            jiff::tz::Offset::UTC
+                .to_timestamp(jiff::civil::date(2000, 1, d).at(h, 0, 0, 0))
+                .unwrap()
+        };
+        // libecal hands a DATE back as that date's midnight UTC; a zero-length
+        // instance gets the next day as its end.
+        let all_day = |d: i8| EventInstance {
+            ical: format!("BEGIN:VEVENT\r\nUID:day-{d}\r\nSUMMARY:Off\r\nEND:VEVENT\r\n").into(),
+            start_unix: utc(d, 0).as_second(),
+            end_unix: utc(d, 0).as_second(),
+            all_day: true,
+        };
+        let sources = ["first", "second"].map(|uid| PassSource {
+            uid: uid.to_string(),
+            name: uid.to_string(),
+            color: None,
+        });
+        let mut asked = Vec::new();
+        let (events, failed) = scan_pass(Some((2000, 1)), &sources, |uid, _, _, handed| {
+            asked.push((uid.to_string(), handed.to_offset(jiff::Timestamp::UNIX_EPOCH)));
+            if uid == "first" {
+                switch_zone(zone, -5 * 3_600);
+                jiff::tz::reset_system_time_zone_cache();
+                assert_eq!(
+                    jiff::tz::TimeZone::system().to_offset(jiff::Timestamp::UNIX_EPOCH),
+                    offset(-5 * 3_600),
+                    "fixture: the system zone moved mid-pass"
+                );
+                Ok(vec![all_day(5)])
+            } else {
+                Ok(vec![all_day(6)])
+            }
+        });
+        assert_eq!(failed, 0);
+        assert_eq!(
+            asked,
+            [
+                ("first".to_string(), offset(3_600)),
+                ("second".to_string(), offset(3_600)),
+            ],
+            "every source is asked in the zone the pass read"
+        );
+        let starts: Vec<(jiff::Timestamp, jiff::tz::Offset)> = events
+            .iter()
+            .map(|e| (e.start.timestamp(), e.start.offset()))
+            .collect();
+        assert_eq!(
+            starts,
+            [(utc(4, 23), offset(3_600)), (utc(5, 23), offset(3_600))],
+            "every event starts at the pass's midnight, and shows in its zone"
+        );
+        println!("{SCAN_CHILD_OK}");
     }
 }

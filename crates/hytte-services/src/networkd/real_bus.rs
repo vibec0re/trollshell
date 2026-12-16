@@ -22,7 +22,8 @@
 //! links (N11 gives its name up, N12 drops off with the read in flight),
 //! and a networkd that stops between the start-up probe and the seed is
 //! replaced by `NetworkManager` rather than seeded for the rest of the
-//! session (N13).
+//! session (N13), also on a broker that refuses every match rule, so the
+//! watch's own is never installed (N14).
 //!
 //! Each test re-execs this test binary with `DBUS_SYSTEM_BUS_ADDRESS` set to
 //! a fresh broker, for the reason and in the shape `bluetooth::devices`'
@@ -122,10 +123,15 @@ enum NmActivation {
 
 /// A fresh `dbus-daemon` with a counting `org.freedesktop.network1`
 /// activation file, and with `nm` a counting
-/// `org.freedesktop.NetworkManager` one too.
-async fn broker(nm: NmActivation) -> Broker {
+/// `org.freedesktop.NetworkManager` one too. With `match_limit`, it refuses
+/// match rules past that many per connection, `bluetooth::agent`'s
+/// `real_bus` shape (#1707).
+async fn broker(nm: NmActivation, match_limit: Option<u32>) -> Broker {
     let tmp = TempDir::new().expect("a tempdir for dbus-daemon");
     let address = format!("unix:path={}", tmp.path().join("bus").display());
+    let limit = match_limit.map_or_else(String::new, |n| {
+        format!(r#"<limit name="max_match_rules_per_connection">{n}</limit>"#)
+    });
     let services = tmp.path().join("services");
     std::fs::create_dir(&services).expect("create the service directory");
     std::fs::write(
@@ -157,6 +163,7 @@ async fn broker(nm: NmActivation) -> Broker {
   <type>session</type>
   <listen>{address}</listen>
   <auth>EXTERNAL</auth>
+  {limit}
   <servicedir>{}</servicedir>
   <policy context="default">
     <allow send_destination="*" eavesdrop="true"/>
@@ -216,8 +223,18 @@ async fn run_in_child(test: &str) {
 
 /// [`run_in_child`] on a broker that can start `NetworkManager` as `nm` says.
 async fn run_in_child_on(test: &str, nm: NmActivation) {
+    run_in(test, broker(nm, None).await).await;
+}
+
+/// [`run_in_child`] on a broker that refuses every match rule
+/// (`max_match_rules_per_connection` 0, #1713 review, LOW-3).
+async fn run_in_child_refusing_rules(test: &str) {
+    run_in(test, broker(NmActivation::None, Some(0)).await).await;
+}
+
+/// Run `test` in a re-exec'd child whose system bus is `bus`.
+async fn run_in(test: &str, bus: Broker) {
     let name = test_name(test);
-    let bus = broker(nm).await;
     let no_session = format!("unix:path={}", bus.tmp.path().join("no-session").display());
     let out = tokio::time::timeout(
         CHILD_BUDGET,
@@ -482,6 +499,22 @@ async fn scripted_networkd(
     links: &'static [FakeLink],
     leave_on: Option<(&'static str, usize, Leave)>,
 ) -> ScriptedNetworkd {
+    let networkd = serve_networkd(address, links, leave_on).await;
+    networkd
+        .conn
+        .request_name(NETWORKD_NAME)
+        .await
+        .expect("own org.freedesktop.network1");
+    networkd
+}
+
+/// [`scripted_networkd`], answering but not owning networkd's name yet.
+/// Its responder adds no match rule.
+async fn serve_networkd(
+    address: &str,
+    links: &'static [FakeLink],
+    leave_on: Option<(&'static str, usize, Leave)>,
+) -> ScriptedNetworkd {
     let conn = zbus::connection::Builder::address(address)
         .build()
         .await
@@ -564,9 +597,6 @@ async fn scripted_networkd(
             };
         }
     });
-    conn.request_name(NETWORKD_NAME)
-        .await
-        .expect("own org.freedesktop.network1");
     ScriptedNetworkd { conn, calls, links }
 }
 
@@ -656,6 +686,16 @@ fn v<T: Into<zbus::Variant<'static>>>(x: T) -> zbus::OwnedVariant {
 /// `GetAll`; its IP configs are `/`, which the watcher does not read).
 /// Returns the connection and the members it was sent.
 async fn fake_networkmanager(address: &str) -> (zbus::Connection, Arc<Mutex<Vec<String>>>) {
+    let (conn, calls) = serve_networkmanager(address).await;
+    conn.request_name(NM_NAME)
+        .await
+        .expect("own org.freedesktop.NetworkManager");
+    (conn, calls)
+}
+
+/// [`fake_networkmanager`], answering but not owning `NetworkManager`'s
+/// name yet. Its responder adds no match rule.
+async fn serve_networkmanager(address: &str) -> (zbus::Connection, Arc<Mutex<Vec<String>>>) {
     let conn = zbus::connection::Builder::address(address)
         .build()
         .await
@@ -698,10 +738,48 @@ async fn fake_networkmanager(address: &str) -> (zbus::Connection, Arc<Mutex<Vec<
             };
         }
     });
-    conn.request_name(NM_NAME)
-        .await
-        .expect("own org.freedesktop.NetworkManager");
     (conn, calls)
+}
+
+/// Take `name` on `conn` with a bare `RequestName`, for a broker that
+/// refuses every match rule: zbus's `request_name` adds two (`NameAcquired`,
+/// `NameLost`) before it asks, so there it fails (`bluetooth::agent`'s
+/// `real_bus`, #1707). Give it up with [`release_without_rules`].
+async fn own_without_rules(conn: &zbus::Connection, name: &str) {
+    /// `DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER`.
+    const PRIMARY_OWNER: u32 = 1;
+    let reply = conn
+        .call_method(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus"),
+            "RequestName",
+            &(name, 0_u32),
+        )
+        .await
+        .expect("RequestName");
+    let reply: u32 = reply.body().deserialize().expect("RequestName's reply");
+    assert_eq!(reply, PRIMARY_OWNER, "{name} is owned by the scripted daemon");
+}
+
+/// Give up `name`, taken with [`own_without_rules`], with a bare
+/// `ReleaseName`: zbus's `release_name` gives up only what its own
+/// `request_name` took.
+async fn release_without_rules(conn: &zbus::Connection, name: &str) {
+    /// `DBUS_RELEASE_NAME_REPLY_RELEASED`.
+    const RELEASED: u32 = 1;
+    let reply = conn
+        .call_method(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus"),
+            "ReleaseName",
+            &(name,),
+        )
+        .await
+        .expect("ReleaseName");
+    let reply: u32 = reply.body().deserialize().expect("ReleaseName's reply");
+    assert_eq!(reply, RELEASED, "{name} was released");
 }
 
 /// The service's three handles, and its task.
@@ -1913,6 +1991,71 @@ async fn n13_a_networkd_that_stops_before_the_seed_falls_back() {
     assert_eq!(
         (link_names(&service.links), service.source.get()),
         (vec!["nm0".to_owned()], LinkSource::NetworkManager)
+    );
+    assert_eq!(activations(), 0, "networkd was started on the way");
+    service.task.abort();
+    println!("{CHILD_OK} {}", test_name(TEST));
+}
+
+// ── #1713 review: a bus that refuses the owner rule ─────────────────────────
+
+/// On a bus that refuses every match rule (`max_match_rules_per_connection`
+/// 0), so the stop watch's `NameOwnerChanged` rule is never installed, a
+/// networkd that stops is still replaced by `NetworkManager` (#1713 review,
+/// LOW-3). The watch asks for networkd's owner once its wait for the rule
+/// is out (`NETWORKD_RECHECK`), and while networkd runs asks again every
+/// `NETWORKD_RECHECK`; the answer that finds it gone starts the grace
+/// period. The review found the watch waiting for the rule with no
+/// deadline: it never asked, and never fell back. The scripted daemons take
+/// their names with a bare `RequestName`, since zbus's adds match rules.
+///
+/// **Falsification:** wait for the rule with no deadline and the bus never
+/// sees the watch's `NameHasOwner`; drop the timer from the stop watch's
+/// `Running` wait and the list stays networkd's, marked unanswered.
+#[tokio::test(flavor = "multi_thread")]
+async fn n14_on_a_bus_that_refuses_the_owner_rule_a_networkd_that_stops_falls_back() {
+    const TEST: &str = "n14_on_a_bus_that_refuses_the_owner_rule_a_networkd_that_stops_falls_back";
+    let Some(address) = in_child(TEST) else {
+        return run_in_child_refusing_rules(TEST).await;
+    };
+    let seen = monitor(&address).await;
+    let (nm, _) = serve_networkmanager(&address).await;
+    own_without_rules(&nm, NM_NAME).await;
+    let networkd = serve_networkd(&address, TWO_LINKS, None).await;
+    own_without_rules(&networkd.conn, NETWORKD_NAME).await;
+    let started = tokio::time::Instant::now();
+    let service = spawn_service();
+    wait_published(&service, LinkSource::Networkd, &["eth0", "wlan0"]).await;
+
+    // The control: the broker refuses the rule.
+    let control = super::name_owner_changed();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), control.subscribed())
+            .await
+            .is_err(),
+        "the broker installed a NameOwnerChanged rule, so this test shows nothing"
+    );
+    // The watch asks once its wait for the rule is out.
+    wait_seen(&seen, NETWORKD_HAS_OWNER, 1).await;
+    assert!(
+        started.elapsed() >= super::NETWORKD_RECHECK,
+        "the watch asked {:?} in, before its wait for the rule was out",
+        started.elapsed()
+    );
+
+    // networkd stops after that question, unseen by any rule.
+    let stopped = tokio::time::Instant::now();
+    release_without_rules(&networkd.conn, NETWORKD_NAME).await;
+    wait_published(&service, LinkSource::NetworkManager, &["nm0"]).await;
+    assert!(
+        stopped.elapsed() >= NETWORKD_STOP_GRACE,
+        "the list moved {:?} after networkd stopped, inside the grace period",
+        stopped.elapsed()
+    );
+    assert!(
+        count(&seen, NETWORKD_HAS_OWNER) >= 2,
+        "the watch did not ask again: {:?}",
+        seen.lock().expect("seen")
     );
     assert_eq!(activations(), 0, "networkd was started on the way");
     service.task.abort();

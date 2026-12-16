@@ -4754,6 +4754,27 @@ control-center's Plugins tab).
   2. With the drawer fully open, toggle the sidebar by keybind. The card
      recentres as before (#1547).
 
+- [ ] **(#1681)** zbus 6 step B, the five-surface smoke test. None of it can
+      be seen without a real session, so after deploying, restart the shell
+      (`systemctl --user restart trollshell`) and check:
+  1. The bar's network chip shows the current link and the network page lists
+     it (networkd and NetworkManager).
+  2. The Bluetooth chip and page show the adapter and paired devices, and
+     toggling power works.
+  3. The battery chip shows a percentage, and the power page's history graph
+     draws (UPower).
+  4. Tray icons appear, and a tray item's menu opens (StatusNotifierItem and
+     DBusMenu).
+  5. The media widget follows a playing MPRIS player and its buttons work.
+  6. A `notify-send` notification appears, and closing it works.
+  7. Connect to a protected Wi-Fi network that has no stored secret: the
+     secret-agent prompt appears, and the connection comes up after you enter
+     the passphrase.
+  8. Pair a Bluetooth device that asks for confirmation: the confirmation
+     prompt appears, and accepting it pairs the device.
+  9. `journalctl --user -u trollshell -b` shows no new D-Bus warnings, and
+     still shows zbus's own events at debug level with `RUST_LOG=zbus=debug`.
+
 ## Stats drawer
 
 - [ ] **(#518)** The five-card Stats drawer (CPU/Memory/Disks/GPU/Services) is
@@ -5379,6 +5400,41 @@ color-scheme` → `'prefer-light'`), open the Settings drawer: the "Dark
   should still log `networkd: no link backend available; service inert` once,
   promptly, with no retry lines.
 
+- [ ] **(#1679)** networkd's 5 s poll no longer restarts a stopped networkd
+      (networkd-backed box, `journalctl --user -fu trollshell` open).
+      `sudo systemctl stop systemd-networkd`, then wait 30 s. It must stay
+      inactive; before #1679 the poll restarted it. The journal shows one
+      `info` line, "networkd is not running (stopped?): keeping the last link
+      list, marked as unanswered, and reading it every 5 s without starting
+      networkd; this line does not repeat while networkd stays down", not a
+      `warn` every 5 s. `sudo systemctl start systemd-networkd`: the link
+      list goes live again within 5 s, with one "networkd answers again; the
+      link list is live" line.
+- [ ] **(#1687, #1690)** A networkd that starts after the shell takes over
+      the link list, and an idle networkd does not take over from
+      NetworkManager. Run these with `journalctl --user -fu trollshell` open.
+  1. NM box where networkd manages a link: stop networkd
+     (`sudo systemctl stop systemd-networkd`), then
+     `systemctl --user restart trollshell`. The panel's links come from NM,
+     and the journal says "networkd: sourcing link list from NetworkManager
+     (networkd not managing); switching to systemd-networkd if it starts
+     managing a link". Then `sudo systemctl start systemd-networkd`. Within a
+     second or two the link list is networkd's, and the journal has one
+     "networkd: systemd-networkd is running; sourcing the link list from it
+     from now on" line. The list never empties on the way.
+  2. NM box with no `.network` files (networkd runs but manages nothing):
+     `systemctl start systemd-networkd`. The link panel stays on
+     NetworkManager and the journal has no "sourcing the link list from it
+     from now on" line. Restart the shell with networkd still running: the
+     probe logs "networkd manages none of its links; checking NetworkManager"
+     and picks NM.
+  3. With no NetworkManager and networkd stopped before the shell starts, the
+     panel says no link manager. `sudo systemctl start systemd-networkd`
+     brings the links in. `systemctl status systemd-networkd` stays inactive
+     until you start it.
+  4. On a networkd-managed box nothing changes: start-up picks networkd, and
+     `systemctl restart systemd-networkd` keeps the panel on networkd.
+
 ## Wi-Fi (NetworkManager)
 
 - [ ] **(#579)** Join a **never-before-seen WPA2 network** from the Wi-Fi
@@ -5539,6 +5595,24 @@ color-scheme` → `'prefer-light'`), open the Settings drawer: the "Dark
   4. Enter a wrong passphrase: the prompt reopens with the error line and
      **empty** fields.
 
+- [ ] **(#1679, #1687, #1690)** The shell never starts an `iwd` the user
+      stopped, and picks it up when it starts (iwd-backed box, with
+      `journalctl --user -fu trollshell` open).
+  1. Mid-scan: `sudo systemctl stop iwd` while the Wi-Fi panel is open,
+     ideally during a scan so that network reads are in flight. iwd must stay
+     inactive. Before #1679 a station or network read that a pump handler had
+     in flight when iwd stopped could start it again. The panel clears when
+     iwd's `Lost` is read, and the journal says "wifi: waiting for iwd to
+     return" (#1690). `sudo systemctl start iwd` brings it back.
+  2. Before the shell starts: `sudo systemctl stop iwd`, then
+     `systemctl --user restart trollshell`. iwd stays inactive, and the
+     journal has "wifi: iwd is not running; waiting for it to start"
+     (#1687, #1690), not "to return". `sudo systemctl start iwd`: Wi-Fi
+     appears, and a network that needs a passphrase still prompts, which shows
+     the agent registered. A host that never enables `iwd.service` and relied
+     on D-Bus activation by the shell's first call now has no Wi-Fi in the
+     panel until something else starts iwd; that is intended (#1687).
+
 ## Bluetooth
 
 - [ ] **(#1491)** Pair gets BlueZ's own deadline (Connect's own is #1551's,
@@ -5579,6 +5653,29 @@ color-scheme` → `'prefer-light'`), open the Settings drawer: the "Dark
   5. Tap a paired device that is switched off: the row comes back within a
      few seconds with a "Couldn't connect" toast (bluetoothd's own page
      timeout), as before.
+
+- [ ] **(#1679, #1687)** The shell never starts a `bluetoothd` the user
+      stopped, and picks it up when it starts. Run these with
+      `journalctl --user -fu trollshell` open.
+  1. Mid-session: `sudo systemctl stop bluetooth`, then wait at least a
+     minute. `systemctl status bluetooth` must stay inactive. Before #1679 an
+     agent re-registration while it was stopped could bring it back, for
+     example after the shell's own bus connection reconnected. The panel shows
+     no adapter. The journal has the agent's one "org.bluez lost — will
+     re-register agent on restart" line and one "bluetooth watcher: waiting
+     for bluetoothd to return" line, and nothing that repeats. Then
+     `sudo systemctl start bluetooth`: within a second or two the adapter and
+     devices reappear, and pairing a device that needs a confirmation still
+     raises the prompt, which shows the agent re-registered.
+  2. Before the shell starts: `sudo systemctl stop bluetooth`, then
+     `systemctl --user restart trollshell`. bluetoothd must stay inactive.
+     Before #1679 the first snapshot and the start-up registration started
+     it. The journal says "bluetooth watcher: bluetoothd is not running;
+     waiting for it to start" (#1687), not "to return". Then start bluetoothd
+     and check that the panel and the pairing prompt come back as in step 1.
+     While bluetoothd is stopped the power switch has no adapter path to
+     address (`set_powered` logs "set_powered: no adapter path known"), so a
+     click cannot start it either. That is unchanged.
 
 ## Night light
 
@@ -6297,6 +6394,25 @@ trollshell`. Expect the cards to come back Active and **no notification at
       shows as "Unavailable" rather than "No key set". `SetAiKey ss 'Not A Slot' x`
       fails at once, without a prompt. Unlock the keyring and repeat the
       first call: it succeeds, as before.
+- [ ] **(#1678)** oo7 0.7.3 (zbus 6, step A) against a real Secret Service.
+      The `system-tests` bucket runs a `dbus-daemon` with no
+      `org.freedesktop.secrets` on it, so nothing hermetic exercises oo7.
+  1. A keyring-injected key still reaches a plugin at launch. With
+     gnome-keyring unlocked and a key set in the control-center's AI Keys tab
+     (e.g. `openrouter`), restart `trollshell`. A plugin listing that slot in
+     `secrets` (pet or caw) must launch with `OPENROUTER_API_KEY`:
+     `systemctl --user show trollshell-plugin-<id> -p Environment` shows the
+     variable name. A key stored before the bump must still read back, which
+     covers item compatibility across it.
+  2. A locked keyring still behaves as before. Lock the login keyring
+     (Seahorse, or `busctl --user call org.freedesktop.secrets /org/freedesktop/secrets org.freedesktop.Secret.Service Lock ao 1 /org/freedesktop/secrets/aliases/default`),
+     then restart `trollshell`. At launch the one unlock prompt `get` raises
+     may appear and is abandoned after 10 s. After that,
+     `journalctl --user -u trollshell -f` with `RUST_LOG=trollshell=debug`
+     shows the watcher's 30 s probe logging "declared secret still
+     unavailable; still waiting", with no gcr dialog on screen. Unlock the
+     keyring: the plugin relaunches with its key within about 30 s.
+  3. The AI Keys tab can still set, list and clear a key.
 - [ ] **(#984)** …nor in the launch **argv**. The channel the list above left
       out: `/proc/<pid>/environ` is `0400` but `/proc/<pid>/cmdline` is `0444`,
       so a `--setenv=OPENROUTER_API_KEY=sk-…` argument was readable by any local

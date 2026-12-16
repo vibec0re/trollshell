@@ -3174,7 +3174,18 @@ fn audit_effect_uri(effect: &Effect) -> Option<String> {
 }
 
 fn now_rfc3339() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    rfc3339_secs_z(jiff::Timestamp::now())
+}
+
+/// `t` as `YYYY-MM-DDTHH:MM:SSZ`: UTC, whole seconds (the fraction is dropped,
+/// floored as chrono's `Secs` format did) and a literal `Z`. Byte for byte what
+/// chrono's `to_rfc3339_opts(SecondsFormat::Secs, true)` wrote into the audit
+/// log before #1697.
+fn rfc3339_secs_z(t: jiff::Timestamp) -> String {
+    jiff::Timestamp::from_second(super::pump::floor_second(t))
+        .unwrap_or(t)
+        .strftime("%Y-%m-%dT%H:%M:%SZ")
+        .to_string()
 }
 
 /// The producer end of the audit writer's queue.
@@ -3399,6 +3410,7 @@ mod tests {
         open_uri_with, page_output, page_surface, start_detached_with, truncate_on_char_boundary,
         truncate_uri_for_log,
     };
+    use super::{now_rfc3339, rfc3339_secs_z};
     use crate::plugins::session::TokenBucket;
     use hytte_plugin_proto::{
         AudioAction, ConsentChoices, ConsentDecision, Effect, HostMsg, MediaAction, Mount,
@@ -3540,6 +3552,33 @@ mod tests {
         let big = vec![b'x'; RUN_COMMAND_MAX_OUTPUT * 2];
         let out = command_outcome(true, &big).output.expect("output present");
         assert_eq!(out.len(), RUN_COMMAND_MAX_OUTPUT);
+    }
+
+    #[test]
+    fn audit_timestamp_is_utc_whole_seconds_with_a_literal_z() {
+        // Pinned against chrono's `to_rfc3339_opts(Secs, true)` as it was
+        // before #1697: no fraction, `Z` rather than `+00:00`, floored.
+        let ts = |s: &str| s.parse::<jiff::Timestamp>().unwrap();
+        assert_eq!(
+            rfc3339_secs_z(ts("2026-07-24T00:00:00Z")),
+            "2026-07-24T00:00:00Z"
+        );
+        assert_eq!(
+            rfc3339_secs_z(ts("2026-12-31T23:59:59.999999999Z")),
+            "2026-12-31T23:59:59Z"
+        );
+        assert_eq!(
+            rfc3339_secs_z(ts("2026-07-24T02:30:00.5+02:00")),
+            "2026-07-24T00:30:00Z"
+        );
+        // Before 1970 the fraction floors toward the earlier second.
+        assert_eq!(
+            rfc3339_secs_z(ts("1969-12-31T23:59:59.5Z")),
+            "1969-12-31T23:59:59Z"
+        );
+        let now = now_rfc3339();
+        assert_eq!(now.len(), 20, "{now}");
+        assert!(now.ends_with('Z'), "{now}");
     }
 
     #[test]

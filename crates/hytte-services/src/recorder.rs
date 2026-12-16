@@ -64,9 +64,9 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-use chrono::{DateTime, Local};
 use futures_signals::signal::{Mutable, Signal};
 use hytte_reactive::{Service, registry};
+use jiff::ZonedDateTime;
 use nix::sys::signal::Signal as Sig;
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
@@ -460,7 +460,7 @@ async fn start_recording(
         ));
         return;
     }
-    let path = output_path(&dir, Local::now())
+    let path = output_path(&dir, &ZonedDateTime::now())
         .to_string_lossy()
         .into_owned();
 
@@ -1197,11 +1197,11 @@ fn videos_dir() -> PathBuf {
 }
 
 /// Timestamped output file name, e.g. `trollshell-recording-20260722-153000.mp4`.
-fn output_file_name(now: DateTime<Local>) -> String {
-    format!("trollshell-recording-{}.mp4", now.format("%Y%m%d-%H%M%S"))
+fn output_file_name(now: &ZonedDateTime) -> String {
+    format!("trollshell-recording-{}.mp4", now.strftime("%Y%m%d-%H%M%S"))
 }
 
-fn output_path(dir: &Path, now: DateTime<Local>) -> PathBuf {
+fn output_path(dir: &Path, now: &ZonedDateTime) -> PathBuf {
     dir.join(output_file_name(now))
 }
 
@@ -1220,7 +1220,6 @@ fn format_elapsed(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
 
     // ── format_elapsed ────────────────────────────────────────────────────────
 
@@ -1352,19 +1351,41 @@ mod tests {
 
     // ── output file name ──────────────────────────────────────────────────────
 
+    /// A wall clock in a POSIX-rule zone (CET/CEST), so the name's fields are
+    /// the zone's local reading with no tzdata or `TZ` involved.
+    fn at(y: i16, mo: i8, d: i8, h: i8, mi: i8, s: i8) -> ZonedDateTime {
+        let tz = jiff::tz::TimeZone::posix("CET-1CEST,M3.5.0,M10.5.0/3").unwrap();
+        jiff::civil::date(y, mo, d)
+            .at(h, mi, s, 0)
+            .to_zoned_datetime(tz)
+            .unwrap()
+    }
+
+    #[test]
+    fn output_file_name_reads_the_zones_wall_clock_not_utc() {
+        // 2026-07-22T13:30:00Z is 15:30 in CEST: the name carries the local
+        // reading, as chrono's `Local` did.
+        let utc: jiff::Timestamp = "2026-07-22T13:30:00Z".parse().unwrap();
+        let tz = jiff::tz::TimeZone::posix("CET-1CEST,M3.5.0,M10.5.0/3").unwrap();
+        assert_eq!(
+            output_file_name(&utc.to_zoned_datetime(tz)),
+            "trollshell-recording-20260722-153000.mp4",
+        );
+    }
+
     #[test]
     fn output_file_name_is_timestamped_mp4() {
-        let now = Local.with_ymd_and_hms(2026, 7, 22, 15, 30, 0).unwrap();
+        let now = at(2026, 7, 22, 15, 30, 0);
         assert_eq!(
-            output_file_name(now),
+            output_file_name(&now),
             "trollshell-recording-20260722-153000.mp4",
         );
     }
 
     #[test]
     fn output_path_joins_dir_and_name() {
-        let now = Local.with_ymd_and_hms(2026, 1, 2, 3, 4, 5).unwrap();
-        let path = output_path(Path::new("/videos"), now);
+        let now = at(2026, 1, 2, 3, 4, 5);
+        let path = output_path(Path::new("/videos"), &now);
         assert_eq!(
             path,
             Path::new("/videos/trollshell-recording-20260102-030405.mp4"),

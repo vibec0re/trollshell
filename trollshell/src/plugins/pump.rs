@@ -263,7 +263,7 @@ pub(super) fn to_clock_state(dt: &jiff::ZonedDateTime) -> ClockState {
 /// Whole unix seconds, floored as chrono's `timestamp()` did: a fraction
 /// before 1970 counts toward the second below it, where jiff's `as_second()`
 /// would round it toward 0.
-fn floor_second(t: jiff::Timestamp) -> i64 {
+pub(super) fn floor_second(t: jiff::Timestamp) -> i64 {
     t.as_second() - i64::from(t.subsec_nanosecond() < 0)
 }
 

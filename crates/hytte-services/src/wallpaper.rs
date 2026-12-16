@@ -76,11 +76,11 @@
 //! makes swaybg fail at start, surfaced via `systemctl --user status swaybg`.
 
 use crate::config_file;
-use chrono::{Local, Timelike};
 use futures_signals::signal::{Mutable, Signal, SignalExt};
 use gtk::glib;
 use hytte_config::state;
 use hytte_reactive::{Service, registry, runtime};
+use jiff::ZonedDateTime;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -751,12 +751,16 @@ fn render_plan(
     *last_args.borrow_mut() = Some(args.clone());
     Some(args)
 }
+/// The wall-clock hour (0-23) of `now` in its own zone, which picks the slot.
+fn hour_of(now: &ZonedDateTime) -> u32 {
+    u32::from(now.hour().unsigned_abs())
+}
 
 /// Render the current `state`, deduping against `last_args`. Persists nothing —
 /// callers that mutate state persist separately; this is the render side only,
 /// shared by mutations, the initial apply, and the rotation tick.
 fn render(state: &WallpaperState, last_args: &RefCell<Option<Vec<String>>>) {
-    let hour = Local::now().hour();
+    let hour = hour_of(&ZonedDateTime::now());
     let Some(args) = render_plan(state, hour, last_args) else {
         return;
     };
@@ -950,8 +954,8 @@ pub fn clear() {
 mod tests {
     use super::{
         LEGACY_JSON_FILE, LEGACY_PATH_FILE, Mode, PATH_PLACEHOLDER, Rotation, SUBSYSTEM, Slot,
-        WallpaperState, args_file_body, load_state, primary_image, shell_single_quote, state,
-        state_from_disk, swaybg_args,
+        WallpaperState, args_file_body, hour_of, load_state, primary_image, shell_single_quote,
+        state, state_from_disk, swaybg_args,
     };
 
     #[test]
@@ -999,6 +1003,25 @@ mod tests {
     }
 
     // ── slot schedule ───────────────────────────────────────────────────────
+
+    #[test]
+    fn hour_of_is_the_zones_wall_clock_hour() {
+        // 2026-07-22T21:59:59Z is 23:59:59 in CEST (UTC+2), 00:00:00 a second
+        // later: the slot follows the zone's hour, never UTC's.
+        let tz = jiff::tz::TimeZone::posix("CET-1CEST,M3.5.0,M10.5.0/3").unwrap();
+        let at = |s: &str| {
+            s.parse::<jiff::Timestamp>()
+                .unwrap()
+                .to_zoned_datetime(tz.clone())
+        };
+        assert_eq!(hour_of(&at("2026-07-22T21:59:59Z")), 23);
+        assert_eq!(hour_of(&at("2026-07-22T22:00:00Z")), 0);
+        assert_eq!(hour_of(&at("2026-07-22T04:00:00Z")), 6);
+        assert_eq!(
+            Slot::for_hour(hour_of(&at("2026-07-22T04:00:00Z"))),
+            Slot::Morning
+        );
+    }
 
     #[test]
     fn slot_boundaries() {

@@ -5,8 +5,6 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use chrono::{DateTime, Local};
-
 use hytte::adw::{self, prelude::*};
 use hytte::futures_signals::map_ref;
 use hytte::futures_signals::signal::Signal;
@@ -303,9 +301,45 @@ fn build_history_action_row(entry: &notifications::HistoryEntry) -> adw::ActionR
 }
 
 fn fmt_notif_time(unix_secs: u64) -> String {
-    let dt =
-        DateTime::<Local>::from(std::time::UNIX_EPOCH + std::time::Duration::from_secs(unix_secs));
-    dt.format("%H:%M").to_string()
+    fmt_notif_time_in(unix_secs, &jiff::tz::TimeZone::system())
+}
+
+/// `HH:MM` of `unix_secs` in `tz`. A second past jiff's range (year 9999)
+/// reads `--:--` rather than panicking, as the chrono conversion it replaces
+/// could.
+fn fmt_notif_time_in(unix_secs: u64, tz: &jiff::tz::TimeZone) -> String {
+    i64::try_from(unix_secs)
+        .ok()
+        .and_then(|s| jiff::Timestamp::from_second(s).ok())
+        .map_or_else(
+            || "--:--".to_owned(),
+            |t| {
+                t.to_zoned_datetime(tz.clone())
+                    .strftime("%H:%M")
+                    .to_string()
+            },
+        )
+}
+
+#[cfg(test)]
+mod time_tests {
+    use super::fmt_notif_time_in;
+    use jiff::tz::TimeZone;
+
+    #[test]
+    fn notification_time_is_the_zones_hh_mm() {
+        // 2026-07-22T13:05:09Z.
+        let t = 1_784_725_509;
+        assert_eq!(fmt_notif_time_in(t, &TimeZone::UTC), "13:05");
+        let berlin = TimeZone::posix("CET-1CEST,M3.5.0,M10.5.0/3").unwrap();
+        assert_eq!(fmt_notif_time_in(t, &berlin), "15:05");
+        // The epoch, and midnight rolling over in a zone ahead of UTC.
+        assert_eq!(fmt_notif_time_in(0, &TimeZone::UTC), "00:00");
+        assert_eq!(fmt_notif_time_in(23 * 3600 + 59 * 60, &berlin), "00:59");
+        // Winter reading of the same zone: +01:00.
+        assert_eq!(fmt_notif_time_in(1_767_268_800, &berlin), "13:00");
+        assert_eq!(fmt_notif_time_in(u64::MAX, &TimeZone::UTC), "--:--");
+    }
 }
 
 /// #831 regression coverage for this file's widget-pinning `bind` call site,

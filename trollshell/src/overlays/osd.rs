@@ -18,9 +18,10 @@
 //! real reading, which seeds silently (`StartupGuard`); every emission after
 //! it shows the OSD. Volume and microphone each go through a `VolumeGate`
 //! keyed on the default device's id: the first reading of a default sink or
-//! source seeds silently, and so does a switch of default device or a device
-//! that has not reported its volume yet, so only a change on the same device
-//! shows. Battery keeps its own seeded-baseline diff
+//! source seeds silently, and so does a switch of default device; a device
+//! that has not reported its volume yet shows nothing and clears the gate's
+//! baseline, so its *first report* seeds, and only a change on the same device
+//! after that shows. Battery keeps its own seeded-baseline diff
 //! (`detect_battery_event`).
 //!
 //! Drawer suppression: the OSD stays quiet only while the drawer on its own

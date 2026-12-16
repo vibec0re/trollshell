@@ -46,12 +46,12 @@
 //! signal stream ever ends.
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Local};
 use futures_signals::signal::{Mutable, Signal};
 use futures_util::StreamExt;
 use hytte_reactive::{
     Service, registry, runtime, spawn_supervised, spawn_supervised_blocking_bounded,
 };
+use jiff::{SignedDuration, ZonedDateTime};
 use std::collections::BTreeSet;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -105,7 +105,7 @@ pub enum IdleState {
         deepest_secs: u32,
         /// Rough wall-clock time this idle cycle began (when the first
         /// threshold fired, minus that threshold's duration).
-        since: DateTime<Local>,
+        since: ZonedDateTime,
     },
 }
 
@@ -206,7 +206,7 @@ struct IdleClient {
     /// Thresholds (seconds) currently in the idled state.
     idled: BTreeSet<u32>,
     /// Rough wall-clock estimate of when this idle cycle began.
-    since: Option<DateTime<Local>>,
+    since: Option<ZonedDateTime>,
     /// Whether a native dim is in effect (backlight saved + lowered), so
     /// resume restores exactly what it dimmed and a *skipped* dim (inhibitor
     /// held) leaves nothing to restore — plus the resume count that lets a dim
@@ -250,7 +250,7 @@ impl IdleClient {
         if self.idled.is_empty() {
             // First threshold of this cycle → the seat has already been idle
             // `secs` seconds, so the cycle began roughly `secs` ago.
-            self.since = Some(Local::now() - chrono::Duration::seconds(i64::from(secs)));
+            self.since = Some(ZonedDateTime::now() - SignedDuration::from_secs(i64::from(secs)));
         }
         self.idled.insert(secs);
         tracing::info!(
@@ -291,7 +291,7 @@ impl IdleClient {
         match self.idled.iter().next_back().copied() {
             Some(deepest_secs) => IdleState::Idle {
                 deepest_secs,
-                since: self.since.unwrap_or_else(Local::now),
+                since: self.since.clone().unwrap_or_else(ZonedDateTime::now),
             },
             None => IdleState::Active,
         }
@@ -1076,7 +1076,7 @@ mod tests {
                         assert_eq!(dim.applied(generation), Applied::InEffect);
                         state.set(IdleState::Idle {
                             deepest_secs: DIM_SECS,
-                            since: Local::now(),
+                            since: ZonedDateTime::now(),
                         });
                         panic!("{NAME}: first run panics, deliberately");
                     }
@@ -1428,7 +1428,7 @@ mod tests {
         // a dim in effect would exec a real `brightnessctl -r`.)
         let state = Mutable::new(IdleState::Idle {
             deepest_secs: LOCK_SECS,
-            since: Local::now(),
+            since: ZonedDateTime::now(),
         });
         let dim = Arc::new(DimLatch::default());
         reset_after_observer_error(&state, &dim);

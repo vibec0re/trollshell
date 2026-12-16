@@ -16,9 +16,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, Local};
 use futures_signals::signal::{Mutable, Signal, SignalExt};
 use hytte_reactive::{Service, registry, spawn_supervised};
+use jiff::{SignedDuration, Timestamp, ZonedDateTime, tz::TimeZone};
 use tokio::sync::Notify;
 
 use crate::places::{self, ResolvedPlace};
@@ -34,9 +34,9 @@ pub const POLL_INTERVAL: Duration = Duration::from_mins(15);
 /// list has gone cold.
 pub const STALE_DROP_AFTER: Duration = Duration::from_mins(30);
 
-/// Same threshold as [`STALE_DROP_AFTER`], typed as `chrono::Duration`
+/// Same threshold as [`STALE_DROP_AFTER`], typed as a `SignedDuration`
 /// so it can be compared against age deltas without a runtime conversion.
-const STALE_DROP_AFTER_CHRONO: chrono::Duration = chrono::Duration::seconds(30 * 60);
+const STALE_DROP_AFTER_SIGNED: SignedDuration = SignedDuration::from_mins(30);
 
 // `FETCH_COUNT`/`HTTP_CONNECT_TIMEOUT`/`HTTP_READ_TIMEOUT` below are
 // duplicated — not shared — in `hytte-plugin-departures/src/feed.rs` and
@@ -99,9 +99,9 @@ pub struct Departure {
     /// Destination string, e.g. `"Spandau"`.
     pub direction: String,
     /// Scheduled local departure time.
-    pub planned: DateTime<Local>,
+    pub planned: ZonedDateTime,
     /// Actual local departure time (= planned + delay).
-    pub actual: DateTime<Local>,
+    pub actual: ZonedDateTime,
     /// Lateness in minutes. `0` when on time; negative if early.
     pub delay_minutes: i64,
     /// `true` for explicitly cancelled rows.
@@ -123,13 +123,13 @@ pub enum DeparturesState {
     Loading,
     /// Most recent fetch succeeded; `at` is when it landed.
     Ok {
-        at: DateTime<Local>,
+        at: ZonedDateTime,
         items: Vec<Departure>,
     },
     /// A previous fetch succeeded and a later one failed; keep showing
     /// the prior list with a "stale" hint, up to `STALE_DROP_AFTER`.
     Stale {
-        at: DateTime<Local>,
+        at: ZonedDateTime,
         items: Vec<Departure>,
         err: String,
     },
@@ -186,11 +186,21 @@ struct ApiLine {
     product: String,
 }
 
+/// Parse a feed timestamp into the system zone. The accepted strings are
+/// jiff's `Timestamp` set, exactly what `hytte-plugin-departures`' filter
+/// accepts since #1693, so the native board and the plugin accept the same
+/// timestamps (#1697). The 60 s grace after a departure is not shared: the
+/// plugin compares floored whole seconds, this code nanoseconds.
+fn parse_local(raw: &str) -> Option<ZonedDateTime> {
+    let t: Timestamp = raw.parse().ok()?;
+    Some(t.to_zoned_datetime(TimeZone::system()))
+}
+
 /// Convert one wire-format row into a [`Departure`], dropping rows we
 /// can't render. Returns `None` for non-suburban products, rows that
 /// already departed (more than 60 s in the past), and rows whose
 /// timestamps fail to parse. The 60 s grace covers small clock skew.
-fn into_departure(row: ApiDeparture, now: DateTime<Local>) -> Option<Departure> {
+fn into_departure(row: ApiDeparture, now: &ZonedDateTime) -> Option<Departure> {
     let line = row.line?;
     if line.product != "suburban" {
         return None;
@@ -201,17 +211,13 @@ fn into_departure(row: ApiDeparture, now: DateTime<Local>) -> Option<Departure> 
     }
 
     let planned_raw = row.planned_when.as_deref()?;
-    let planned: DateTime<Local> = DateTime::parse_from_rfc3339(planned_raw)
-        .ok()?
-        .with_timezone(&Local);
+    let planned = parse_local(planned_raw)?;
 
     let actual_raw = row.when.as_deref().unwrap_or(planned_raw);
-    let actual: DateTime<Local> = DateTime::parse_from_rfc3339(actual_raw)
-        .ok()?
-        .with_timezone(&Local);
+    let actual = parse_local(actual_raw)?;
 
     // Drop departures more than 60 s in the past.
-    if actual < now - chrono::Duration::seconds(60) {
+    if now.duration_since(&actual) > SignedDuration::from_secs(60) {
         return None;
     }
 
@@ -236,7 +242,7 @@ fn into_departure(row: ApiDeparture, now: DateTime<Local>) -> Option<Departure> 
 
 /// Parse a raw response body into a `Vec<Departure>`, filtering as
 /// described on [`into_departure`].
-fn parse_response(body: &str, now: DateTime<Local>) -> Result<Vec<Departure>, String> {
+fn parse_response(body: &str, now: &ZonedDateTime) -> Result<Vec<Departure>, String> {
     let api: ApiResponse = serde_json::from_str(body).map_err(|e| format!("decode: {e}"))?;
     Ok(api
         .departures
@@ -327,7 +333,7 @@ fn fetch_departures(agent: &ureq::Agent, station: &str) -> Result<Vec<Departure>
         .limit(4 * 1024 * 1024)
         .read_to_string()
         .map_err(|e| format!("body: {e}"))?;
-    parse_response(&body, Local::now())
+    parse_response(&body, &ZonedDateTime::now())
 }
 
 /// Fetch + filter departures for the resolved `place`. When the place has a
@@ -374,15 +380,15 @@ fn fetch_for_place(place: &ResolvedPlace) -> Result<Vec<Departure>, String> {
 fn next_state(
     prev: DeparturesState,
     result: Result<Vec<Departure>, String>,
-    now: DateTime<Local>,
+    now: ZonedDateTime,
 ) -> DeparturesState {
     match result {
         Ok(items) => DeparturesState::Ok { at: now, items },
         Err(err) => match prev {
             DeparturesState::Ok { at, items } => DeparturesState::Stale { at, items, err },
             DeparturesState::Stale { at, items, err: _ } => {
-                let age = now.signed_duration_since(at);
-                if age >= STALE_DROP_AFTER_CHRONO {
+                let age = now.duration_since(&at);
+                if age >= STALE_DROP_AFTER_SIGNED {
                     DeparturesState::Err { err }
                 } else {
                     DeparturesState::Stale { at, items, err }
@@ -482,7 +488,7 @@ async fn poll_loop(state: Mutable<DeparturesState>, notify: Arc<Notify>) {
             tracing::warn!("departures: fetch failed: {e}");
         }
 
-        let now = Local::now();
+        let now = ZonedDateTime::now();
         let prev = state.get_cloned();
         let prev_for_cmp = prev.clone();
         let next = next_state(prev, result, now);
@@ -521,17 +527,17 @@ pub fn refresh() {
 mod tests {
     use super::*;
 
-    use chrono::TimeZone;
-
-    fn future_now() -> DateTime<Local> {
-        // The same absolute instant as 2030-01-01T16:00:00+01:00 (before every
-        // fixture row), pinned via Utc so it doesn't shift with the machine
-        // timezone — under `nix build`'s sandbox there's no tzdata, so Local
-        // there resolves to UTC and a Local-built literal would land elsewhere.
-        chrono::Utc
-            .with_ymd_and_hms(2030, 1, 1, 15, 0, 0)
+    fn utc(s: &str) -> ZonedDateTime {
+        s.parse::<Timestamp>()
             .unwrap()
-            .with_timezone(&Local)
+            .to_zoned_datetime(TimeZone::UTC)
+    }
+
+    fn future_now() -> ZonedDateTime {
+        // The same absolute instant as 2030-01-01T16:00:00+01:00 (before every
+        // fixture row), pinned in UTC so it doesn't shift with the machine
+        // timezone — under `nix build`'s sandbox there's no tzdata.
+        utc("2030-01-01T15:00:00Z")
     }
 
     fn load_fixture() -> ApiResponse {
@@ -557,7 +563,7 @@ mod tests {
         let api = load_fixture();
         let now = future_now();
         let row = api.departures.into_iter().next().unwrap();
-        let d = into_departure(row, now).expect("row should be kept");
+        let d = into_departure(row, &now).expect("row should be kept");
         assert_eq!(d.line, "S9");
         assert_eq!(d.direction, "Spandau");
         assert_eq!(d.delay_minutes, 0);
@@ -570,11 +576,14 @@ mod tests {
         let api = load_fixture();
         let now = future_now();
         let row = api.departures.into_iter().nth(1).unwrap();
-        let d = into_departure(row, now).expect("row should be kept");
+        let d = into_departure(row, &now).expect("row should be kept");
         assert_eq!(d.line, "S46");
         assert_eq!(d.delay_minutes, 5);
         // Actual = planned + 5 min.
-        assert_eq!(d.actual - d.planned, chrono::Duration::seconds(300));
+        assert_eq!(
+            d.actual.duration_since(&d.planned),
+            SignedDuration::from_secs(300)
+        );
     }
 
     #[test]
@@ -582,7 +591,7 @@ mod tests {
         let api = load_fixture();
         let now = future_now();
         let row = api.departures.into_iter().nth(2).unwrap();
-        let d = into_departure(row, now).expect("row should be kept");
+        let d = into_departure(row, &now).expect("row should be kept");
         assert!(d.cancelled);
         // `when` is null on cancelled — fall back to plannedWhen.
         assert_eq!(d.actual, d.planned);
@@ -593,7 +602,7 @@ mod tests {
         let api = load_fixture();
         let now = future_now();
         let row = api.departures.into_iter().nth(3).unwrap();
-        assert!(into_departure(row, now).is_none());
+        assert!(into_departure(row, &now).is_none());
     }
 
     #[test]
@@ -601,20 +610,89 @@ mod tests {
         let api = load_fixture();
         // now > every fixture timestamp (17:00+01:00), pinned via Utc so it's
         // timezone-independent (see future_now).
-        let now = chrono::Utc
-            .with_ymd_and_hms(2030, 1, 1, 16, 0, 0)
-            .unwrap()
-            .with_timezone(&Local);
+        let now = utc("2030-01-01T16:00:00Z");
         let row = api.departures.into_iter().next().unwrap();
-        assert!(into_departure(row, now).is_none());
+        assert!(into_departure(row, &now).is_none());
+    }
+
+    /// The strings the feed parser keeps, as unix seconds. This is the set
+    /// `hytte-plugin-departures` accepts since #1693 (jiff's `Timestamp`), so
+    /// the native board and the plugin keep and drop the same rows (#1697).
+    #[test]
+    fn parse_local_accepts_exactly_the_plugins_strings() {
+        let accepted = [
+            ("2030-01-01T17:00:00+01:00", 1_893_513_600),
+            ("2030-01-01T16:00:00Z", 1_893_513_600),
+            ("2030-01-01T16:00:00z", 1_893_513_600),
+            ("2030-01-01t16:00:00Z", 1_893_513_600),
+            ("2030-01-01 16:00:00Z", 1_893_513_600),
+            ("2030-01-01T16:00:00+00:00", 1_893_513_600),
+            ("2030-01-01T16:00:00.123456789Z", 1_893_513_600),
+            ("2030-01-01T16:00:00.5Z", 1_893_513_600),
+            ("2030-01-01T16:00:00+0100", 1_893_513_600 - 3600),
+            ("2030-01-01T16:00:00+01", 1_893_513_600 - 3600),
+            ("2030-01-01T16:00:00-03:30", 1_893_513_600 + 12_600),
+        ];
+        for (raw, unix) in accepted {
+            let z = parse_local(raw).unwrap_or_else(|| panic!("{raw} must parse"));
+            assert_eq!(z.timestamp().as_second(), unix, "{raw}");
+        }
+        for raw in [
+            "",
+            "2030-01-01T16:00:00",
+            "2030-01-01T16:00:00\u{2212}03:30",
+            "2030-01-01",
+            "not a time",
+        ] {
+            assert!(parse_local(raw).is_none(), "{raw:?} must be refused");
+        }
+    }
+
+    #[test]
+    fn into_departure_keeps_a_space_separated_row_and_drops_a_bad_one() {
+        let row = |when: &str| ApiDeparture {
+            line: Some(ApiLine {
+                name: "S9".into(),
+                product: "suburban".into(),
+            }),
+            planned_when: Some(when.into()),
+            when: None,
+            direction: None,
+            delay: None,
+            cancelled: false,
+            trip_id: String::new(),
+        };
+        let now = future_now();
+        assert!(into_departure(row("2030-01-01 17:00:00+01:00"), &now).is_some());
+        assert!(into_departure(row("2030-01-01T17:00:00"), &now).is_none());
+    }
+
+    #[test]
+    fn sixty_second_grace_is_strict() {
+        let row = |when: &str| ApiDeparture {
+            line: Some(ApiLine {
+                name: "S9".into(),
+                product: "suburban".into(),
+            }),
+            planned_when: Some(when.into()),
+            when: None,
+            direction: None,
+            delay: None,
+            cancelled: false,
+            trip_id: String::new(),
+        };
+        // now = 16:00:00Z; a row at 15:59:00Z is exactly 60 s old: kept.
+        let now = utc("2030-01-01T16:00:00Z");
+        assert!(into_departure(row("2030-01-01T15:59:00Z"), &now).is_some());
+        assert!(into_departure(row("2030-01-01T15:58:59.999Z"), &now).is_none());
     }
 
     fn sample_items() -> Vec<Departure> {
         vec![Departure {
             line: "S9".into(),
             direction: "Spandau".into(),
-            planned: future_now() + chrono::Duration::minutes(5),
-            actual: future_now() + chrono::Duration::minutes(5),
+            planned: future_now() + SignedDuration::from_mins(5),
+            actual: future_now() + SignedDuration::from_mins(5),
             delay_minutes: 0,
             cancelled: false,
             trip_id: "trip-1-ontime".into(),
@@ -628,11 +706,11 @@ mod tests {
         let next = next_state(
             DeparturesState::Err { err: "boom".into() },
             Ok(sample_items()),
-            now,
+            now.clone(),
         );
         match next {
             DeparturesState::Ok { at, items } => {
-                assert_eq!(at, now);
+                assert_eq!(at, now.clone());
                 assert_eq!(items.len(), 1);
             }
             other => panic!("expected Ok, got {other:?}"),
@@ -643,15 +721,15 @@ mod tests {
     fn next_state_ok_then_err_becomes_stale() {
         let now = future_now();
         let prev = DeparturesState::Ok {
-            at: now,
+            at: now.clone(),
             items: sample_items(),
         };
         // Later by 10 minutes — below the stale-drop threshold.
-        let later = now + chrono::Duration::minutes(10);
-        let next = next_state(prev, Err("net".into()), later);
+        let later = &now + SignedDuration::from_mins(10);
+        let next = next_state(prev, Err("net".into()), later.clone());
         match next {
             DeparturesState::Stale { at, items, err } => {
-                assert_eq!(at, now);
+                assert_eq!(at, now.clone());
                 assert_eq!(items.len(), 1);
                 assert_eq!(err, "net");
             }
@@ -663,13 +741,13 @@ mod tests {
     fn next_state_stale_beyond_threshold_becomes_err() {
         let now = future_now();
         let prev = DeparturesState::Stale {
-            at: now,
+            at: now.clone(),
             items: sample_items(),
             err: "earlier".into(),
         };
         // 31 minutes later — past STALE_DROP_AFTER (30 min).
-        let much_later = now + chrono::Duration::minutes(31);
-        let next = next_state(prev, Err("still net".into()), much_later);
+        let much_later = &now + SignedDuration::from_mins(31);
+        let next = next_state(prev, Err("still net".into()), much_later.clone());
         match next {
             DeparturesState::Err { err } => assert_eq!(err, "still net"),
             other => panic!("expected Err, got {other:?}"),
@@ -679,7 +757,7 @@ mod tests {
     #[test]
     fn next_state_loading_err_becomes_err() {
         let now = future_now();
-        let next = next_state(DeparturesState::Loading, Err("boom".into()), now);
+        let next = next_state(DeparturesState::Loading, Err("boom".into()), now.clone());
         assert!(matches!(next, DeparturesState::Err { .. }));
     }
 
@@ -687,7 +765,7 @@ mod tests {
     fn next_state_err_err_stays_err_with_new_message() {
         let now = future_now();
         let prev = DeparturesState::Err { err: "old".into() };
-        let next = next_state(prev, Err("new".into()), now);
+        let next = next_state(prev, Err("new".into()), now.clone());
         match next {
             DeparturesState::Err { err } => assert_eq!(err, "new"),
             other => panic!("expected Err, got {other:?}"),
@@ -697,7 +775,7 @@ mod tests {
     #[test]
     fn parse_response_drops_bus_keeps_three_suburban() {
         let body = include_str!("../tests/fixtures/departures-schoeneweide.json");
-        let parsed = parse_response(body, future_now()).unwrap();
+        let parsed = parse_response(body, &future_now()).unwrap();
         assert_eq!(parsed.len(), 3);
         // Order preserved from the wire format.
         assert_eq!(parsed[0].line, "S9");
@@ -707,13 +785,13 @@ mod tests {
 
     #[test]
     fn parse_response_empty_array() {
-        let parsed = parse_response(r#"{"departures": []}"#, future_now()).unwrap();
+        let parsed = parse_response(r#"{"departures": []}"#, &future_now()).unwrap();
         assert!(parsed.is_empty());
     }
 
     #[test]
     fn parse_response_malformed_json_is_err() {
-        let err = parse_response("{not json", future_now()).unwrap_err();
+        let err = parse_response("{not json", &future_now()).unwrap_err();
         assert!(err.to_lowercase().contains("decode"), "got: {err}");
     }
 
@@ -736,26 +814,26 @@ mod tests {
     fn next_state_stale_to_ok_recovers() {
         let now = future_now();
         let prev = DeparturesState::Stale {
-            at: now,
+            at: now.clone(),
             items: sample_items(),
             err: "old".into(),
         };
         // 5 minutes later — well within STALE_DROP_AFTER.
-        let later = now + chrono::Duration::minutes(5);
+        let later = &now + SignedDuration::from_mins(5);
         let fresh = vec![Departure {
             line: "S46".into(),
             direction: "Königs Wusterhausen".into(),
-            planned: later + chrono::Duration::minutes(7),
-            actual: later + chrono::Duration::minutes(7),
+            planned: &later + SignedDuration::from_mins(7),
+            actual: &later + SignedDuration::from_mins(7),
             delay_minutes: 0,
             cancelled: false,
             trip_id: "trip-fresh".into(),
             walk_minutes: 0,
         }];
-        let next = next_state(prev, Ok(fresh), later);
+        let next = next_state(prev, Ok(fresh), later.clone());
         match next {
             DeparturesState::Ok { at, items } => {
-                assert_eq!(at, later);
+                assert_eq!(at, later.clone());
                 assert_eq!(items.len(), 1);
                 assert_eq!(items[0].line, "S46");
             }
@@ -768,12 +846,12 @@ mod tests {
         // At STALE_DROP_AFTER exactly (30 min), the >= comparison must drop.
         let now = future_now();
         let prev = DeparturesState::Stale {
-            at: now,
+            at: now.clone(),
             items: sample_items(),
             err: "old".into(),
         };
-        let exactly_threshold = now + chrono::Duration::minutes(30);
-        let next = next_state(prev, Err("still net".into()), exactly_threshold);
+        let exactly_threshold = &now + SignedDuration::from_mins(30);
+        let next = next_state(prev, Err("still net".into()), exactly_threshold.clone());
         assert!(
             matches!(next, DeparturesState::Err { .. }),
             "exact-threshold age must drop to Err, got {next:?}"

@@ -76,11 +76,11 @@
 //! makes swaybg fail at start, surfaced via `systemctl --user status swaybg`.
 
 use crate::config_file;
-use chrono::{Local, Timelike};
 use futures_signals::signal::{Mutable, Signal, SignalExt};
 use gtk::glib;
 use hytte_config::state;
 use hytte_reactive::{Service, registry, runtime};
+use jiff::ZonedDateTime;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -751,12 +751,22 @@ fn render_plan(
     *last_args.borrow_mut() = Some(args.clone());
     Some(args)
 }
+/// The wall-clock hour (0-23) of `now` in its own zone, which picks the slot.
+fn hour_of(now: &ZonedDateTime) -> u32 {
+    u32::from(now.hour().unsigned_abs())
+}
+
+/// The slot hour right now, in the system zone. Its own function so a test can
+/// run the line that picks the zone.
+fn slot_hour_now() -> u32 {
+    hour_of(&ZonedDateTime::now())
+}
 
 /// Render the current `state`, deduping against `last_args`. Persists nothing —
 /// callers that mutate state persist separately; this is the render side only,
 /// shared by mutations, the initial apply, and the rotation tick.
 fn render(state: &WallpaperState, last_args: &RefCell<Option<Vec<String>>>) {
-    let hour = Local::now().hour();
+    let hour = slot_hour_now();
     let Some(args) = render_plan(state, hour, last_args) else {
         return;
     };
@@ -950,9 +960,54 @@ pub fn clear() {
 mod tests {
     use super::{
         LEGACY_JSON_FILE, LEGACY_PATH_FILE, Mode, PATH_PLACEHOLDER, Rotation, SUBSYSTEM, Slot,
-        WallpaperState, args_file_body, load_state, primary_image, shell_single_quote, state,
-        state_from_disk, swaybg_args,
+        WallpaperState, args_file_body, hour_of, load_state, primary_image, shell_single_quote,
+        state, state_from_disk, swaybg_args,
     };
+
+    /// Set in the re-exec'd child.
+    const ZONE_CHILD: &str = "HYTTE_WALLPAPER_ZONE_CHILD";
+
+    /// Under `TZ=<+0545>-5:45` the slot hour is the hour of UTC + 5:45, which
+    /// is never the UTC hour. `SystemTime` is read either side of the call, so
+    /// an hour rolling over between the reads cannot fail it.
+    #[test]
+    fn the_slot_hour_is_in_the_system_zone() {
+        let hour_at = |unix: u64| u32::try_from((unix + 5 * 3600 + 45 * 60) / 3600 % 24).unwrap();
+        let now = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+        };
+        if std::env::var_os(ZONE_CHILD).is_some() {
+            let before = now();
+            let got = super::slot_hour_now();
+            let after = now();
+            assert!(
+                got == hour_at(before) || got == hour_at(after),
+                "{got}: wanted {} or {}",
+                hour_at(before),
+                hour_at(after)
+            );
+            return;
+        }
+        let exe = std::env::current_exe().expect("this test binary's own path");
+        let out = std::process::Command::new(exe)
+            .args(["--exact", "--nocapture", "--test-threads=1"])
+            .arg("wallpaper::tests::the_slot_hour_is_in_the_system_zone")
+            .env(ZONE_CHILD, "1")
+            .env("TZ", "<+0545>-5:45")
+            .output()
+            .expect("re-exec this test binary");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "child failed\n{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // The filter must have matched: a child that ran 0 tests passes too.
+        assert!(stdout.contains("1 passed"), "{stdout}");
+    }
 
     #[test]
     fn clean_rejects_paths_that_would_split_the_args_file() {
@@ -999,6 +1054,25 @@ mod tests {
     }
 
     // ── slot schedule ───────────────────────────────────────────────────────
+
+    #[test]
+    fn hour_of_is_the_zones_wall_clock_hour() {
+        // 2026-07-22T21:59:59Z is 23:59:59 in CEST (UTC+2), 00:00:00 a second
+        // later: the slot follows the zone's hour, never UTC's.
+        let tz = jiff::tz::TimeZone::posix("CET-1CEST,M3.5.0,M10.5.0/3").unwrap();
+        let at = |s: &str| {
+            s.parse::<jiff::Timestamp>()
+                .unwrap()
+                .to_zoned_datetime(tz.clone())
+        };
+        assert_eq!(hour_of(&at("2026-07-22T21:59:59Z")), 23);
+        assert_eq!(hour_of(&at("2026-07-22T22:00:00Z")), 0);
+        assert_eq!(hour_of(&at("2026-07-22T04:00:00Z")), 6);
+        assert_eq!(
+            Slot::for_hour(hour_of(&at("2026-07-22T04:00:00Z"))),
+            Slot::Morning
+        );
+    }
 
     #[test]
     fn slot_boundaries() {

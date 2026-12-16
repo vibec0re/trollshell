@@ -2069,182 +2069,131 @@ mod tests {
         }
     }
 
-    /// The wall clocks and midnights #1490, #1554, #1577, #1579, #1585,
-    /// #1588 and #1594 pinned, through the production paths (`wall_clock_in`
-    /// and `local_midnight`) on the host tzdb's zones: the #1685 spike's
-    /// pinned table, kept. Most rows are also pinned on a hermetic model in
-    /// `hytte-ecal` or above; here they run on the real zones. Havana's
-    /// 2026 midnights read [`havana`]'s POSIX rule.
+    /// The wall clocks #1490, #1579, #1585, #1588, #1589 and #1594 pinned:
+    /// zone, wall clock `[y, m, d, h, mi]` and the UTC instant it names.
+    const PINNED_WALLS: [(&str, [i16; 5], [i16; 5]); 28] = [
+        // hytte-ecal (#1490/#1579/#1585/#1594): Berlin, New York.
+        ("Europe/Berlin", [2026, 10, 25, 2, 0], [2026, 10, 25, 0, 0]),
+        (
+            "Europe/Berlin",
+            [2026, 10, 25, 2, 30],
+            [2026, 10, 25, 0, 30],
+        ),
+        ("Europe/Berlin", [2026, 10, 25, 3, 0], [2026, 10, 25, 2, 0]),
+        (
+            "Europe/Berlin",
+            [2026, 10, 25, 1, 59],
+            [2026, 10, 24, 23, 59],
+        ),
+        ("Europe/Berlin", [2026, 3, 29, 2, 0], [2026, 3, 29, 1, 0]),
+        ("Europe/Berlin", [2026, 3, 29, 2, 30], [2026, 3, 29, 1, 30]),
+        ("Europe/Berlin", [2026, 3, 29, 3, 0], [2026, 3, 29, 1, 0]),
+        ("Europe/Berlin", [2026, 3, 29, 1, 59], [2026, 3, 29, 0, 59]),
+        (
+            "Europe/Berlin",
+            [2026, 1, 15, 11, 30],
+            [2026, 1, 15, 10, 30],
+        ),
+        ("Europe/Berlin", [2026, 7, 22, 11, 30], [2026, 7, 22, 9, 30]),
+        ("America/New_York", [2026, 11, 1, 1, 0], [2026, 11, 1, 5, 0]),
+        (
+            "America/New_York",
+            [2026, 11, 1, 1, 30],
+            [2026, 11, 1, 5, 30],
+        ),
+        ("America/New_York", [2026, 11, 1, 2, 0], [2026, 11, 1, 7, 0]),
+        ("America/New_York", [2026, 3, 8, 2, 30], [2026, 3, 8, 7, 30]),
+        // #1579: a fall-back at 24:00, the day after's 00:00 happens once.
+        ("Africa/Cairo", [2026, 10, 30, 0, 0], [2026, 10, 29, 22, 0]),
+        (
+            "Africa/Cairo",
+            [2026, 10, 29, 23, 30],
+            [2026, 10, 29, 20, 30],
+        ),
+        ("America/Santiago", [2026, 4, 5, 0, 0], [2026, 4, 5, 4, 0]),
+        (
+            "America/Santiago",
+            [2026, 4, 4, 23, 30],
+            [2026, 4, 5, 2, 30],
+        ),
+        ("America/Santiago", [2026, 9, 6, 0, 30], [2026, 9, 6, 4, 30]),
+        // The 24-hour gap.
+        ("Pacific/Apia", [2011, 12, 30, 12, 0], [2011, 12, 30, 22, 0]),
+        // #1594's far-east fold.
+        (
+            "Pacific/Auckland",
+            [2026, 4, 5, 2, 30],
+            [2026, 4, 4, 13, 30],
+        ),
+        ("Pacific/Auckland", [2026, 4, 5, 3, 0], [2026, 4, 4, 15, 0]),
+        (
+            "Pacific/Auckland",
+            [2026, 9, 27, 2, 30],
+            [2026, 9, 26, 14, 30],
+        ),
+        // tasks (#1588/#1589): Chicago, Lord Howe's half-hour DST.
+        (
+            "America/Chicago",
+            [2026, 11, 1, 1, 30],
+            [2026, 11, 1, 6, 30],
+        ),
+        ("America/Chicago", [2026, 3, 8, 2, 30], [2026, 3, 8, 8, 30]),
+        ("America/Chicago", [2026, 7, 22, 9, 0], [2026, 7, 22, 14, 0]),
+        (
+            "Australia/Lord_Howe",
+            [2026, 4, 5, 1, 45],
+            [2026, 4, 4, 14, 45],
+        ),
+        (
+            "Australia/Lord_Howe",
+            [2026, 10, 4, 2, 15],
+            [2026, 10, 3, 15, 45],
+        ),
+    ];
+
+    /// The midnights #1554 and #1577 pinned: zone, day `[y, m, d]` and the
+    /// UTC instant `[y, m, d, h, mi]` it starts at. `Havana` is [`havana`]'s
+    /// POSIX rule.
+    const PINNED_MIDNIGHTS: [(&str, [i16; 3], [i16; 5]); 13] = [
+        // #1554's midnight gaps: the day starts at the transition.
+        ("America/Sao_Paulo", [2018, 11, 4], [2018, 11, 4, 3, 0]),
+        ("Havana", [2026, 3, 8], [2026, 3, 8, 5, 0]),
+        ("Asia/Beirut", [2026, 3, 29], [2026, 3, 28, 22, 0]),
+        ("America/Asuncion", [2024, 10, 6], [2024, 10, 6, 4, 0]),
+        ("America/Santiago", [2026, 9, 6], [2026, 9, 6, 4, 0]),
+        // The earlier of a doubled midnight.
+        ("Havana", [2026, 11, 1], [2026, 11, 1, 4, 0]),
+        // #1577: the day after a fall-back at 24:00 starts at its own 00:00.
+        ("America/Santiago", [2026, 4, 5], [2026, 4, 5, 4, 0]),
+        ("Africa/Cairo", [2026, 10, 30], [2026, 10, 29, 22, 0]),
+        ("Asia/Beirut", [2026, 10, 25], [2026, 10, 24, 22, 0]),
+        // A skipped day holds nothing: it and the next start at the
+        // transition.
+        ("Pacific/Apia", [2011, 12, 30], [2011, 12, 30, 10, 0]),
+        ("Pacific/Apia", [2011, 12, 31], [2011, 12, 30, 10, 0]),
+        // Ordinary days.
+        ("America/Santiago", [2026, 6, 10], [2026, 6, 10, 4, 0]),
+        ("Europe/Berlin", [2026, 6, 10], [2026, 6, 9, 22, 0]),
+    ];
+
+    /// A pinned `[y, m, d, h, mi]` as an instant (UTC) or a wall clock.
+    fn pinned_utc([y, m, d, h, mi]: [i16; 5]) -> jiff::Timestamp {
+        let narrow = |x: i16| i8::try_from(x).unwrap();
+        utc(y, narrow(m), narrow(d), narrow(h), narrow(mi))
+    }
+
+    fn pinned_wall([y, m, d, h, mi]: [i16; 5]) -> jiff::civil::DateTime {
+        let narrow = |x: i16| i8::try_from(x).unwrap();
+        jiff::civil::date(y, narrow(m), narrow(d)).at(narrow(h), narrow(mi), 0, 0)
+    }
+
+    /// [`PINNED_WALLS`] and [`PINNED_MIDNIGHTS`] through the production paths
+    /// (`wall_clock_in` and `local_midnight`) on the host tzdb's zones: the
+    /// #1685 spike's pinned table, kept. Most rows are also pinned on a
+    /// hermetic model in `hytte-ecal` or above; here they run on the real
+    /// zones.
     #[test]
     fn the_pinned_dst_vectors_hold_on_the_host_tzdb() {
-        let walls = [
-            // hytte-ecal (#1490/#1579/#1585/#1594): Berlin, New York.
-            (
-                "Europe/Berlin",
-                naive(2026, 10, 25, 2, 0),
-                utc(2026, 10, 25, 0, 0),
-            ),
-            (
-                "Europe/Berlin",
-                naive(2026, 10, 25, 2, 30),
-                utc(2026, 10, 25, 0, 30),
-            ),
-            (
-                "Europe/Berlin",
-                naive(2026, 10, 25, 3, 0),
-                utc(2026, 10, 25, 2, 0),
-            ),
-            (
-                "Europe/Berlin",
-                naive(2026, 10, 25, 1, 59),
-                utc(2026, 10, 24, 23, 59),
-            ),
-            (
-                "Europe/Berlin",
-                naive(2026, 3, 29, 2, 0),
-                utc(2026, 3, 29, 1, 0),
-            ),
-            (
-                "Europe/Berlin",
-                naive(2026, 3, 29, 2, 30),
-                utc(2026, 3, 29, 1, 30),
-            ),
-            (
-                "Europe/Berlin",
-                naive(2026, 3, 29, 3, 0),
-                utc(2026, 3, 29, 1, 0),
-            ),
-            (
-                "Europe/Berlin",
-                naive(2026, 3, 29, 1, 59),
-                utc(2026, 3, 29, 0, 59),
-            ),
-            (
-                "Europe/Berlin",
-                naive(2026, 1, 15, 11, 30),
-                utc(2026, 1, 15, 10, 30),
-            ),
-            (
-                "Europe/Berlin",
-                naive(2026, 7, 22, 11, 30),
-                utc(2026, 7, 22, 9, 30),
-            ),
-            (
-                "America/New_York",
-                naive(2026, 11, 1, 1, 0),
-                utc(2026, 11, 1, 5, 0),
-            ),
-            (
-                "America/New_York",
-                naive(2026, 11, 1, 1, 30),
-                utc(2026, 11, 1, 5, 30),
-            ),
-            (
-                "America/New_York",
-                naive(2026, 11, 1, 2, 0),
-                utc(2026, 11, 1, 7, 0),
-            ),
-            (
-                "America/New_York",
-                naive(2026, 3, 8, 2, 30),
-                utc(2026, 3, 8, 7, 30),
-            ),
-            // #1579: a fall-back at 24:00, the day after's 00:00 happens once.
-            (
-                "Africa/Cairo",
-                naive(2026, 10, 30, 0, 0),
-                utc(2026, 10, 29, 22, 0),
-            ),
-            (
-                "Africa/Cairo",
-                naive(2026, 10, 29, 23, 30),
-                utc(2026, 10, 29, 20, 30),
-            ),
-            (
-                "America/Santiago",
-                naive(2026, 4, 5, 0, 0),
-                utc(2026, 4, 5, 4, 0),
-            ),
-            (
-                "America/Santiago",
-                naive(2026, 4, 4, 23, 30),
-                utc(2026, 4, 5, 2, 30),
-            ),
-            (
-                "America/Santiago",
-                naive(2026, 9, 6, 0, 30),
-                utc(2026, 9, 6, 4, 30),
-            ),
-            // The 24-hour gap.
-            (
-                "Pacific/Apia",
-                naive(2011, 12, 30, 12, 0),
-                utc(2011, 12, 30, 22, 0),
-            ),
-            // #1594's far-east fold.
-            (
-                "Pacific/Auckland",
-                naive(2026, 4, 5, 2, 30),
-                utc(2026, 4, 4, 13, 30),
-            ),
-            (
-                "Pacific/Auckland",
-                naive(2026, 4, 5, 3, 0),
-                utc(2026, 4, 4, 15, 0),
-            ),
-            (
-                "Pacific/Auckland",
-                naive(2026, 9, 27, 2, 30),
-                utc(2026, 9, 26, 14, 30),
-            ),
-            // tasks (#1588/#1589): Chicago, Lord Howe's half-hour DST.
-            (
-                "America/Chicago",
-                naive(2026, 11, 1, 1, 30),
-                utc(2026, 11, 1, 6, 30),
-            ),
-            (
-                "America/Chicago",
-                naive(2026, 3, 8, 2, 30),
-                utc(2026, 3, 8, 8, 30),
-            ),
-            (
-                "America/Chicago",
-                naive(2026, 7, 22, 9, 0),
-                utc(2026, 7, 22, 14, 0),
-            ),
-            (
-                "Australia/Lord_Howe",
-                naive(2026, 4, 5, 1, 45),
-                utc(2026, 4, 4, 14, 45),
-            ),
-            (
-                "Australia/Lord_Howe",
-                naive(2026, 10, 4, 2, 15),
-                utc(2026, 10, 3, 15, 45),
-            ),
-        ];
-        let midnights = [
-            // #1554's midnight gaps: the day starts at the transition.
-            ("America/Sao_Paulo", (2018, 11, 4), utc(2018, 11, 4, 3, 0)),
-            ("Havana", (2026, 3, 8), utc(2026, 3, 8, 5, 0)),
-            ("Asia/Beirut", (2026, 3, 29), utc(2026, 3, 28, 22, 0)),
-            ("America/Asuncion", (2024, 10, 6), utc(2024, 10, 6, 4, 0)),
-            ("America/Santiago", (2026, 9, 6), utc(2026, 9, 6, 4, 0)),
-            // The earlier of a doubled midnight.
-            ("Havana", (2026, 11, 1), utc(2026, 11, 1, 4, 0)),
-            // #1577: the day after a fall-back at 24:00 starts at its own 00:00.
-            ("America/Santiago", (2026, 4, 5), utc(2026, 4, 5, 4, 0)),
-            ("Africa/Cairo", (2026, 10, 30), utc(2026, 10, 29, 22, 0)),
-            ("Asia/Beirut", (2026, 10, 25), utc(2026, 10, 24, 22, 0)),
-            // A skipped day holds nothing: it and the next start at the
-            // transition.
-            ("Pacific/Apia", (2011, 12, 30), utc(2011, 12, 30, 10, 0)),
-            ("Pacific/Apia", (2011, 12, 31), utc(2011, 12, 30, 10, 0)),
-            // Ordinary days.
-            ("America/Santiago", (2026, 6, 10), utc(2026, 6, 10, 4, 0)),
-            ("Europe/Berlin", (2026, 6, 10), utc(2026, 6, 9, 22, 0)),
-        ];
         let zone = |name: &str| {
             if name == "Havana" {
                 Some(havana())
@@ -2253,20 +2202,23 @@ mod tests {
             }
         };
         let mut bad = Vec::new();
-        for (name, wall, want) in walls {
+        for (name, wall, want) in PINNED_WALLS {
             let Some(tz) = zone(name) else {
                 return;
             };
-            let got = wall_clock_in(&tz, civil_datetime(wall).unwrap());
+            let (wall, want) = (pinned_wall(wall), pinned_utc(want));
+            let got = wall_clock_in(&tz, wall);
             if got != Some(want) {
                 bad.push(format!("{name} {wall}: {got:?}, pinned {want}"));
             }
         }
-        for (name, (y, m, d), want) in midnights {
+        for (name, [y, m, d], want) in PINNED_MIDNIGHTS {
             let Some(tz) = zone(name) else {
                 return;
             };
-            let day = jiff::civil::date(y, m, d);
+            let narrow = |x: i16| i8::try_from(x).unwrap();
+            let day = jiff::civil::date(y, narrow(m), narrow(d));
+            let want = pinned_utc(want);
             let got = crate::calendar::local_midnight(day, &tz).timestamp();
             if got != want {
                 bad.push(format!("{name} {day} midnight: {got}, pinned {want}"));

@@ -114,14 +114,64 @@
 //! sees an empty list, never sees the list of one source labelled with the
 //! other's name for longer than those three writes take, and never sees a
 //! list that mixes both. From then on the service runs networkd's own
-//! `listen` loop, as if the probe had picked networkd. The switch is one
-//! way: a networkd that stops later is handled as that loop always handled
-//! it (the links kept, marked unanswered), not by going back.
+//! `listen` loop, as if the probe had picked networkd, until networkd stops
+//! (below).
 //!
 //! The watch reads networkd when its name gains an owner, not when its
 //! links change: a networkd that is already running and starts managing a
 //! link later (a `.network` file added, then `networkctl reload`) is taken
 //! over at its next owner change or hole, not at the reload.
+//!
+//! # A networkd that stops mid-session (issue #1688)
+//!
+//! While networkd is the source, a networkd that stops leaves its last links
+//! in the panel, marked unanswered: its `listen` loop reads it every 5 s,
+//! starts nothing, and retracts the [`LinkSource`] on the first read that
+//! finds it gone. On a host that also runs `NetworkManager`, that used to
+//! last until the shell restarted. So beside that loop the service watches
+//! networkd's name too (`until_networkd_stops`), and when networkd has had
+//! no owner for `NETWORKD_STOP_GRACE` (10 s) it reads `NetworkManager`'s
+//! links, sent `no_auto_start()` like every read here. If `NetworkManager`
+//! answers, the link list moves to it. That is what the start-up probe picks
+//! on a host where networkd is stopped and `NetworkManager` runs, so a
+//! restarted shell and a running one agree.
+//!
+//! **Not on a restart.** A networkd that gets its name back within the grace
+//! period is kept, and `NetworkManager` is not even read: restarting
+//! networkd, by hand, by systemd after a crash or by `nixos-rebuild switch`,
+//! leaves the name unowned for well under a second (`NETWORKD_STOP_GRACE`),
+//! and moving the panel to `NetworkManager` and back for that would be a
+//! bounce with nothing behind it.
+//!
+//! **Without `NetworkManager`.** If `NetworkManager` is not running, the
+//! panel stays as it was before #1688: networkd's last links, marked
+//! unanswered. The watch then waits, with no timer, for either daemon to
+//! take its name. networkd coming back is the source again, as before; a
+//! `NetworkManager` that starts while networkd is still away is read then,
+//! and takes the list. A `NetworkManager` that is running but fails to
+//! answer is read again 10 s later. One that leaves in the middle of the
+//! read, after answering `GetDevices`, fails the whole read the way
+//! networkd's own reader does (`ends_the_read`), so it counts as not
+//! running (or, gone with a call in flight, as failing to answer), never as
+//! one with no links (#1713 review).
+//!
+//! **What the switch publishes.** The same as the switch to networkd, in the
+//! other direction. networkd's `listen` loop is dropped first, mid-call or
+//! not. Then the [`LinkSource`] is retracted to [`LinkSource::Unknown`] (a
+//! networkd gone for 10 s is not answering, and the loop has usually said
+//! so already), and the `NetworkManager` reading that decided the switch
+//! replaces the link list, the primary link and the source, with nothing
+//! awaited in between. So the panel never sees an empty list, a list mixing
+//! both, or either source's list under the other's name. From then on the
+//! service is where the probe's `NetworkManager` verdict puts it: the
+//! `NetworkManager` watcher runs, and a networkd that comes back and manages
+//! a link takes over again (above).
+//!
+//! **On a bus that refuses the watch's rule.** Both watches wait at most
+//! 10 s for the bus to install their `NameOwnerChanged` rule, then ask
+//! without it, and a rule that lands later is a hole. While networkd runs
+//! and the rule is not in, the stop watch asks the bus for networkd's owner
+//! every 10 s, so a networkd that stops is still replaced (#1713 review).
 
 use anyhow::{Context, Result};
 use futures_signals::signal::{Mutable, Signal};
@@ -301,7 +351,8 @@ impl Default for NetworkdHandles {
 /// [`networkd_manages`], #1688); otherwise, if `NetworkManager` is present, NM
 /// provides the list (issue #80). A
 /// `NetworkManager` or `None` verdict is revisited when networkd starts later
-/// (#1680, [`until_networkd_takes_over`]); a `Networkd` one never is.
+/// (#1680, [`until_networkd_takes_over`]); a `Networkd` one when networkd
+/// stops and `NetworkManager` answers (#1688, [`until_networkd_stops`]).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum LinkBackend {
     /// systemd-networkd (`org.freedesktop.network1`) is the active manager.
@@ -602,7 +653,8 @@ impl NetworkdLink {
     /// `link_reconfigure_full`, `networkd-link.c:1705-1706`): every networkd
     /// that has `Describe` names the file of a link that has one
     /// ([`NetworkFile`]). Counted, one such reading flipped the session off
-    /// `NetworkManager` for good, since nothing switches back (#1706 review).
+    /// `NetworkManager` for as long as that networkd ran, since only
+    /// networkd stopping switches back (#1706 review).
     fn is_networkds_own(&self) -> bool {
         self.administrative.is_managed() && self.network_file == NetworkFile::Other
     }
@@ -657,8 +709,9 @@ fn networkd_manages(links: &[NetworkdLink]) -> Manages {
 /// #1680) instead of standing down.
 ///
 /// A probe that *fails* is not the same as one reporting no `NetworkManager`
-/// (#607): the selection is revisited only when networkd gains an owner, never
-/// in favour of `NetworkManager`, so an inconclusive probe falls back to
+/// (#607): the selection is revisited only when networkd gains an owner, and
+/// in favour of `NetworkManager` only once networkd has lost its own
+/// ([`until_networkd_stops`]), so an inconclusive probe falls back to
 /// whichever source can still recover on its own rather than to
 /// [`LinkBackend::None`], which would latch an empty link list. That is the
 /// one verdict that picks a networkd managing none of its links on a host
@@ -719,7 +772,8 @@ async fn probe_link_backend() -> LinkBackend {
 /// `NetworkManager` is there, networkd answered, and its `listen` loop
 /// re-polls. This is the one arm where a networkd that manages none of its
 /// links can be picked on a host that runs `NetworkManager`, and nothing
-/// switches back to `NetworkManager` later (#1688).
+/// switches back to `NetworkManager` while that networkd runs (#1688,
+/// [`until_networkd_stops`]).
 fn backend_without_a_managing_networkd(
     networkd_answered: bool,
     nm: &Result<BackendChoice, crate::wifi_backend::ProbeError>,
@@ -750,8 +804,8 @@ fn backend_without_a_managing_networkd(
             // what latched #607: it leaves the link list permanently empty even
             // once the bus recovers. The NM watcher re-polls every 5s, so it
             // self-heals if NM does turn up; the cost if NM genuinely never
-            // appears is a periodic `GetDevices failed` warn, which beats an
-            // inert service.
+            // appears is a periodic "reading NetworkManager's links failed"
+            // warn, which beats an inert service.
             tracing::error!(
                 error = %e,
                 "networkd: NetworkManager probe was INCONCLUSIVE and networkd is unreachable \
@@ -904,13 +958,13 @@ impl Service for NetworkdService {
             primary: handles.primary.clone(),
         });
 
-        // Plain `spawn_supervised` since #1680: no arm returns any more. The
+        // Plain `spawn_supervised` since #1680: `run` does not return. The
         // `LinkBackend::None` arm used to fall off the end, and was spawned
         // bounded (#1174) for that; it now waits for a networkd that starts
-        // later. The one `return` left, `seed_links` answering `false`, is
-        // unreachable under `STARTUP_REFRESH_RETRY` (`max_attempts: None`, so
-        // `Step::GiveUp` cannot be reached), and if it ever were reached it
-        // should be the `warn!` an unbounded spawn gives it.
+        // later. Since #1688 a `seed_links` that answers `false` (unreachable
+        // under `STARTUP_REFRESH_RETRY`: `max_attempts: None`, so
+        // `Step::GiveUp` cannot be reached) ends only the source that the
+        // watch for networkd stopping runs beside, which says so at `warn!`.
         spawn_supervised("networkd", move || {
             run(
                 links_writer.clone(),
@@ -924,77 +978,98 @@ impl Service for NetworkdService {
 }
 
 /// The service's task: probe, source the links from the backend the probe
-/// picked, and switch to networkd if it starts later (#1680).
+/// picked, switch to networkd if it starts later (#1680), and back to
+/// `NetworkManager` if networkd stops (#1688). It does not return.
 async fn run(
     links_out: Mutable<Vec<Link>>,
     primary_out: Mutable<Option<Link>>,
     source_out: Mutable<LinkSource>,
 ) {
-    let backend = probe_link_backend().await;
+    let mut backend = probe_link_backend().await;
     // Publish what the verdict alone establishes — for the two named
     // backends that is nothing at all, since one of them is an optimistic
     // fallback. See `LinkBackend::initial_source`.
     source_out.set_neq(backend.initial_source());
-    match backend {
-        LinkBackend::Networkd => {
-            // Seed the list, retrying until networkd answers. A failure here
-            // is NOT evidence that networkd is absent: this arm is reached
-            // only after `probe_link_backend` established that networkd IS
-            // the backend, so a refresh failing microseconds later is
-            // transient by construction — networkd restarting, a D-Bus
-            // hiccup, `ServiceUnknown` mid `systemctl restart
-            // systemd-networkd`. The genuinely-absent case is
-            // `LinkBackend::None`, handled below.
-            //
-            // This used to `return` on the first failure, which latched
-            // `LinkSource::Unknown` — "no link manager has answered yet" —
-            // for the rest of the process lifetime, curable only by
-            // restarting the shell (#621). See `STARTUP_REFRESH_RETRY` for
-            // why the retry is unbounded and why it stays audible.
-            if !seed_links(STARTUP_REFRESH_RETRY, &links_out, &primary_out, &source_out).await {
-                return;
+    // The probe's networkd is seeded before it is listened to (#621). One
+    // that took over has published the reading that decided it already.
+    let mut seed = backend == LinkBackend::Networkd;
+    loop {
+        backend = match backend {
+            LinkBackend::Networkd => {
+                let seed = std::mem::take(&mut seed);
+                let links = until_networkd_stops(async {
+                    // Seed the list, retrying until networkd answers. A
+                    // failure here is NOT evidence that networkd is absent:
+                    // this is reached only after `probe_link_backend`
+                    // established that networkd IS the backend, so a refresh
+                    // failing microseconds later is transient by
+                    // construction — networkd restarting, a D-Bus hiccup,
+                    // `ServiceUnknown` mid `systemctl restart
+                    // systemd-networkd`. The genuinely-absent case is
+                    // `LinkBackend::None`, handled below; a networkd that
+                    // stopped for good is the watch this runs beside.
+                    //
+                    // This used to `return` on the first failure, which
+                    // latched `LinkSource::Unknown` — "no link manager has
+                    // answered yet" — for the rest of the process lifetime,
+                    // curable only by restarting the shell (#621). See
+                    // `STARTUP_REFRESH_RETRY` for why the retry is unbounded
+                    // and why it stays audible.
+                    if seed
+                        && !seed_links(STARTUP_REFRESH_RETRY, &links_out, &primary_out, &source_out)
+                            .await
+                    {
+                        return;
+                    }
+                    listen_forever(&links_out, &primary_out, &source_out).await;
+                })
+                .await;
+                fall_back(links, &links_out, &primary_out, &source_out);
+                LinkBackend::NetworkManager
             }
-        }
-        LinkBackend::NetworkManager => {
-            tracing::info!(
-                "networkd: sourcing link list from NetworkManager (networkd not managing); \
-                 switching to systemd-networkd if it starts managing a link"
-            );
-            let links = until_networkd_takes_over(
-                LinkBackend::NetworkManager,
-                crate::networkd_nm::run_nm_links_watcher(
-                    links_out.clone(),
-                    primary_out.clone(),
-                    source_out.clone(),
-                ),
-            )
-            .await;
-            take_over(
-                LinkBackend::NetworkManager,
-                links,
-                &links_out,
-                &primary_out,
-                &source_out,
-            );
-        }
-        LinkBackend::None => {
-            // A positive finding, already published above as
-            // `LinkSource::Unavailable`: consumers can say "no link manager"
-            // instead of rendering the empty list as "Offline".
-            tracing::info!(
-                "networkd: no link backend available; waiting for systemd-networkd to start"
-            );
-            let links = until_networkd_takes_over(LinkBackend::None, std::future::pending()).await;
-            take_over(
-                LinkBackend::None,
-                links,
-                &links_out,
-                &primary_out,
-                &source_out,
-            );
-        }
+            LinkBackend::NetworkManager => {
+                tracing::info!(
+                    "networkd: sourcing link list from NetworkManager (networkd not managing); \
+                     switching to systemd-networkd if it starts managing a link"
+                );
+                let links = until_networkd_takes_over(
+                    LinkBackend::NetworkManager,
+                    crate::networkd_nm::run_nm_links_watcher(
+                        links_out.clone(),
+                        primary_out.clone(),
+                        source_out.clone(),
+                    ),
+                )
+                .await;
+                take_over(
+                    LinkBackend::NetworkManager,
+                    links,
+                    &links_out,
+                    &primary_out,
+                    &source_out,
+                );
+                LinkBackend::Networkd
+            }
+            LinkBackend::None => {
+                // A positive finding, already published above as
+                // `LinkSource::Unavailable`: consumers can say "no link
+                // manager" instead of rendering the empty list as "Offline".
+                tracing::info!(
+                    "networkd: no link backend available; waiting for systemd-networkd to start"
+                );
+                let links =
+                    until_networkd_takes_over(LinkBackend::None, std::future::pending()).await;
+                take_over(
+                    LinkBackend::None,
+                    links,
+                    &links_out,
+                    &primary_out,
+                    &source_out,
+                );
+                LinkBackend::Networkd
+            }
+        };
     }
-    listen_forever(&links_out, &primary_out, &source_out).await;
 }
 
 /// networkd's `listen`, reconnected for the life of the task.
@@ -1056,6 +1131,16 @@ async fn listen_forever(
 /// the same 10 s, every time, with no back-off. Only undecided readings,
 /// which those waits have no counterpart of, slow down to
 /// [`NETWORKD_RECHECK_SLOW`] ([`recheck_after`]).
+///
+/// The watch for networkd stopping ([`fallback_reading`], #1688) waits the
+/// same 10 s on the same terms: before it asks the bus again about networkd's
+/// name after a question the bus did not answer, and before it reads again a
+/// `NetworkManager` that is running and failed to answer.
+///
+/// It is also how long either watch waits for the bus to install its
+/// `NameOwnerChanged` rule before it asks without it, and how often the stop
+/// watch asks for networkd's owner while the rule is not in
+/// ([`OwnerRule`], #1713 review, LOW-3).
 const NETWORKD_RECHECK: Duration = Duration::from_secs(10);
 
 /// How many undecided readings in a row ([`Manages::NotYet`])
@@ -1091,11 +1176,8 @@ fn recheck_after(undecided: u32) -> Duration {
 ///
 /// `source` is what publishes the links meanwhile: the `NetworkManager`
 /// watcher, or nothing (`pending`) when `from` is [`LinkBackend::None`]. It
-/// is polled beside the watch for networkd, not paused while networkd is
-/// read: a call of its own left in flight and unpolled while this task
-/// awaits another call on the same bus could deadlock the task (#1657). It is
-/// dropped when this returns, before the caller publishes networkd's reading,
-/// so no write of its own can follow that reading.
+/// runs [`beside`] the watch for networkd, and is dropped before the caller
+/// publishes networkd's reading.
 ///
 /// The watch reads its subscription with `items()`, markers included: a
 /// `Resubscribed` or `Lagged` is a hole an owner change may have fallen into,
@@ -1115,15 +1197,31 @@ async fn until_networkd_takes_over(
         read_networkd_links,
         recheck_after,
     );
+    beside(takeover, source, from).await
+}
+
+/// Poll `watch` and `source` together until `watch` ends, and return what it
+/// returned: [`until_networkd_takes_over`] and [`until_networkd_stops`], with
+/// `source` the backend `from`'s publisher.
+///
+/// `source` is polled beside the watch, not paused while the watch reads: a
+/// call of its own left in flight and unpolled while this task awaits another
+/// call on the same bus could deadlock the task (#1657). It is dropped when
+/// this returns, mid-call or not, so no write of its own can follow the
+/// reading the caller publishes next. Every source runs forever; one that
+/// returns is a backstop, not a path, said once, and the watch goes on.
+async fn beside<T>(
+    watch: impl Future<Output = T>,
+    source: impl Future<Output = ()>,
+    from: LinkBackend,
+) -> T {
     let mut source = std::pin::pin!(source);
-    let mut takeover = std::pin::pin!(takeover);
+    let mut watch = std::pin::pin!(watch);
     let mut source_running = true;
     loop {
         tokio::select! {
-            links = &mut takeover => return links,
+            reading = &mut watch => return reading,
             () = &mut source, if source_running => {
-                // The `NetworkManager` watcher runs forever; this is a
-                // backstop, not a path.
                 source_running = false;
                 tracing::warn!(
                     ?from,
@@ -1141,7 +1239,10 @@ async fn until_networkd_takes_over(
 /// Subscribes (`subscribe`, which takes the receiver too), waits for the bus
 /// to have the match rule, then reads (`read`), in that order
 /// ([`subscribe_then_snapshot`], #1551). That first read covers a networkd
-/// that started between the start-up probe and the rule. After a reading
+/// that started between the start-up probe and the rule. The wait for the
+/// rule gives up after [`NETWORKD_RECHECK`] and the read goes out without
+/// it, and a rule that lands later wakes the watch as a marker does
+/// ([`OwnerRule`], #1713 review, LOW-3). After a reading
 /// that does not take over, it waits for the next sign that networkd may
 /// have started ([`next_networkd_owner`]: its name gaining an owner, or a
 /// marker) and reads again. Two kinds of read also read again on a timer,
@@ -1181,7 +1282,17 @@ where
 {
     // The handle has to outlive the loop: its stream ends when the last
     // handle goes.
-    let ((_owner_sub, mut items), mut reading) = subscribe_then_snapshot(subscribe, &read).await;
+    let ((owner_rule, mut items), mut reading) = subscribe_then_snapshot(
+        || {
+            let (sub, items) = subscribe();
+            (
+                OwnerRule::new(sub, "the watch for systemd-networkd starting"),
+                items,
+            )
+        },
+        &read,
+    )
+    .await;
     let mut undecided: u32 = 0;
     loop {
         let next = match reading {
@@ -1220,13 +1331,15 @@ where
                 // networkd answered something other than "undecided", or is
                 // not running: whatever it answers next starts a new count.
                 undecided = 0;
-                next_networkd_owner(&mut items).await;
+                owner_rule.or_landed(next_networkd_owner(&mut items)).await;
             }
             NextRead::Undecided => {
-                let woken =
-                    tokio::time::timeout(recheck(undecided), next_networkd_owner(&mut items))
-                        .await
-                        .is_ok();
+                let woken = tokio::time::timeout(
+                    recheck(undecided),
+                    owner_rule.or_landed(next_networkd_owner(&mut items)),
+                )
+                .await
+                .is_ok();
                 undecided = if woken {
                     0
                 } else {
@@ -1237,9 +1350,12 @@ where
                 // The first interval, whatever came before: a failed read
                 // says nothing about the links, so it neither adds to the
                 // count of undecided readings nor ends it.
-                let woken = tokio::time::timeout(recheck(0), next_networkd_owner(&mut items))
-                    .await
-                    .is_ok();
+                let woken = tokio::time::timeout(
+                    recheck(0),
+                    owner_rule.or_landed(next_networkd_owner(&mut items)),
+                )
+                .await
+                .is_ok();
                 if woken {
                     undecided = 0;
                 }
@@ -1326,6 +1442,94 @@ fn networkd_owner_appeared(body: &zbus::Message) -> bool {
         .is_ok_and(|(name, _old, new)| name == NETWORKD_NAME && !new.is_empty())
 }
 
+/// The `NameOwnerChanged` subscription of the two watches here
+/// ([`takeover_reading`], [`fallback_reading`]), with the wait for its
+/// match rule bounded by [`NETWORKD_RECHECK`] (#1713 review, LOW-3).
+///
+/// Each watch waits for the rule before its first question
+/// ([`subscribe_then_snapshot`], #1551). Until #1713's review that wait had
+/// no deadline, so on a bus that refused the rule neither watch ever asked:
+/// a networkd that stopped was never replaced, one already gone was never
+/// noticed, and nothing said so. Past the deadline the question now goes
+/// out without the rule, with one `warn!`.
+///
+/// Until the rule is in, an owner change reaches nobody, so the watches
+/// also wait for the rule itself ([`Self::or_landed`]): one that lands late
+/// is a hole, read as a `Resubscribed` marker is, since `hytte-bus` sends no
+/// marker for a first subscription however late it is. And while networkd
+/// runs, the stop watch asks the bus for its owner every
+/// [`NETWORKD_RECHECK`] instead of waiting for a loss that cannot reach it
+/// ([`fallback_reading`]). The takeover watch has no such timer: on a bus
+/// that refuses the rule for good it reads networkd once, at the deadline,
+/// and then only on its own re-check timers (a failed or undecided
+/// reading), so a networkd that starts later is not seen.
+struct OwnerRule<H> {
+    sub: H,
+    /// Which watch this is, for the log lines.
+    watch: &'static str,
+    /// Whether the bus has installed the rule, as far as the watch has
+    /// seen: by the deadline, or since ([`Self::or_landed`]).
+    installed: std::sync::atomic::AtomicBool,
+}
+
+impl<H: Handshake> OwnerRule<H> {
+    fn new(sub: H, watch: &'static str) -> Self {
+        Self {
+            sub,
+            watch,
+            installed: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Whether the bus has installed the rule, as far as the watch has seen.
+    fn is_installed(&self) -> bool {
+        self.installed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Wait for `next`, a sign off the subscription, and while the rule is
+    /// not in, for the rule to land as well: `None` if it lands first. Once
+    /// it is in, this is `next`, since the bus's later rebuilds of it come
+    /// with a `Resubscribed` marker.
+    async fn or_landed<T>(&self, next: impl Future<Output = T>) -> Option<T> {
+        if self.is_installed() {
+            return Some(next.await);
+        }
+        tokio::select! {
+            biased;
+            () = self.sub.subscribed() => {
+                self.installed.store(true, std::sync::atomic::Ordering::Relaxed);
+                tracing::info!(
+                    watch = self.watch,
+                    "networkd: the bus has installed the NameOwnerChanged rule late; asking \
+                     again, since an owner change before it reached nobody"
+                );
+                None
+            }
+            got = next => Some(got),
+        }
+    }
+}
+
+impl<H: Handshake> Handshake for OwnerRule<H> {
+    /// The rule, or [`NETWORKD_RECHECK`], whichever comes first.
+    async fn subscribed(&self) {
+        if tokio::time::timeout(NETWORKD_RECHECK, self.sub.subscribed())
+            .await
+            .is_ok()
+        {
+            self.installed
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            tracing::warn!(
+                watch = self.watch,
+                deadline = ?NETWORKD_RECHECK,
+                "networkd: the bus has not installed the NameOwnerChanged rule; asking \
+                 without it, and going on watching for it"
+            );
+        }
+    }
+}
+
 /// Resolve on the next sign that networkd may have started: its name gaining
 /// an owner, or a marker, since an owner change may hide behind it. A stream
 /// that ends never resolves, so nothing spins on it.
@@ -1344,6 +1548,423 @@ where
         }
     }
     std::future::pending::<()>().await;
+}
+
+// ── A networkd that stops mid-session (#1688) ────────────────────────────────
+
+/// How long networkd's name must stay without an owner before
+/// [`until_networkd_stops`] reads `NetworkManager` to take networkd's place
+/// (#1688): long enough that a networkd being restarted is back first, so
+/// the panel does not move to `NetworkManager` and back for it.
+///
+/// A restart leaves the name without an owner from networkd's exit until the
+/// new networkd's event loop first runs and sends the `RequestName` it queued
+/// while setting up (`manager_connect_bus`,
+/// `src/network/networkd-manager.c:108-131`, from `manager_setup` at `:627`).
+/// That is after it has parsed its configuration and enumerated the kernel's
+/// links (`run`, `src/network/networkd.c:95-125`; systemd 262.2). Each way
+/// networkd is restarted is one restart, with no wait of its own:
+///
+/// - by hand, `systemctl restart systemd-networkd`;
+/// - by systemd after a crash: the shipped unit has `Restart=on-failure` and
+///   `RestartSec=0` (`units/systemd-networkd.service.in`);
+/// - by `nixos-rebuild switch`, when networkd's unit, `networkd.conf` or a
+///   `.netdev` or `.link` file changed (`restartTriggers`): `NixOS` sets
+///   `stopIfChanged = false` on the service
+///   (`nixos/modules/system/boot/networkd.nix`), so the switch restarts it
+///   in one job instead of stopping it before activation and starting it
+///   after. A changed `.network` file reloads it (`reloadTriggers`), and the
+///   name does not move at all.
+///
+/// So the gap is networkd's own exit and start-up: well under a second, and
+/// a few seconds when the restart waits for a unit networkd is ordered after
+/// (`After=systemd-udevd.service`) restarting in the same switch, or the
+/// kernel has a large routing table to enumerate. Ten seconds is more than
+/// ten times the first and leaves room for the second.
+///
+/// The cost is on a real stop: networkd's last links stay in the panel,
+/// marked unanswered, for those ten seconds before `NetworkManager`'s replace
+/// them, where until #1688 they stayed for the rest of the session. [`listen`]'s
+/// 5 s poll has marked them unanswered by then, since ten seconds always
+/// hold one of its polls. A restart that takes longer than the grace costs one round
+/// trip, to `NetworkManager` and back to networkd once it manages a link
+/// ([`until_networkd_takes_over`]), and that cannot repeat unless networkd
+/// stops again.
+const NETWORKD_STOP_GRACE: Duration = Duration::from_secs(10);
+
+/// Run `source`, networkd's own publisher (the seed and the `listen` loop),
+/// until networkd has stopped and `NetworkManager` answers in its place, and
+/// return `NetworkManager`'s reading (#1688). See the module doc's "A
+/// networkd that stops mid-session".
+///
+/// `source` runs [`beside`] the watch, and is dropped before the caller
+/// publishes `NetworkManager`'s reading ([`fall_back`]).
+async fn until_networkd_stops(source: impl Future<Output = ()>) -> Vec<Link> {
+    let fallback = fallback_reading(
+        || {
+            let sub = name_owner_changed();
+            let items = sub.items();
+            (sub, items)
+        },
+        networkd_has_owner,
+        crate::networkd_nm::read_links,
+        NETWORKD_STOP_GRACE,
+    );
+    beside(fallback, source, LinkBackend::Networkd).await
+}
+
+/// [`until_networkd_stops`]'s watch, with the subscription, the owner
+/// question, the read of `NetworkManager` and the grace period injected, so a
+/// test can record the order and drive it without a bus under paused time.
+///
+/// Subscribes (`subscribe`, which takes the receiver too), waits for the bus
+/// to have the match rule, then asks whether networkd's name has an owner
+/// (`has_owner`), in that order ([`subscribe_then_snapshot`], #1551): a
+/// networkd that stopped before the rule was in place is caught by that
+/// answer. From there it follows networkd's name and `NetworkManager`'s
+/// through `NameOwnerChanged`, a step at a time ([`Fallback`]):
+///
+/// - while networkd has its name it waits, with no timer, for it to lose it;
+/// - once networkd has lost it, it waits `grace` for it to come back, and
+///   reads `NetworkManager` (`read_nm`) only if it has not;
+/// - that reading, if `NetworkManager` answers, is what it returns;
+/// - if `NetworkManager` is not running it waits, with no timer, for either
+///   name to gain an owner; if it failed to answer it reads it again after
+///   [`NETWORKD_RECHECK`], or sooner on a sign;
+/// - networkd gaining its name back at any step after the loss puts it back
+///   to waiting for a loss, and a later loss starts a new grace period;
+/// - a marker (`Resubscribed`, `Lagged`) is a hole an owner change may have
+///   fallen into, so it asks the bus again, as at the start: a networkd still
+///   without an owner then starts a new grace period, since when it stopped
+///   is no longer known;
+/// - on a bus that has not installed the rule (#1713 review, LOW-3), the
+///   first question goes out after [`NETWORKD_RECHECK`] without it, a
+///   running networkd's owner is asked again every [`NETWORKD_RECHECK`],
+///   since its loss cannot reach the watch, and the rule landing late is a
+///   hole ([`OwnerRule`]). A networkd that stops is then replaced up to
+///   [`NETWORKD_RECHECK`] later than on a bus with the rule, since the grace
+///   period starts at the question that finds it gone.
+///
+/// Only one call is in flight at a time: the read of `NetworkManager` races
+/// the next sign, and a sign that ends it drops the read before anything
+/// else is sent (#1657).
+async fn fallback_reading<H, S, A, FA, R, FR, T>(
+    subscribe: impl FnOnce() -> (H, S),
+    has_owner: A,
+    read_nm: R,
+    grace: Duration,
+) -> T
+where
+    H: Handshake,
+    S: Stream<Item = SignalItem> + Unpin,
+    A: Fn() -> FA,
+    FA: Future<Output = Result<bool, hytte_bus::BusError>>,
+    R: Fn() -> FR,
+    FR: Future<Output = Result<T, hytte_bus::BusError>>,
+{
+    use tokio::time::{Instant, timeout, timeout_at};
+
+    // The handle has to outlive the loop: its stream ends when the last
+    // handle goes.
+    let ((owner_rule, mut items), answer) = subscribe_then_snapshot(
+        || {
+            let (sub, items) = subscribe();
+            (
+                OwnerRule::new(sub, "the watch for systemd-networkd stopping"),
+                items,
+            )
+        },
+        &has_owner,
+    )
+    .await;
+    let mut state = Fallback::after_asking(&answer, Instant::now(), grace);
+    say_fallback_step(Fallback::Ask, state, grace);
+    // A running `NetworkManager` that keeps failing to answer is read again
+    // every 10 s, and said once, not every time (#1713 review).
+    let mut nm_failing = retry::FailureLatch::new();
+    loop {
+        let next = match state {
+            Fallback::Ask => Fallback::after_asking(&has_owner().await, Instant::now(), grace),
+            // No rule, so networkd losing its name reaches nobody: ask the
+            // bus again on a timer instead (#1713 review, LOW-3).
+            Fallback::Running if !owner_rule.is_installed() => {
+                match timeout(NETWORKD_RECHECK, next_sign(&mut items, &owner_rule)).await {
+                    Ok(sign) => state.on_sign(sign, Instant::now(), grace),
+                    Err(_) => Fallback::Ask,
+                }
+            }
+            Fallback::Running | Fallback::NmAbsent => {
+                let sign = next_sign(&mut items, &owner_rule).await;
+                state.on_sign(sign, Instant::now(), grace)
+            }
+            Fallback::Unsure => {
+                match timeout(NETWORKD_RECHECK, next_sign(&mut items, &owner_rule)).await {
+                    Ok(sign) => state.on_sign(sign, Instant::now(), grace),
+                    Err(_) => Fallback::Ask,
+                }
+            }
+            Fallback::Stopped { until } | Fallback::NmFailed { until } => {
+                match timeout_at(until, next_sign(&mut items, &owner_rule)).await {
+                    Ok(sign) => state.on_sign(sign, Instant::now(), grace),
+                    Err(_) => Fallback::ReadNm,
+                }
+            }
+            Fallback::ReadNm => {
+                tokio::select! {
+                    reading = read_nm() => match reading {
+                        Ok(reading) => {
+                            if matches!(nm_failing.record(true), retry::Report::Recovered) {
+                                tracing::info!("networkd: NetworkManager answers again");
+                            }
+                            return reading;
+                        }
+                        Err(e) => {
+                            let next = Fallback::after_failed_read(&e, Instant::now());
+                            say_failed_read(&e, next, &mut nm_failing);
+                            next
+                        }
+                    },
+                    sign = next_sign(&mut items, &owner_rule) => {
+                        state.on_sign(sign, Instant::now(), grace)
+                    }
+                }
+            }
+        };
+        if next == Fallback::Running {
+            // networkd is back: `NetworkManager` is not read until it stops
+            // again, and a failure then is a new one, said again.
+            nm_failing = retry::FailureLatch::new();
+        }
+        say_fallback_step(state, next, grace);
+        state = next;
+    }
+}
+
+/// Say a read of `NetworkManager` by [`fallback_reading`] that failed with
+/// `e`, which leaves the watch at `next`. A `NetworkManager` that is not
+/// running is said by the step ([`say_fallback_step`]). One that is running
+/// and failed to answer ([`Fallback::NmFailed`]) is read again every
+/// [`NETWORKD_RECHECK`]: the first failure is a `warn!`, the ones after it
+/// `debug!` until it answers (`info!`) or networkd is back (#1713 review;
+/// until then every failure was a `debug!`, so a `NetworkManager` that never
+/// answered was read every 10 s with nothing said).
+fn say_failed_read(e: &hytte_bus::BusError, next: Fallback, latch: &mut retry::FailureLatch) {
+    if !matches!(next, Fallback::NmFailed { .. }) {
+        tracing::debug!(error = %e, "networkd: NetworkManager is not running");
+        return;
+    }
+    if matches!(latch.record(false), retry::Report::Opened) {
+        tracing::warn!(
+            error = %e,
+            every = ?NETWORKD_RECHECK,
+            "networkd: systemd-networkd has stopped and NetworkManager is running but failed to \
+             answer; keeping networkd's last links, marked as unanswered, and reading \
+             NetworkManager again on a timer; this line does not repeat until it answers or \
+             systemd-networkd is back"
+        );
+    } else {
+        tracing::debug!(error = %e, "networkd: NetworkManager still failed to answer");
+    }
+}
+
+/// Where [`fallback_reading`] stands: what it knows of networkd's name and of
+/// `NetworkManager`, and so what it waits for next.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Fallback {
+    /// Ask the bus whether networkd's name has an owner: at the start, and
+    /// after a hole in the subscription.
+    Ask,
+    /// The bus did not answer that: ask again after [`NETWORKD_RECHECK`], or
+    /// on the next sign.
+    Unsure,
+    /// networkd has its name: wait for it to lose it.
+    Running,
+    /// networkd has no owner: wait for it to come back until `until`, the end
+    /// of the grace period, and read `NetworkManager` then.
+    Stopped { until: tokio::time::Instant },
+    /// networkd has stayed away for the grace period: read `NetworkManager`.
+    ReadNm,
+    /// `NetworkManager` is not running either: wait for one of the two to
+    /// take its name.
+    NmAbsent,
+    /// `NetworkManager` is running and failed to answer: read it again at
+    /// `until`, or on the next sign.
+    NmFailed { until: tokio::time::Instant },
+}
+
+impl Fallback {
+    /// Where the bus's answer to "does networkd's name have an owner?" leaves
+    /// the watch, asked at `now`: a networkd without one starts the grace
+    /// period there.
+    fn after_asking(
+        answer: &Result<bool, hytte_bus::BusError>,
+        now: tokio::time::Instant,
+        grace: Duration,
+    ) -> Self {
+        match answer {
+            Ok(true) => Self::Running,
+            Ok(false) => Self::Stopped { until: now + grace },
+            Err(_) => Self::Unsure,
+        }
+    }
+
+    /// Where a read of `NetworkManager` that failed at `now` leaves the
+    /// watch: the bus's no-owner answer is `NetworkManager` not running,
+    /// since the read starts nothing; anything else is a `NetworkManager`
+    /// that may answer the next read.
+    fn after_failed_read(e: &hytte_bus::BusError, now: tokio::time::Instant) -> Self {
+        if e.is_no_owner() {
+            Self::NmAbsent
+        } else {
+            Self::NmFailed {
+                until: now + NETWORKD_RECHECK,
+            }
+        }
+    }
+
+    /// Where `sign`, taken off the subscription at `now`, leaves the watch.
+    fn on_sign(self, sign: OwnerSign, now: tokio::time::Instant, grace: Duration) -> Self {
+        match (self, sign) {
+            // What was known may be stale: ask again, as at the start.
+            (_, OwnerSign::Hole) | (Self::Ask | Self::Unsure, _) => Self::Ask,
+            (Self::Running, OwnerSign::NetworkdLost) => Self::Stopped { until: now + grace },
+            // networkd is back, whether within the grace period or after it:
+            // it is the source, and its loop publishes it again.
+            (_, OwnerSign::NetworkdOwned) => Self::Running,
+            // `NetworkManager` has started since it was found not running,
+            // or failed to answer: read it.
+            (Self::NmAbsent | Self::NmFailed { .. }, OwnerSign::NmOwned) => Self::ReadNm,
+            // Nothing that changes the step: `NetworkManager` starting while
+            // networkd runs, while its grace period runs (it is read at the
+            // end of it) or while it is being read (it is read again), and
+            // networkd losing a name it has lost already.
+            (state, OwnerSign::NetworkdLost | OwnerSign::NmOwned) => state,
+        }
+    }
+}
+
+/// Say one step of [`fallback_reading`] that is worth saying.
+fn say_fallback_step(from: Fallback, to: Fallback, grace: Duration) {
+    match (from, to) {
+        (Fallback::Running | Fallback::Ask, Fallback::Stopped { .. }) => tracing::info!(
+            ?grace,
+            "networkd: systemd-networkd has no bus name; reading NetworkManager in place of it \
+             unless it is back within the grace period"
+        ),
+        (Fallback::Stopped { .. }, Fallback::Running) => tracing::info!(
+            "networkd: systemd-networkd is back within the grace period; keeping it as the link \
+             source"
+        ),
+        (Fallback::ReadNm | Fallback::NmAbsent | Fallback::NmFailed { .. }, Fallback::Running) => {
+            tracing::info!("networkd: systemd-networkd is back; keeping it as the link source");
+        }
+        (Fallback::ReadNm, Fallback::NmAbsent) => tracing::info!(
+            "networkd: systemd-networkd has stopped and NetworkManager is not running; keeping \
+             networkd's last links, marked as unanswered, until one of them starts"
+        ),
+        (from, to) if from != to => tracing::debug!(?from, ?to, "networkd: stop watch"),
+        _ => {}
+    }
+}
+
+/// One sign [`fallback_reading`] takes off its `NameOwnerChanged`
+/// subscription ([`next_owner_sign`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum OwnerSign {
+    /// `org.freedesktop.network1` has a new owner.
+    NetworkdOwned,
+    /// `org.freedesktop.network1` lost its owner.
+    NetworkdLost,
+    /// `org.freedesktop.NetworkManager` has a new owner.
+    NmOwned,
+    /// A marker (`Resubscribed`, `Lagged`): an owner change may have gone
+    /// missing.
+    Hole,
+}
+
+/// What one `NameOwnerChanged` body says to [`fallback_reading`]. `None` for
+/// any other name, for `NetworkManager` losing its owner, and for a body
+/// that does not parse.
+fn owner_sign(body: &zbus::Message) -> Option<OwnerSign> {
+    let (name, _old, new) = body.body().deserialize::<(String, String, String)>().ok()?;
+    if name == NETWORKD_NAME {
+        Some(if new.is_empty() {
+            OwnerSign::NetworkdLost
+        } else {
+            OwnerSign::NetworkdOwned
+        })
+    } else if name == crate::wifi_backend::NM_BUS_NAME && !new.is_empty() {
+        Some(OwnerSign::NmOwned)
+    } else {
+        None
+    }
+}
+
+/// Resolve on the next [`OwnerSign`]. A stream that ends never resolves, so
+/// nothing spins on it.
+async fn next_owner_sign<S>(items: &mut S) -> OwnerSign
+where
+    S: Stream<Item = SignalItem> + Unpin,
+{
+    while let Some(item) = items.next().await {
+        match item {
+            SignalItem::Event(evt) => {
+                if let Some(sign) = owner_sign(&evt.body) {
+                    return sign;
+                }
+            }
+            SignalItem::Resubscribed | SignalItem::Lagged { .. } => return OwnerSign::Hole,
+        }
+    }
+    std::future::pending().await
+}
+
+/// [`next_owner_sign`], or the owner rule landing late, which is a
+/// [`OwnerSign::Hole`]: an owner change before it reached nobody
+/// ([`OwnerRule::or_landed`], #1713 review, LOW-3).
+async fn next_sign<H, S>(items: &mut S, rule: &OwnerRule<H>) -> OwnerSign
+where
+    H: Handshake,
+    S: Stream<Item = SignalItem> + Unpin,
+{
+    rule.or_landed(next_owner_sign(items))
+        .await
+        .unwrap_or(OwnerSign::Hole)
+}
+
+/// Ask the bus whether anyone owns networkd's name. The bus answers this
+/// itself, so unlike any call to `org.freedesktop.network1` it starts
+/// nothing.
+async fn networkd_has_owner() -> Result<bool, hytte_bus::BusError> {
+    call(BusKind::System, "org.freedesktop.DBus")
+        .at_path("/org/freedesktop/DBus")
+        .iface("org.freedesktop.DBus")
+        .method("NameHasOwner")
+        .args((NETWORKD_NAME.to_owned(),))
+        .send::<bool>()
+        .await
+}
+
+/// Switch the link source to `NetworkManager` with the reading that decided
+/// it (#1688). The caller has already dropped networkd's loop.
+///
+/// The source is retracted first. networkd has had no owner for the grace
+/// period, so its list is not answered ([`listen`] has usually said so
+/// already), and with the label at [`LinkSource::Unknown`] none of the three
+/// writes after it leaves one source's list under the other's name.
+fn fall_back(
+    links: Vec<Link>,
+    links_out: &Mutable<Vec<Link>>,
+    primary_out: &Mutable<Option<Link>>,
+    source_out: &Mutable<LinkSource>,
+) {
+    tracing::info!(
+        links = links.len(),
+        "networkd: systemd-networkd has stopped and NetworkManager answers; sourcing the link \
+         list from NetworkManager until systemd-networkd manages a link again"
+    );
+    source_out.set_neq(LinkSource::Unknown);
+    crate::networkd_nm::publish(links, links_out, primary_out, source_out);
 }
 
 async fn listen(
@@ -1577,7 +2198,13 @@ async fn read_networkd_links() -> Result<Vec<NetworkdLink>> {
 /// whether networkd is gone. `hytte-bus`'s own deadline is
 /// [`hytte_bus::BusError::Timeout`], which this does not match: a link whose
 /// call ran out of time is still read as before.
-fn ends_the_read(e: &hytte_bus::BusError) -> bool {
+///
+/// `NetworkManager`'s reader follows the same rule for each device's reads
+/// after `GetDevices` (`networkd_nm::read_nm_links`, #1713 review, LOW-1):
+/// before it did, a `NetworkManager` that left mid-read was read as one with
+/// no links, which the switch from a stopped networkd published as its
+/// answer.
+pub(crate) fn ends_the_read(e: &hytte_bus::BusError) -> bool {
     e.is_no_owner()
         || matches!(
             e,
@@ -2512,17 +3139,43 @@ mod tests {
             .context("ListLinks")
     }
 
-    /// A subscription whose handshake is not ready until polled twice, so a
-    /// wait that is created but not awaited to the end is caught. It logs
-    /// into the same record as the reads.
-    struct Recording<'a>(&'a std::cell::RefCell<Vec<String>>);
+    /// When a test subscription's match rule is installed (#1713 review,
+    /// LOW-3), under paused time.
+    #[derive(Clone, Copy, Debug)]
+    enum RuleIn {
+        /// At once: ready on the second poll.
+        Now,
+        /// This many seconds after the start.
+        At(u64),
+        /// Never: a bus that refuses it.
+        Never,
+    }
+
+    /// A subscription whose handshake is ready when its [`RuleIn`] says,
+    /// counted from the instant given; with [`RuleIn::Now`] not until polled
+    /// twice, so a wait that is created but not awaited to the end is
+    /// caught. It logs into the same record as the reads.
+    struct Recording<'a>(
+        &'a std::cell::RefCell<Vec<String>>,
+        RuleIn,
+        tokio::time::Instant,
+    );
 
     impl Handshake for Recording<'_> {
         fn subscribed(&self) -> impl Future<Output = ()> {
-            let log = self.0;
+            let Self(log, rule, started) = *self;
             async move {
-                tokio::task::yield_now().await;
-                log.borrow_mut().push("rule installed".to_owned());
+                match rule {
+                    RuleIn::Now => {
+                        tokio::task::yield_now().await;
+                        log.borrow_mut().push("rule installed".to_owned());
+                    }
+                    RuleIn::At(secs) => {
+                        tokio::time::sleep_until(started + Duration::from_secs(secs)).await;
+                        log.borrow_mut().push(format!("rule installed @{secs}s"));
+                    }
+                    RuleIn::Never => std::future::pending().await,
+                }
             }
         }
     }
@@ -2549,6 +3202,19 @@ mod tests {
         reads: Vec<Result<Vec<NetworkdLink>>>,
         budget: Duration,
     ) -> (Option<Vec<String>>, Vec<String>) {
+        drive_takeover_ruled(RuleIn::Now, from, items, reads, budget).await
+    }
+
+    /// [`drive_takeover_over`] on a bus that installs the watch's rule when
+    /// `rule` says (#1713 review, LOW-3).
+    async fn drive_takeover_ruled(
+        rule: RuleIn,
+        from: LinkBackend,
+        items: impl Stream<Item = SignalItem>,
+        reads: Vec<Result<Vec<NetworkdLink>>>,
+        budget: Duration,
+    ) -> (Option<Vec<String>>, Vec<String>) {
+        let started = tokio::time::Instant::now();
         let log = std::cell::RefCell::new(Vec::new());
         let reads = std::cell::RefCell::new(std::collections::VecDeque::from(reads));
         let items = items
@@ -2572,7 +3238,7 @@ mod tests {
                 from,
                 || {
                     log.borrow_mut().push("subscribe".to_owned());
-                    (Recording(&log), Box::pin(items))
+                    (Recording(&log, rule, started), Box::pin(items))
                 },
                 || {
                     log.borrow_mut().push("read".to_owned());
@@ -2605,6 +3271,50 @@ mod tests {
         .await;
         assert_eq!(taken, Some(vec!["eth0".to_owned()]));
         assert_eq!(log, ["subscribe", "rule installed", "read"]);
+    }
+
+    /// On a bus that never installs the watch's rule, networkd is read at
+    /// the deadline ([`NETWORKD_RECHECK`]) without it, and a networkd
+    /// running by then is taken over (#1713 review, LOW-3).
+    ///
+    /// **Falsification:** wait for the rule with no deadline and networkd
+    /// is never read.
+    #[tokio::test(start_paused = true)]
+    async fn a_takeover_watch_whose_rule_never_lands_reads_at_the_deadline() {
+        let started = tokio::time::Instant::now();
+        let (taken, log) = drive_takeover_ruled(
+            RuleIn::Never,
+            LinkBackend::NetworkManager,
+            futures_util::stream::empty(),
+            vec![Ok(vec![managed("eth0")])],
+            NETWORKD_RECHECK * 3,
+        )
+        .await;
+        assert_eq!(taken, Some(vec!["eth0".to_owned()]), "{log:?}");
+        assert_eq!(started.elapsed(), NETWORKD_RECHECK);
+        assert_eq!(log, ["subscribe", "read"]);
+    }
+
+    /// A rule that lands after the deadline reads networkd again: a
+    /// networkd that started before the rule announced itself to nobody
+    /// (#1713 review, LOW-3).
+    ///
+    /// **Falsification:** ignore the rule landing and the second read never
+    /// comes.
+    #[tokio::test(start_paused = true)]
+    async fn a_takeover_watchs_rule_that_lands_late_reads_networkd_again() {
+        let started = tokio::time::Instant::now();
+        let (taken, log) = drive_takeover_ruled(
+            RuleIn::At(25),
+            LinkBackend::NetworkManager,
+            futures_util::stream::empty(),
+            vec![not_running(), Ok(vec![managed("eth0")])],
+            NETWORKD_RECHECK * 6,
+        )
+        .await;
+        assert_eq!(taken, Some(vec!["eth0".to_owned()]), "{log:?}");
+        assert_eq!(started.elapsed(), Duration::from_secs(25));
+        assert_eq!(log, ["subscribe", "read", "rule installed @25s", "read"]);
     }
 
     /// networkd is read again when its name gains an owner, and on nothing
@@ -3112,6 +3822,622 @@ mod tests {
                 want,
                 "networkd answered: {networkd_answered}, NetworkManager probe: {nm:?}"
             );
+        }
+    }
+
+    // --- a networkd that stops mid-session (#1688) ---
+
+    const NM_NAME: &str = crate::wifi_backend::NM_BUS_NAME;
+
+    /// What the scripted `NetworkManager` read answers, after `took` (paused
+    /// time): the names of its links, or an error.
+    type NmRead = (Duration, Result<Vec<String>, hytte_bus::BusError>);
+
+    fn nm_links() -> NmRead {
+        (Duration::ZERO, Ok(vec!["nm0".to_owned()]))
+    }
+
+    fn nm_not_running() -> NmRead {
+        (
+            Duration::ZERO,
+            Err(refused("org.freedesktop.DBus.Error.NameHasNoOwner")),
+        )
+    }
+
+    fn timed_out() -> hytte_bus::BusError {
+        hytte_bus::BusError::Timeout {
+            reason: "call timeout".to_owned(),
+        }
+    }
+
+    /// Run [`fallback_reading`] with [`NETWORKD_STOP_GRACE`] over `items`,
+    /// each yielded so many seconds after the start (paused time), the
+    /// scripted answers to the owner question (`owner`) and the scripted
+    /// `NetworkManager` reads (`nm`). Records the subscription, each item
+    /// the watch takes off the stream (by the name it is about), and each
+    /// question and read with the second it was made at. Returns the reading
+    /// it ended with and when, or `None` if it did not end within `budget`,
+    /// and the record.
+    async fn drive_fallback(
+        items: Vec<(u64, SignalItem)>,
+        owner: Vec<Result<bool, hytte_bus::BusError>>,
+        nm: Vec<NmRead>,
+        budget: Duration,
+    ) -> (Option<(Vec<String>, Duration)>, Vec<String>) {
+        drive_fallback_ruled(RuleIn::Now, items, owner, nm, budget).await
+    }
+
+    /// [`drive_fallback`] on a bus that installs the watch's rule when
+    /// `rule` says (#1713 review, LOW-3).
+    async fn drive_fallback_ruled(
+        rule: RuleIn,
+        items: Vec<(u64, SignalItem)>,
+        owner: Vec<Result<bool, hytte_bus::BusError>>,
+        nm: Vec<NmRead>,
+        budget: Duration,
+    ) -> (Option<(Vec<String>, Duration)>, Vec<String>) {
+        let started = tokio::time::Instant::now();
+        let at = move || started.elapsed().as_secs();
+        let log = std::cell::RefCell::new(Vec::new());
+        let owner = std::cell::RefCell::new(std::collections::VecDeque::from(owner));
+        let nm = std::cell::RefCell::new(std::collections::VecDeque::from(nm));
+        let items = futures_util::stream::iter(items)
+            .then(move |(secs, item)| async move {
+                tokio::time::sleep_until(started + Duration::from_secs(secs)).await;
+                item
+            })
+            .chain(futures_util::stream::pending())
+            .inspect(|item| {
+                log.borrow_mut().push(match item {
+                    SignalItem::Event(evt) => {
+                        let (name, _, new) = evt
+                            .body
+                            .body()
+                            .deserialize::<(String, String, String)>()
+                            .expect("a NameOwnerChanged body");
+                        format!("{name} {}", if new.is_empty() { "lost" } else { "owned" })
+                    }
+                    SignalItem::Resubscribed | SignalItem::Lagged { .. } => "marker".to_owned(),
+                });
+            });
+        let ended = tokio::time::timeout(
+            budget,
+            fallback_reading(
+                || {
+                    log.borrow_mut().push("subscribe".to_owned());
+                    (Recording(&log, rule, started), Box::pin(items))
+                },
+                || {
+                    log.borrow_mut().push(format!("has owner @{}s", at()));
+                    let answer = owner.borrow_mut().pop_front().expect("a scripted answer");
+                    async move { answer }
+                },
+                || {
+                    log.borrow_mut().push(format!("read nm @{}s", at()));
+                    let (took, reading) = nm.borrow_mut().pop_front().expect("a scripted read");
+                    async move {
+                        tokio::time::sleep(took).await;
+                        reading
+                    }
+                },
+                NETWORKD_STOP_GRACE,
+            ),
+        )
+        .await
+        .ok()
+        .map(|links| (links, started.elapsed()));
+        (ended, log.into_inner())
+    }
+
+    const LOST: (&str, &str, &str) = (NETWORKD_NAME, ":1.4", "");
+    const BACK: (&str, &str, &str) = (NETWORKD_NAME, "", ":1.9");
+
+    fn sign(at: u64, (name, old, new): (&str, &str, &str)) -> (u64, SignalItem) {
+        (at, noc_item(name, old, new))
+    }
+
+    /// networkd losing its name is not acted on at once: `NetworkManager` is
+    /// read [`NETWORKD_STOP_GRACE`] later, and that reading is what the watch
+    /// ends with.
+    ///
+    /// **Falsification:** read `NetworkManager` as soon as networkd loses its
+    /// name (no grace) and the read is at 30 s.
+    #[tokio::test(start_paused = true)]
+    async fn a_networkd_that_stops_is_replaced_after_the_grace_period() {
+        let (ended, log) = drive_fallback(
+            vec![sign(30, LOST)],
+            vec![Ok(true)],
+            vec![nm_links()],
+            NETWORKD_STOP_GRACE * 20,
+        )
+        .await;
+        assert_eq!(
+            ended,
+            Some((vec!["nm0".to_owned()], Duration::from_secs(40)))
+        );
+        assert_eq!(
+            log,
+            [
+                "subscribe",
+                "rule installed",
+                "has owner @0s",
+                "org.freedesktop.network1 lost",
+                "read nm @40s",
+            ]
+        );
+    }
+
+    /// A networkd that takes its name back within the grace period is a
+    /// restart, not a stop: `NetworkManager` is not read. A later loss starts
+    /// a grace period of its own. An owner that hands the name straight to a
+    /// new one (old and new both set) never left it.
+    ///
+    /// **Falsification:** let networkd's owner not end the grace period (keep
+    /// `Stopped` on `NetworkdOwned`) and `NetworkManager` is read at 40 s;
+    /// drop the grace and it is read at 30 s; read a handover as a loss and
+    /// the second case reads it.
+    #[tokio::test(start_paused = true)]
+    async fn a_networkd_back_within_the_grace_period_is_kept() {
+        let (ended, log) = drive_fallback(
+            vec![sign(30, LOST), sign(31, BACK), sign(100, LOST)],
+            vec![Ok(true)],
+            vec![nm_links()],
+            NETWORKD_STOP_GRACE * 20,
+        )
+        .await;
+        assert_eq!(
+            ended,
+            Some((vec!["nm0".to_owned()], Duration::from_secs(110)))
+        );
+        assert_eq!(
+            log,
+            [
+                "subscribe",
+                "rule installed",
+                "has owner @0s",
+                "org.freedesktop.network1 lost",
+                "org.freedesktop.network1 owned",
+                "org.freedesktop.network1 lost",
+                "read nm @110s",
+            ]
+        );
+
+        let (ended, log) = drive_fallback(
+            vec![sign(30, (NETWORKD_NAME, ":1.4", ":1.9"))],
+            vec![Ok(true)],
+            Vec::new(),
+            NETWORKD_STOP_GRACE * 20,
+        )
+        .await;
+        assert_eq!(ended, None, "a handover read NetworkManager: {log:?}");
+    }
+
+    /// A networkd that has no owner by the time the watch has its rule
+    /// (it stopped between the seed and the subscription) starts the grace
+    /// period at the answer.
+    ///
+    /// **Falsification:** wait for a loss whatever the answer (start in
+    /// `Running`) and the watch does not end.
+    #[tokio::test(start_paused = true)]
+    async fn a_networkd_gone_by_the_subscription_is_replaced_after_the_grace_period() {
+        let (ended, log) = drive_fallback(
+            Vec::new(),
+            vec![Ok(false)],
+            vec![nm_links()],
+            NETWORKD_STOP_GRACE * 20,
+        )
+        .await;
+        assert_eq!(ended, Some((vec!["nm0".to_owned()], NETWORKD_STOP_GRACE)));
+        assert_eq!(
+            log,
+            [
+                "subscribe",
+                "rule installed",
+                "has owner @0s",
+                "read nm @10s"
+            ]
+        );
+    }
+
+    /// With `NetworkManager` not running, networkd's links are kept and the
+    /// watch waits, with no timer, for one of the two to take its name: a
+    /// `NetworkManager` that starts is read at once (its grace period is
+    /// over), and a networkd that comes back is the source again, so a later
+    /// loss waits a grace period of its own.
+    ///
+    /// **Falsification:** ignore `NetworkManager` gaining its name and the
+    /// first case does not end; read "not running" as a failed read (read
+    /// again 10 s later) and it ends at 50 s; ignore networkd coming back
+    /// while `NetworkManager` is absent and the second case does not end.
+    #[tokio::test(start_paused = true)]
+    async fn with_networkmanager_not_running_the_watch_waits_for_either() {
+        let (ended, log) = drive_fallback(
+            vec![sign(30, LOST), sign(100, (NM_NAME, "", ":1.20"))],
+            vec![Ok(true)],
+            vec![nm_not_running(), nm_links()],
+            NETWORKD_STOP_GRACE * 20,
+        )
+        .await;
+        assert_eq!(
+            ended,
+            Some((vec!["nm0".to_owned()], Duration::from_secs(100)))
+        );
+        assert_eq!(
+            log,
+            [
+                "subscribe",
+                "rule installed",
+                "has owner @0s",
+                "org.freedesktop.network1 lost",
+                "read nm @40s",
+                "org.freedesktop.NetworkManager owned",
+                "read nm @100s",
+            ]
+        );
+
+        let (ended, log) = drive_fallback(
+            vec![sign(30, LOST), sign(60, BACK), sign(200, LOST)],
+            vec![Ok(true)],
+            vec![nm_not_running(), nm_links()],
+            NETWORKD_STOP_GRACE * 30,
+        )
+        .await;
+        assert_eq!(
+            ended,
+            Some((vec!["nm0".to_owned()], Duration::from_secs(210)))
+        );
+        assert_eq!(
+            log,
+            [
+                "subscribe",
+                "rule installed",
+                "has owner @0s",
+                "org.freedesktop.network1 lost",
+                "read nm @40s",
+                "org.freedesktop.network1 owned",
+                "org.freedesktop.network1 lost",
+                "read nm @210s",
+            ]
+        );
+    }
+
+    /// A `NetworkManager` that is running and fails to answer is read again
+    /// [`NETWORKD_RECHECK`] later, every time.
+    ///
+    /// **Falsification:** wait for a sign after every failed read (as for
+    /// "not running") and the watch does not end.
+    #[tokio::test(start_paused = true)]
+    async fn a_networkmanager_that_fails_to_answer_is_read_again() {
+        let failed = || (Duration::ZERO, Err(timed_out()));
+        let (ended, log) = drive_fallback(
+            vec![sign(30, LOST)],
+            vec![Ok(true)],
+            vec![failed(), failed(), nm_links()],
+            NETWORKD_STOP_GRACE * 20,
+        )
+        .await;
+        assert_eq!(
+            ended,
+            Some((vec!["nm0".to_owned()], Duration::from_secs(60)))
+        );
+        assert_eq!(
+            log.iter()
+                .filter(|l| l.starts_with("read nm"))
+                .collect::<Vec<_>>(),
+            ["read nm @40s", "read nm @50s", "read nm @60s"]
+        );
+    }
+
+    /// A running `NetworkManager` that keeps failing to answer is said once
+    /// at `warn!`, not every 10 s, and its answer once at `info!`; networkd
+    /// coming back in between ends the story, so a failure after its next
+    /// stop is said again (#1713 review).
+    ///
+    /// **Falsification:** warn on every failed read and three warnings are
+    /// recorded; keep the latch across networkd's return and one is.
+    #[tokio::test(start_paused = true)]
+    async fn a_networkmanager_that_keeps_failing_is_said_once_per_stop() {
+        let failed = || (Duration::ZERO, Err(timed_out()));
+        let (captured, _guard) = hytte_config::test_support::capture();
+        let (ended, log) = drive_fallback(
+            vec![sign(30, LOST), sign(45, BACK), sign(100, LOST)],
+            vec![Ok(true)],
+            vec![failed(), failed(), failed(), nm_links()],
+            NETWORKD_STOP_GRACE * 20,
+        )
+        .await;
+        assert_eq!(
+            ended,
+            Some((vec!["nm0".to_owned()], Duration::from_secs(130))),
+            "{log:?}"
+        );
+        let warnings = captured.warnings();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(
+            warnings.iter().all(|w| w.contains("failed to answer")),
+            "{warnings:?}"
+        );
+        let infos = captured.messages_at(tracing::Level::INFO);
+        assert_eq!(
+            infos
+                .iter()
+                .filter(|m| m.contains("NetworkManager answers again"))
+                .count(),
+            1,
+            "{infos:?}"
+        );
+    }
+
+    /// A marker is a hole an owner change may have fallen into: the watch
+    /// asks the bus again. A networkd without an owner then starts a grace
+    /// period from that answer; one with an owner is waited on as before. A
+    /// bus that cannot say is asked again [`NETWORKD_RECHECK`] later.
+    ///
+    /// **Falsification:** ignore markers and the first case does not end;
+    /// never ask again after an unanswered question and the last case asks
+    /// once.
+    #[tokio::test(start_paused = true)]
+    async fn a_hole_asks_the_bus_again() {
+        let (ended, log) = drive_fallback(
+            vec![(20, SignalItem::Resubscribed)],
+            vec![Ok(true), Ok(false)],
+            vec![nm_links()],
+            NETWORKD_STOP_GRACE * 20,
+        )
+        .await;
+        assert_eq!(
+            ended,
+            Some((vec!["nm0".to_owned()], Duration::from_secs(30)))
+        );
+        assert_eq!(
+            log,
+            [
+                "subscribe",
+                "rule installed",
+                "has owner @0s",
+                "marker",
+                "has owner @20s",
+                "read nm @30s",
+            ]
+        );
+
+        let (ended, log) = drive_fallback(
+            vec![(20, SignalItem::Lagged { skipped: 3 })],
+            vec![Ok(true), Ok(true)],
+            Vec::new(),
+            NETWORKD_STOP_GRACE * 20,
+        )
+        .await;
+        assert_eq!(ended, None, "{log:?}");
+        assert_eq!(
+            log,
+            [
+                "subscribe",
+                "rule installed",
+                "has owner @0s",
+                "marker",
+                "has owner @20s",
+            ]
+        );
+
+        let (ended, log) = drive_fallback(
+            Vec::new(),
+            vec![Err(timed_out()), Ok(true)],
+            Vec::new(),
+            NETWORKD_STOP_GRACE * 20,
+        )
+        .await;
+        assert_eq!(ended, None, "{log:?}");
+        assert_eq!(
+            log,
+            [
+                "subscribe",
+                "rule installed",
+                "has owner @0s",
+                "has owner @10s"
+            ]
+        );
+    }
+
+    /// A networkd that takes its name back while `NetworkManager` is being
+    /// read is kept: the read is dropped, not published.
+    ///
+    /// **Falsification:** await the read without the subscription beside it
+    /// and the watch ends at 45 s with `NetworkManager`'s links.
+    #[tokio::test(start_paused = true)]
+    async fn a_networkd_back_during_the_networkmanager_read_is_kept() {
+        let (ended, log) = drive_fallback(
+            vec![sign(30, LOST), sign(41, BACK)],
+            vec![Ok(true)],
+            vec![(Duration::from_secs(5), Ok(vec!["nm0".to_owned()]))],
+            NETWORKD_STOP_GRACE * 20,
+        )
+        .await;
+        assert_eq!(ended, None, "{log:?}");
+        assert_eq!(
+            log,
+            [
+                "subscribe",
+                "rule installed",
+                "has owner @0s",
+                "org.freedesktop.network1 lost",
+                "read nm @40s",
+                "org.freedesktop.network1 owned",
+            ]
+        );
+    }
+
+    /// On a bus that never installs the watch's rule, the first question
+    /// goes out at the deadline ([`NETWORKD_RECHECK`]) without it, and
+    /// while networkd runs its owner is asked again every
+    /// [`NETWORKD_RECHECK`], since its loss cannot reach the watch: the
+    /// answer that finds it gone starts the grace period, and
+    /// `NetworkManager` is read at its end (#1713 review, LOW-3).
+    ///
+    /// **Falsification:** wait for the rule with no deadline and nothing is
+    /// asked (`["subscribe"]`); drop the timer from the `Running` wait and
+    /// the record stops at the first question.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_watch_whose_rule_never_lands_asks_on_a_timer() {
+        let (ended, log) = drive_fallback_ruled(
+            RuleIn::Never,
+            Vec::new(),
+            vec![Ok(true), Ok(true), Ok(false)],
+            vec![nm_links()],
+            NETWORKD_STOP_GRACE * 20,
+        )
+        .await;
+        assert_eq!(
+            ended,
+            Some((vec!["nm0".to_owned()], Duration::from_secs(40))),
+            "{log:?}"
+        );
+        assert_eq!(
+            log,
+            [
+                "subscribe",
+                "has owner @10s",
+                "has owner @20s",
+                "has owner @30s",
+                "read nm @40s",
+            ]
+        );
+    }
+
+    /// A rule that lands after the deadline is a hole: an owner change
+    /// before it reached nobody, so the watch asks again at once rather than
+    /// at its next timer, and waits for signs from then on (#1713 review,
+    /// LOW-3).
+    ///
+    /// **Falsification:** ignore the rule landing (`OwnerRule::or_landed`
+    /// waiting for `next` alone) and the second question is the timer's, at
+    /// 20 s, and `NetworkManager` is read at 30 s.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_watchs_rule_that_lands_late_is_a_hole() {
+        let (ended, log) = drive_fallback_ruled(
+            RuleIn::At(15),
+            Vec::new(),
+            vec![Ok(true), Ok(false)],
+            vec![nm_links()],
+            NETWORKD_STOP_GRACE * 20,
+        )
+        .await;
+        assert_eq!(
+            ended,
+            Some((vec!["nm0".to_owned()], Duration::from_secs(25))),
+            "{log:?}"
+        );
+        assert_eq!(
+            log,
+            [
+                "subscribe",
+                "has owner @10s",
+                "rule installed @15s",
+                "has owner @15s",
+                "read nm @25s",
+            ]
+        );
+    }
+
+    /// The stop watch's steps, as a table: what each sign and answer moves
+    /// each step to.
+    ///
+    /// **Falsification:** each arm of `Fallback::on_sign`,
+    /// `Fallback::after_asking` and `Fallback::after_failed_read` changed
+    /// fails its row here.
+    #[test]
+    fn the_fallback_rule() {
+        use OwnerSign::{Hole, NetworkdLost, NetworkdOwned, NmOwned};
+
+        let now = tokio::time::Instant::now();
+        let grace = NETWORKD_STOP_GRACE;
+        let stopped = Fallback::Stopped { until: now + grace };
+        let failed = Fallback::NmFailed {
+            until: now + NETWORKD_RECHECK,
+        };
+        let later = now + Duration::from_secs(3);
+
+        assert_eq!(
+            Fallback::after_asking(&Ok(true), now, grace),
+            Fallback::Running
+        );
+        assert_eq!(Fallback::after_asking(&Ok(false), now, grace), stopped);
+        assert_eq!(
+            Fallback::after_asking(&Err(timed_out()), now, grace),
+            Fallback::Unsure
+        );
+        assert_eq!(
+            Fallback::after_failed_read(&refused("org.freedesktop.DBus.Error.NameHasNoOwner"), now),
+            Fallback::NmAbsent
+        );
+        assert_eq!(
+            Fallback::after_failed_read(&refused("org.freedesktop.DBus.Error.ServiceUnknown"), now),
+            Fallback::NmAbsent
+        );
+        assert_eq!(Fallback::after_failed_read(&timed_out(), now), failed);
+        assert_eq!(
+            Fallback::after_failed_read(&refused("org.freedesktop.DBus.Error.AccessDenied"), now),
+            failed
+        );
+
+        for (from, sign, to) in [
+            (
+                Fallback::Running,
+                NetworkdLost,
+                Fallback::Stopped {
+                    until: later + grace,
+                },
+            ),
+            (Fallback::Running, NetworkdOwned, Fallback::Running),
+            (Fallback::Running, NmOwned, Fallback::Running),
+            (Fallback::Running, Hole, Fallback::Ask),
+            (stopped, NetworkdOwned, Fallback::Running),
+            (stopped, NetworkdLost, stopped),
+            (stopped, NmOwned, stopped),
+            (stopped, Hole, Fallback::Ask),
+            (Fallback::ReadNm, NetworkdOwned, Fallback::Running),
+            (Fallback::ReadNm, NmOwned, Fallback::ReadNm),
+            (Fallback::ReadNm, NetworkdLost, Fallback::ReadNm),
+            (Fallback::ReadNm, Hole, Fallback::Ask),
+            (Fallback::NmAbsent, NmOwned, Fallback::ReadNm),
+            (Fallback::NmAbsent, NetworkdOwned, Fallback::Running),
+            (Fallback::NmAbsent, NetworkdLost, Fallback::NmAbsent),
+            (Fallback::NmAbsent, Hole, Fallback::Ask),
+            (failed, NmOwned, Fallback::ReadNm),
+            (failed, NetworkdOwned, Fallback::Running),
+            (failed, NetworkdLost, failed),
+            (failed, Hole, Fallback::Ask),
+            (Fallback::Unsure, NetworkdOwned, Fallback::Ask),
+            (Fallback::Unsure, NetworkdLost, Fallback::Ask),
+        ] {
+            assert_eq!(from.on_sign(sign, later, grace), to, "{from:?} + {sign:?}");
+        }
+    }
+
+    /// Which `NameOwnerChanged` bodies are signs, and of what: networkd
+    /// gaining or losing its name, `NetworkManager` gaining its own, and
+    /// nothing else.
+    ///
+    /// **Falsification:** read `NetworkManager` losing its name as a sign
+    /// and its row fails; match the name by prefix and the look-alike does.
+    #[test]
+    fn which_owner_changes_are_signs() {
+        for ((name, old, new), want) in [
+            (LOST, Some(OwnerSign::NetworkdLost)),
+            (BACK, Some(OwnerSign::NetworkdOwned)),
+            (
+                (NETWORKD_NAME, ":1.4", ":1.9"),
+                Some(OwnerSign::NetworkdOwned),
+            ),
+            ((NM_NAME, "", ":1.20"), Some(OwnerSign::NmOwned)),
+            ((NM_NAME, ":1.20", ""), None),
+            (("org.freedesktop.network1.Extra", "", ":1.5"), None),
+            (("org.bluez", "", ":1.3"), None),
+        ] {
+            let SignalItem::Event(evt) = noc_item(name, old, new) else {
+                unreachable!("noc_item builds an event");
+            };
+            assert_eq!(owner_sign(&evt.body), want, "{name} {old:?} → {new:?}");
         }
     }
 }

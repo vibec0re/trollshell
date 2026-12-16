@@ -103,12 +103,25 @@ fn prop_object_path(props: &HashMap<String, OwnedVariant>, key: &str) -> Option<
 }
 
 // ── NM D-Bus calls ────────────────────────────────────────────────────────────
+//
+// Every call is sent `no_auto_start()`, as networkd's are (#1652), so no
+// read of the shell's own starts a `NetworkManager` that is not running: the
+// watcher's 5 s poll, and since #1688 the read `crate::networkd` makes when
+// systemd-networkd stops mid-session to decide whether `NetworkManager` can
+// take its place (`read_links`). With the flag the bus answers a call to the
+// name with no owner `NameHasNoOwner` (`BusError::is_no_owner`), which is
+// how that read tells `NetworkManager` is not running. `NetworkManager`
+// 1.58.1 installs no activation file for its own name (only
+// `org.freedesktop.nm_dispatcher` and `org.freedesktop.nm_priv_helper`), so
+// on such a host the flag changes no answer but that error's name; it is
+// there for one that does.
 
 async fn get_devices() -> Result<Vec<OwnedObjectPath>, hytte_bus::BusError> {
     hytte_bus::call(BusKind::System, NM_NAME)
         .at_path(NM_PATH)
         .iface(NM_IFACE)
         .method("GetDevices")
+        .no_auto_start()
         .args(())
         .send::<Vec<OwnedObjectPath>>()
         .await
@@ -122,6 +135,7 @@ async fn get_all(
         .at_path(path.to_string())
         .iface(PROPS_IFACE)
         .method("GetAll")
+        .no_auto_start()
         .args((iface.to_string(),))
         .send::<HashMap<String, OwnedVariant>>()
         .await
@@ -148,15 +162,25 @@ fn parse_address_data(entries: &[HashMap<String, OwnedVariant>], out: &mut Vec<L
 }
 
 /// Read an `IP4Config`/`IP6Config` object and return its addresses + gateway.
-async fn read_ip_config(path: &str, iface: &str) -> (Vec<LinkAddress>, Option<IpAddr>) {
+///
+/// # Errors
+///
+/// An answer that ends the whole read ([`crate::networkd::ends_the_read`]:
+/// `NetworkManager` left mid-read). Any other failure costs the link its
+/// addresses and gateway only.
+async fn read_ip_config(
+    path: &str,
+    iface: &str,
+) -> Result<(Vec<LinkAddress>, Option<IpAddr>), hytte_bus::BusError> {
     if path.is_empty() || path == "/" {
-        return (Vec::new(), None);
+        return Ok((Vec::new(), None));
     }
     let props = match get_all(path, iface).await {
         Ok(p) => p,
+        Err(e) if crate::networkd::ends_the_read(&e) => return Err(e),
         Err(e) => {
             tracing::debug!(path, error = %e, "networkd_nm: IP config GetAll failed");
-            return (Vec::new(), None);
+            return Ok((Vec::new(), None));
         }
     };
 
@@ -169,24 +193,37 @@ async fn read_ip_config(path: &str, iface: &str) -> (Vec<LinkAddress>, Option<Ip
         .filter(|g| !g.is_empty())
         .and_then(|g| parse_ip(&g));
 
-    (addresses, gateway)
+    Ok((addresses, gateway))
 }
 
 // ── Per-device → Link ──────────────────────────────────────────────────────────
 
 /// Build a [`Link`] from a single NM device's properties, reading its IP
-/// configs for addresses/gateways. Returns `None` if the device has no usable
-/// interface name (e.g. an unnamed placeholder).
-async fn link_from_device(device_path: &str) -> Option<Link> {
+/// configs for addresses/gateways. `Ok(None)` if the device has no usable
+/// interface name (e.g. an unnamed placeholder), or its properties could not
+/// be read for a reason that says something about the device only (it went
+/// away between `GetDevices` and this read).
+///
+/// # Errors
+///
+/// An answer that ends the whole read ([`crate::networkd::ends_the_read`]):
+/// `NetworkManager` gave up its name after answering `GetDevices` (the bus's
+/// no-owner answer), or left with this call in flight (`NoReply`). That says
+/// nothing about this device, and a device left out for it would publish a
+/// list `NetworkManager` never answered (#1713 review, LOW-1).
+async fn link_from_device(device_path: &str) -> Result<Option<Link>, hytte_bus::BusError> {
     let props = match get_all(device_path, NM_DEVICE_IFACE).await {
         Ok(p) => p,
+        Err(e) if crate::networkd::ends_the_read(&e) => return Err(e),
         Err(e) => {
             tracing::debug!(path = device_path, error = %e, "networkd_nm: device GetAll failed");
-            return None;
+            return Ok(None);
         }
     };
 
-    let name = prop_string(&props, "Interface").filter(|n| !n.is_empty())?;
+    let Some(name) = prop_string(&props, "Interface").filter(|n| !n.is_empty()) else {
+        return Ok(None);
+    };
     let idx = property::<i32>(&props, "Ifindex").unwrap_or(0);
     let state = property::<u32>(&props, "State").unwrap_or(0);
     let operational = device_state_to_op(state);
@@ -194,8 +231,8 @@ async fn link_from_device(device_path: &str) -> Option<Link> {
     let ip4_path = prop_object_path(&props, "Ip4Config").unwrap_or_default();
     let ip6_path = prop_object_path(&props, "Ip6Config").unwrap_or_default();
 
-    let (mut addresses, gw4) = read_ip_config(&ip4_path, NM_IP4_IFACE).await;
-    let (v6_addrs, gw6) = read_ip_config(&ip6_path, NM_IP6_IFACE).await;
+    let (mut addresses, gw4) = read_ip_config(&ip4_path, NM_IP4_IFACE).await?;
+    let (v6_addrs, gw6) = read_ip_config(&ip6_path, NM_IP6_IFACE).await?;
     addresses.extend(v6_addrs);
 
     let gateway_v4 = match gw4 {
@@ -207,7 +244,7 @@ async fn link_from_device(device_path: &str) -> Option<Link> {
         _ => None,
     };
 
-    Some(Link {
+    Ok(Some(Link {
         idx,
         name,
         operational,
@@ -216,7 +253,7 @@ async fn link_from_device(device_path: &str) -> Option<Link> {
         gateway_v6,
         // routes intentionally left empty for the NM source — see module docs.
         routes: Vec::new(),
-    })
+    }))
 }
 
 /// One successful NM read: the links to publish, plus the device object paths
@@ -238,6 +275,17 @@ struct NmSnapshot {
 /// Propagates a failed `GetDevices` rather than collapsing it into an empty
 /// list: "NM answered with no devices" and "NM did not answer" are different
 /// facts, and only the first may be rendered as one (#608).
+///
+/// The same holds for a device's own reads once `GetDevices` has answered.
+/// `NetworkManager` leaving in the middle of the read (the bus's no-owner
+/// answer to a device or IP-config `GetAll`, or `NoReply` to one in flight)
+/// fails the whole read, the rule networkd's own reader follows
+/// ([`crate::networkd::ends_the_read`]). Until #1713's review each such
+/// device was left out instead, so a `NetworkManager` that left after
+/// answering `GetDevices` read as one with no links: an empty list labelled
+/// [`LinkSource::NetworkManager`] from the watcher, and the reading that
+/// replaced a stopped networkd's links with nothing. Any other failure of a
+/// device's reads still costs that device alone.
 async fn read_nm_links() -> Result<NmSnapshot, hytte_bus::BusError> {
     let devices = get_devices().await?;
 
@@ -245,7 +293,7 @@ async fn read_nm_links() -> Result<NmSnapshot, hytte_bus::BusError> {
     let mut paths = Vec::with_capacity(devices.len());
     for dev in devices {
         let path = dev.as_str().to_string();
-        if let Some(link) = link_from_device(&path).await {
+        if let Some(link) = link_from_device(&path).await? {
             links.push(link);
         }
         paths.push(path);
@@ -258,6 +306,20 @@ async fn read_nm_links() -> Result<NmSnapshot, hytte_bus::BusError> {
     })
 }
 
+/// Read `NetworkManager`'s links once, without publishing them: the reading
+/// `crate::networkd` decides on when systemd-networkd stops mid-session, and
+/// then publishes with [`publish`] in place of networkd's (#1688).
+///
+/// # Errors
+///
+/// A failed read, as [`read_nm_links`]: the bus's no-owner answer when
+/// `NetworkManager` is not running (since the read starts nothing) or left
+/// after answering `GetDevices`, and `NoReply` when it left with a device's
+/// read in flight.
+pub(crate) async fn read_links() -> Result<Vec<Link>, hytte_bus::BusError> {
+    read_nm_links().await.map(|snapshot| snapshot.links)
+}
+
 /// Recompute the primary link (highest operational priority) the same way the
 /// networkd path does.
 fn pick_primary(links: &[Link]) -> Option<Link> {
@@ -266,6 +328,23 @@ fn pick_primary(links: &[Link]) -> Option<Link> {
         .max_by_key(|l| l.operational.priority())
         .filter(|l| l.operational.priority() > 0)
         .cloned()
+}
+
+/// Publish one reading `NetworkManager` answered: the links, the primary link
+/// picked from them, and [`LinkSource::NetworkManager`], in that order and
+/// with nothing awaited in between. [`refresh`] and the switch from a
+/// networkd that stopped (`crate::networkd`, #1688) both publish through
+/// here.
+pub(crate) fn publish(
+    links: Vec<Link>,
+    links_out: &Mutable<Vec<Link>>,
+    primary_out: &Mutable<Option<Link>>,
+    source_out: &Mutable<LinkSource>,
+) {
+    let primary = pick_primary(&links);
+    links_out.set(links);
+    primary_out.set(primary);
+    source_out.set_neq(LinkSource::NetworkManager);
 }
 
 /// Snapshot all NM links and push them to the shared mutables, including whether
@@ -282,7 +361,9 @@ fn pick_primary(links: &[Link]) -> Option<Link> {
 /// establish whether NM exists (#607). `None` (rather than an empty device list)
 /// keeps the same distinction on the subscription side: a transient `GetDevices`
 /// failure must not be read as "every device vanished" and tear every live
-/// subscription down.
+/// subscription down. Since #1713's review a `NetworkManager` that leaves in the
+/// middle of the read fails it too ([`read_nm_links`]), so it takes this path
+/// rather than publishing the devices it had read so far, or none.
 async fn refresh(
     links_out: &Mutable<Vec<Link>>,
     primary_out: &Mutable<Option<Link>>,
@@ -290,16 +371,14 @@ async fn refresh(
 ) -> Option<Vec<String>> {
     match read_nm_links().await {
         Ok(snapshot) => {
-            let primary = pick_primary(&snapshot.links);
-            links_out.set(snapshot.links);
-            primary_out.set(primary);
-            source_out.set_neq(LinkSource::NetworkManager);
+            publish(snapshot.links, links_out, primary_out, source_out);
             Some(snapshot.devices)
         }
         Err(e) => {
             tracing::warn!(
                 error = %e,
-                "networkd_nm: GetDevices failed; link source reported as unknown"
+                "networkd_nm: reading NetworkManager's links failed; link source reported \
+                 as unknown"
             );
             source_out.set_neq(LinkSource::Unknown);
             None

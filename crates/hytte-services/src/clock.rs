@@ -44,17 +44,23 @@ impl Service for ClockService {
     type Handles = ClockHandles;
 
     fn start(self, _rt: &tokio::runtime::Handle) -> Self::Handles {
-        let mut ticker = Ticker::start(Instant::now());
-        let handles = ClockHandles {
-            now: Mutable::new(ticker.tick(Instant::now())),
-        };
-        let writer = handles.now.clone();
-        glib::timeout_add_local(TICK, move || {
-            writer.set(ticker.tick(Instant::now()));
-            glib::ControlFlow::Continue
-        });
-        handles
+        install(Ticker::start(Instant::now()))
     }
+}
+
+/// Seed the clock from `ticker` and hand the ticker to the glib timer that
+/// keeps it going. Split from `start` so a test can build a ticker with a short
+/// refresh period and watch the timer itself, not a free-standing ticker.
+fn install(mut ticker: Ticker) -> ClockHandles {
+    let handles = ClockHandles {
+        now: Mutable::new(ticker.tick(Instant::now())),
+    };
+    let writer = handles.now.clone();
+    glib::timeout_add_local(TICK, move || {
+        writer.set(ticker.tick(Instant::now()));
+        glib::ControlFlow::Continue
+    });
+    handles
 }
 
 /// The tick's one piece of state: when it last dropped jiff's cached system
@@ -62,6 +68,8 @@ impl Service for ClockService {
 /// can step a minute without waiting one.
 struct Ticker {
     zone_reset_at: Instant,
+    /// How old that reset may get; `ZONE_REFRESH` outside tests.
+    refresh: Duration,
 }
 
 impl Ticker {
@@ -70,13 +78,16 @@ impl Ticker {
     /// otherwise be served for up to five more minutes.
     fn start(now: Instant) -> Self {
         jiff::tz::reset_system_time_zone_cache();
-        Self { zone_reset_at: now }
+        Self {
+            zone_reset_at: now,
+            refresh: ZONE_REFRESH,
+        }
     }
 
     /// The time, in the system zone, re-reading that zone first if the last
     /// re-read is [`ZONE_REFRESH`] old.
     fn tick(&mut self, now: Instant) -> ZonedDateTime {
-        if now.saturating_duration_since(self.zone_reset_at) >= ZONE_REFRESH {
+        if now.saturating_duration_since(self.zone_reset_at) >= self.refresh {
             jiff::tz::reset_system_time_zone_cache();
             self.zone_reset_at = now;
         }
@@ -196,6 +207,36 @@ mod tests {
             write_zone(zone, WEST);
             assert_eq!(offset(&ticker.tick(t0 + Duration::from_secs(119))), EAST);
             assert_eq!(offset(&ticker.tick(t0 + Duration::from_secs(120))), WEST);
+
+            // The timer the service installs steps its own ticker: the cache
+            // above holds WEST, the file now says EAST, and a ticker built
+            // by hand (no reset) is due 500 ms from now.
+            write_zone(zone, EAST);
+            let refresh = Duration::from_millis(500);
+            let ctx = glib::MainContext::default();
+            let handles = ctx
+                .with_thread_default(|| {
+                    install(Ticker {
+                        zone_reset_at: Instant::now(),
+                        refresh,
+                    })
+                })
+                .expect("acquire the main context");
+            assert_eq!(
+                offset(&handles.now.get_cloned()),
+                WEST,
+                "seed re-read early"
+            );
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while offset(&handles.now.get_cloned()) != EAST && Instant::now() < deadline {
+                ctx.iteration(false);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(
+                offset(&handles.now.get_cloned()),
+                EAST,
+                "the timer never re-read the zone"
+            );
             return;
         }
 

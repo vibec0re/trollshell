@@ -1673,6 +1673,9 @@ where
     .await;
     let mut state = Fallback::after_asking(&answer, Instant::now(), grace);
     say_fallback_step(Fallback::Ask, state, grace);
+    // A running `NetworkManager` that keeps failing to answer is read again
+    // every 10 s, and said once, not every time (#1713 review).
+    let mut nm_failing = retry::FailureLatch::new();
     loop {
         let next = match state {
             Fallback::Ask => Fallback::after_asking(&has_owner().await, Instant::now(), grace),
@@ -1703,10 +1706,16 @@ where
             Fallback::ReadNm => {
                 tokio::select! {
                     reading = read_nm() => match reading {
-                        Ok(reading) => return reading,
+                        Ok(reading) => {
+                            if matches!(nm_failing.record(true), retry::Report::Recovered) {
+                                tracing::info!("networkd: NetworkManager answers again");
+                            }
+                            return reading;
+                        }
                         Err(e) => {
-                            tracing::debug!(error = %e, "networkd: reading NetworkManager failed");
-                            Fallback::after_failed_read(&e, Instant::now())
+                            let next = Fallback::after_failed_read(&e, Instant::now());
+                            say_failed_read(&e, next, &mut nm_failing);
+                            next
                         }
                     },
                     sign = next_sign(&mut items, &owner_rule) => {
@@ -1715,8 +1724,40 @@ where
                 }
             }
         };
+        if next == Fallback::Running {
+            // networkd is back: `NetworkManager` is not read until it stops
+            // again, and a failure then is a new one, said again.
+            nm_failing = retry::FailureLatch::new();
+        }
         say_fallback_step(state, next, grace);
         state = next;
+    }
+}
+
+/// Say a read of `NetworkManager` by [`fallback_reading`] that failed with
+/// `e`, which leaves the watch at `next`. A `NetworkManager` that is not
+/// running is said by the step ([`say_fallback_step`]). One that is running
+/// and failed to answer ([`Fallback::NmFailed`]) is read again every
+/// [`NETWORKD_RECHECK`]: the first failure is a `warn!`, the ones after it
+/// `debug!` until it answers (`info!`) or networkd is back (#1713 review;
+/// until then every failure was a `debug!`, so a `NetworkManager` that never
+/// answered was read every 10 s with nothing said).
+fn say_failed_read(e: &hytte_bus::BusError, next: Fallback, latch: &mut retry::FailureLatch) {
+    if !matches!(next, Fallback::NmFailed { .. }) {
+        tracing::debug!(error = %e, "networkd: NetworkManager is not running");
+        return;
+    }
+    if matches!(latch.record(false), retry::Report::Opened) {
+        tracing::warn!(
+            error = %e,
+            every = ?NETWORKD_RECHECK,
+            "networkd: systemd-networkd has stopped and NetworkManager is running but failed to \
+             answer; keeping networkd's last links, marked as unanswered, and reading \
+             NetworkManager again on a timer; this line does not repeat until it answers or \
+             systemd-networkd is back"
+        );
+    } else {
+        tracing::debug!(error = %e, "networkd: NetworkManager still failed to answer");
     }
 }
 
@@ -4078,6 +4119,46 @@ mod tests {
                 .filter(|l| l.starts_with("read nm"))
                 .collect::<Vec<_>>(),
             ["read nm @40s", "read nm @50s", "read nm @60s"]
+        );
+    }
+
+    /// A running `NetworkManager` that keeps failing to answer is said once
+    /// at `warn!`, not every 10 s, and its answer once at `info!`; networkd
+    /// coming back in between ends the story, so a failure after its next
+    /// stop is said again (#1713 review).
+    ///
+    /// **Falsification:** warn on every failed read and three warnings are
+    /// recorded; keep the latch across networkd's return and one is.
+    #[tokio::test(start_paused = true)]
+    async fn a_networkmanager_that_keeps_failing_is_said_once_per_stop() {
+        let failed = || (Duration::ZERO, Err(timed_out()));
+        let (captured, _guard) = hytte_config::test_support::capture();
+        let (ended, log) = drive_fallback(
+            vec![sign(30, LOST), sign(45, BACK), sign(100, LOST)],
+            vec![Ok(true)],
+            vec![failed(), failed(), failed(), nm_links()],
+            NETWORKD_STOP_GRACE * 20,
+        )
+        .await;
+        assert_eq!(
+            ended,
+            Some((vec!["nm0".to_owned()], Duration::from_secs(130))),
+            "{log:?}"
+        );
+        let warnings = captured.warnings();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(
+            warnings.iter().all(|w| w.contains("failed to answer")),
+            "{warnings:?}"
+        );
+        let infos = captured.messages_at(tracing::Level::INFO);
+        assert_eq!(
+            infos
+                .iter()
+                .filter(|m| m.contains("NetworkManager answers again"))
+                .count(),
+            1,
+            "{infos:?}"
         );
     }
 

@@ -2734,10 +2734,7 @@ fn record_audit_at(
             // only by a later drop line or connection end. Written first, as
             // the drops it counts came before this record.
             if let Some(suppressed) = with_drop_budgets(|budgets| budgets.flush_global(now)) {
-                emit_audit_line(
-                    format_drop_summary(&now_rfc3339(), None, suppressed),
-                    AuditPriority::Drop,
-                );
+                emit_drop_count(None, suppressed);
             }
             (0, AuditPriority::Allowed)
         }
@@ -2746,10 +2743,9 @@ fn record_audit_at(
             for line in with_drop_budgets(|budgets| budgets.admit(plugin_id, now)) {
                 match line {
                     DropLine::Record { suppressed } => own = Some(suppressed),
-                    DropLine::Count { plugin, suppressed } => emit_audit_line(
-                        format_drop_summary(&now_rfc3339(), plugin.as_deref(), suppressed),
-                        AuditPriority::Drop,
-                    ),
+                    DropLine::Count { plugin, suppressed } => {
+                        emit_drop_count(plugin.as_deref(), suppressed);
+                    }
                 }
             }
             let Some(suppressed) = own else {
@@ -2799,12 +2795,24 @@ fn emit_audit_line(line: String, priority: AuditPriority) {
     #[cfg(test)]
     tests::AUDIT_CAPTURE.with_borrow_mut(|capture| {
         if let Some(lines) = capture.as_mut() {
-            lines.push(line.clone());
+            lines.push((line.clone(), priority));
         }
     });
     if let Some(sink) = audit_sink() {
         sink.offer(line, priority);
     }
+}
+
+/// Hand one drop-count line ([`format_drop_summary`]) to the writer. Every
+/// count line goes out here, whichever of the three triggers wrote it (a drop,
+/// an `allowed` record, a connection end), so its priority is written once:
+/// [`AuditPriority::Drop`], like the drop records it stands for. A count line
+/// never takes a queue slot kept for `allowed` lines.
+fn emit_drop_count(plugin_id: Option<&str>, suppressed: u64) {
+    emit_audit_line(
+        format_drop_summary(&now_rfc3339(), plugin_id, suppressed),
+        AuditPriority::Drop,
+    );
 }
 
 /// One plugin's budget for dropped-effect audit lines.
@@ -3051,10 +3059,7 @@ fn flush_drop_audit_at(plugin_id: &str, now: Instant) {
     if let Some(DropLine::Count { plugin, suppressed }) =
         with_drop_budgets(|budgets| budgets.flush(plugin_id, now))
     {
-        emit_audit_line(
-            format_drop_summary(&now_rfc3339(), plugin.as_deref(), suppressed),
-            AuditPriority::Drop,
-        );
+        emit_drop_count(plugin.as_deref(), suppressed);
     }
 }
 
@@ -3357,9 +3362,11 @@ mod tests {
         pub(super) static LAST_AUDIT_LINE: RefCell<Option<String>> = const { RefCell::new(None) };
         pub(super) static LAST_DETACHED_DISPATCH_UNIT: RefCell<Option<String>> =
             const { RefCell::new(None) };
-        /// Every line `emit_audit_line` would have offered the writer, while a
-        /// test holds it `Some` (see [`capture_audit`]); `None` collects nothing.
-        pub(super) static AUDIT_CAPTURE: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+        /// Every line `emit_audit_line` would have offered the writer, with
+        /// the priority it was offered at, while a test holds it `Some` (see
+        /// [`capture_audit_with_priority`]); `None` collects nothing.
+        pub(super) static AUDIT_CAPTURE: RefCell<Option<Vec<(String, AuditPriority)>>> =
+            const { RefCell::new(None) };
     }
 
     /// Clear both #964 capture cells. Every test that reads them starts by
@@ -3701,14 +3708,21 @@ mod tests {
     // ── Dropped effects can't flood the audit log ────────────────────────────
 
     /// Run `f` with [`AUDIT_CAPTURE`] on, returning its result and every line
-    /// the audit path emitted on this thread meanwhile.
-    fn capture_audit<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
+    /// the audit path emitted on this thread meanwhile, each with the queue
+    /// priority it was offered at.
+    fn capture_audit_with_priority<R>(f: impl FnOnce() -> R) -> (R, Vec<(String, AuditPriority)>) {
         AUDIT_CAPTURE.with_borrow_mut(|capture| *capture = Some(Vec::new()));
         let result = f();
         let lines = AUDIT_CAPTURE
             .with_borrow_mut(Option::take)
             .unwrap_or_default();
         (result, lines)
+    }
+
+    /// [`capture_audit_with_priority`] without the priorities.
+    fn capture_audit<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
+        let (result, lines) = capture_audit_with_priority(f);
+        (result, lines.into_iter().map(|(line, _)| line).collect())
     }
 
     /// **The flood frame.** One render frame carrying 10 000 effects the plugin
@@ -4277,6 +4291,82 @@ mod tests {
         closing_count_while_a_global_count_is_pending(1);
     }
 
+    /// **Every drop-related line is offered at `AuditPriority::Drop`.** A
+    /// count line stands for drop records, so like them it may not take a
+    /// queue slot kept for `allowed` lines (`AUDIT_ALLOWED_RESERVE`), whatever
+    /// wrote it. Only an `allowed` record is offered at
+    /// `AuditPriority::Allowed`. The capture used to keep only the text, so no
+    /// test could see a priority.
+    ///
+    /// From [`refused_closing_count`]'s state, this writes a `plugin=*` count
+    /// from each of its three triggers (a drop, an `allowed` record, a
+    /// connection end that owes nothing), a drop record, and an `allowed`
+    /// record.
+    ///
+    /// **Falsified** by offering the count line at `AuditPriority::Allowed` in
+    /// `emit_drop_count`, or the drop record at `AuditPriority::Allowed` in
+    /// `record_audit_at`.
+    #[test]
+    fn drop_related_lines_are_offered_at_drop_priority() {
+        const ID: &str = "audit-priority";
+        const FRESH: &str = "audit-priority-fresh";
+        let effect = Effect::OpenPage(Page::PowerMenu);
+        let (t0, _) = refused_closing_count(ID);
+        let drop_at = |at| {
+            record_audit_at(FRESH, &effect, AuditDecision::DroppedUngranted, None, at);
+        };
+        let t1 = t0 + Duration::from_secs(10);
+        let t2 = t1 + Duration::from_secs(6);
+        let t3 = t2 + Duration::from_secs(6);
+        let ((), lines) = capture_audit_with_priority(|| {
+            // Two tokens. The first drop line carries the pending count, the
+            // second is the drop's own record, and the third drop is refused
+            // into the global count.
+            drop_at(t1);
+            drop_at(t1);
+            drop_at(t1);
+            // One token: an `allowed` record writes the count, then itself.
+            // The next drop is refused into the global count again.
+            record_audit_at(
+                "audit-priority-clicked",
+                &effect,
+                AuditDecision::Allowed,
+                None,
+                t2,
+            );
+            drop_at(t2);
+            // One token: a connection end that owes nothing writes the count.
+            flush_drop_audit_at("audit-priority-gone", t3);
+        });
+        let expected = [
+            (
+                " plugin=* effect=* decision=dropped suppressed=5",
+                AuditPriority::Drop,
+            ),
+            (
+                " plugin=audit-priority-fresh effect=OpenPage decision=dropped(ungranted-capability)",
+                AuditPriority::Drop,
+            ),
+            (
+                " plugin=* effect=* decision=dropped suppressed=1",
+                AuditPriority::Drop,
+            ),
+            (
+                " plugin=audit-priority-clicked effect=OpenPage decision=allowed",
+                AuditPriority::Allowed,
+            ),
+            (
+                " plugin=* effect=* decision=dropped suppressed=1",
+                AuditPriority::Drop,
+            ),
+        ];
+        assert_eq!(lines.len(), expected.len(), "{lines:?}");
+        for ((line, priority), (tail, want)) in lines.iter().zip(expected) {
+            assert!(line.ends_with(tail), "expected `…{tail}`: {line}");
+            assert_eq!(*priority, want, "{line}");
+        }
+    }
+
     // ── Seeded adversarial schedules (#1702 review) ──────────────────────────
 
     /// xorshift64*, so a failing schedule is reproducible from its seed.
@@ -4319,7 +4409,8 @@ mod tests {
     /// holds), `allowed` records, connection ends and clock steps. After every
     /// step, the drop records in written lines plus the pending counts equal
     /// the drops so far. Over the whole run, no window holds more drop-related
-    /// lines than the global bucket pays for. And ten quiet seconds later, one
+    /// lines than the global bucket pays for, and every drop-related line is
+    /// offered at `AuditPriority::Drop`. And ten quiet seconds later, one
     /// `allowed` record writes whatever global count is left.
     ///
     /// The accounting is what the hand-built tests above can miss: it catches
@@ -4347,7 +4438,7 @@ mod tests {
             for _ in 0..STEPS {
                 let id = format!("schedule-{}", rng.below(id_space));
                 let at = t0 + t;
-                let ((), lines) = capture_audit(|| match rng.below(10) {
+                let ((), lines) = capture_audit_with_priority(|| match rng.below(10) {
                     0..=4 => {
                         drops += 1;
                         record_audit_at(&id, &effect, AuditDecision::DroppedUngranted, None, at);
@@ -4363,7 +4454,12 @@ mod tests {
                         };
                     }
                 });
-                for line in lines.iter().filter(|line| !line.ends_with(" decision=allowed")) {
+                for (line, priority) in &lines {
+                    if line.ends_with(" decision=allowed") {
+                        assert_eq!(*priority, AuditPriority::Allowed, "seed {seed}: {line}");
+                        continue;
+                    }
+                    assert_eq!(*priority, AuditPriority::Drop, "seed {seed}: {line}");
                     drop_times.push(t);
                     written += records_in(line);
                 }

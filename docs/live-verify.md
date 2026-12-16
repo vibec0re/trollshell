@@ -383,6 +383,30 @@ unit=<the unit above> slice=trollshell-launch.slice` — distinct from the
         mostly `plugin=* effect=* decision=dropped suppressed=<n>`. Before
         the global budget each new id came with a fresh 16-line burst. The
         `allowed` line is still there afterwards.
+  - [ ] **(#1555) A refused count still reaches the file.** Run the
+        cycling-ids flood until the file shows the global rate (about one
+        drop line every five seconds), then stop the scratch plugin. Its last
+        connections end with the global bucket empty, so their closing
+        counts are refused into the global count and nothing is written for
+        them. Note the file's last line, then send no drops for at least ten
+        seconds, so a global token has come back. Expected: one
+        `plugin=* effect=* decision=dropped suppressed=<n>` line, written by
+        whichever of these comes first after the wait. Before #1555 it
+        waited for another drop.
+    - **A brokered effect from any plugin.** The effect's
+      `decision=allowed` line comes right after the count. Click a chip
+      whose click opens its page (`OpenPage`) to make one. If another
+      plugin brokered an effect during the wait, the count is already
+      there, just ahead of that plugin's `allowed` line.
+    - **A plugin connection ending.** Stop and start any plugin from the
+      control-center's Plugins tab. No `allowed` line comes right after
+      the count.
+
+    Either way the count is written once: a second click adds only its own
+    `allowed` line. To see the connection-end case for certain, first stop
+    every plugin except one whose effects come only from clicks (the clock
+    demo). Leave it unclicked through the wait, then stop it, so no effect
+    can come first.
 - [ ] **(#553)** Generic `Datasource` capability: `hytte-plugin-departures` /
       `hytte-plugin-weather` now answer `get departures` / `get weather`
       routed **through the running provider plugins** over the host protocol

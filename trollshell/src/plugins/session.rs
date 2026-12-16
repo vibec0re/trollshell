@@ -1673,6 +1673,11 @@ fn register_id(manifest: &Manifest) -> Option<String> {
 /// ([`flush_drop_audit`](super::effects::flush_drop_audit)) when the
 /// connection goes away, however it goes.
 ///
+/// A connection whose id owes no count of its own writes the pending global
+/// one instead, the `plugin=*` count of drops the global budget refused, if
+/// there is one and the budget has room (#1555). Either way it is one line at
+/// most, and it spends a global token like every drop-related line.
+///
 /// A guard rather than a call in `serve_conn`'s teardown: that teardown runs
 /// only when the reader or the liveness ping returns. A panic in the reader
 /// unwinds past it, and an aborted task never reaches it. Either way the count

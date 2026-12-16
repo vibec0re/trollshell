@@ -71,10 +71,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::Duration as StdDuration;
 
-use chrono::{
-    DateTime, Datelike, Duration, Local, MappedLocalTime, NaiveDate, NaiveDateTime, NaiveTime,
-    Offset, TimeZone, Utc,
-};
+use chrono::{DateTime, Local, NaiveDate, Utc};
 use futures_signals::signal::{Mutable, Signal};
 use hytte_ecal::sys::ECalClientSourceType;
 use hytte_ecal::{CalClient, EventInstance, Registry, Source};
@@ -381,10 +378,15 @@ impl Worker {
         let viewed = *VIEWED_MONTH
             .lock()
             .expect("calendar VIEWED_MONTH lock poisoned");
-        let (scan_start, scan_end) = scan_window(&Local::now(), viewed);
+        let (scan_start, scan_end) = scan_window(&jiff::ZonedDateTime::now(), viewed);
 
-        let start_unix = scan_start.timestamp();
-        let end_unix = scan_end.timestamp();
+        let start_unix = scan_start.as_second();
+        let end_unix = scan_end.as_second();
+        // `CalendarEvent` still holds chrono's `DateTime<Local>` (#1696 moves
+        // it), so the window's start is compared in that type. A start chrono
+        // cannot hold keeps every event.
+        let window_start = local_datetime(scan_start)
+            .unwrap_or_else(|| DateTime::<Utc>::MIN_UTC.with_timezone(&Local));
 
         // Re-read the source list each pass so a calendar added/removed at
         // runtime (e.g. a new Nextcloud calendar discovered under the
@@ -423,7 +425,7 @@ impl Worker {
                 &instances,
                 &calendar_name,
                 calendar_color.as_deref(),
-                scan_start,
+                window_start,
                 out.len(),
             ));
         }
@@ -453,24 +455,41 @@ impl Worker {
 /// midnights, and which a zone that reads a gap strictly answers with `None`,
 /// where `now` (start) and the forward end (end) stood in and clipped the
 /// day's already-past events off the grid (#1554).
-fn scan_window<Tz: TimeZone>(
-    now: &DateTime<Tz>,
+///
+/// The forward window is `WINDOW_DAYS` × 24 hours of elapsed time, as it was;
+/// the grid is counted in calendar days, which is what the widget shows.
+fn scan_window(
+    now: &jiff::ZonedDateTime,
     viewed: Option<(i32, u32)>,
-) -> (DateTime<Tz>, DateTime<Tz>) {
-    let tz = now.timezone();
-    let today = now.date_naive();
-    let forward_end = now.clone() + Duration::days(WINDOW_DAYS);
+) -> (jiff::Timestamp, jiff::Timestamp) {
+    use jiff::ToSpan as _;
 
-    let (vy, vm) = viewed.unwrap_or_else(|| (today.year(), today.month()));
-    let month_first = NaiveDate::from_ymd_opt(vy, vm, 1).unwrap_or(today);
-    let dow_offset = i64::from(month_first.weekday().num_days_from_monday());
+    let tz = now.time_zone();
+    let today = now.date();
+    let forward_end = now
+        .timestamp()
+        .saturating_add(jiff::SignedDuration::from_hours(24 * WINDOW_DAYS))
+        .unwrap_or(jiff::Timestamp::MAX);
+
+    // No viewed month is `now`'s own; one that names no month is today.
+    let month_first = viewed.map_or_else(
+        || today.first_of_month(),
+        |(year, month)| {
+            let year = i16::try_from(year).ok();
+            let month = i8::try_from(month).ok();
+            year.zip(month)
+                .and_then(|(year, month)| jiff::civil::Date::new(year, month, 1).ok())
+                .unwrap_or(today)
+        },
+    );
+    let dow_offset = i64::from(month_first.weekday().to_monday_zero_offset());
     // Grid origin = Monday on/before month_first.
-    let grid_origin = month_first - Duration::days(dow_offset);
+    let grid_origin = month_first.saturating_add((-dow_offset).days());
     // Grid covers 42 cells (6 weeks); end is exclusive (+1 day buffer).
-    let grid_end_date = grid_origin + Duration::days(42 + 1);
+    let grid_end_date = grid_origin.saturating_add((42 + 1).days());
 
-    let scan_start = local_midnight(grid_origin.min(today), &tz);
-    let scan_end = forward_end.max(local_midnight(grid_end_date, &tz));
+    let scan_start = local_midnight(grid_origin.min(today), tz).timestamp();
+    let scan_end = forward_end.max(local_midnight(grid_end_date, tz).timestamp());
     (scan_start, scan_end)
 }
 
@@ -545,12 +564,20 @@ fn instance_to_calendar_event(
     // the row isn't a coincident edge — same spirit as the raw-parse path.
     let raw_end = unix_to_local(inst.end_unix, inst.all_day)?;
     let end = if raw_end > start {
-        raw_end
+        raw_end.timestamp()
     } else if inst.all_day {
-        next_day_start(start)
+        next_day_start(&start).timestamp()
     } else {
-        start + Duration::hours(1)
+        start
+            .timestamp()
+            .saturating_add(jiff::SignedDuration::from_hours(1))
+            .unwrap_or(jiff::Timestamp::MAX)
     };
+    // `CalendarEvent` still holds chrono's `DateTime<Local>` (#1696 moves it).
+    // The instants carry over as they are: a plain UTC → local reading, with
+    // no wall clock and so no DST choice left to make.
+    let start = local_datetime(start.timestamp())?;
+    let end = local_datetime(end)?;
 
     // Drop only if the event ended before the scan window start.
     // This is always a no-op for a forward-only window (window_start == now,
@@ -590,147 +617,105 @@ fn instance_to_calendar_event(
 }
 
 /// The first instant of the calendar day `date` in `tz`, i.e. where that day
-/// starts.
+/// starts: jiff's [`Date::to_zoned_datetime`](jiff::civil::Date::to_zoned_datetime)
+/// (#1694).
 ///
 /// - Local 00:00, when that wall-clock time exists once.
 /// - The **earlier** of the two instants when 00:00 happens twice, i.e. a
-///   fall-back fold at midnight (America/Havana in November). The pair is
-///   compared by value, not taken by position: chrono 0.4.44's Unix `Local`
-///   hands a fold back as `(later, earlier)`, so `.earliest()` picks the
-///   wrong one there (#1490). And only an instant the zone reads back at
-///   00:00 or later counts: the same `Local` also answers `Ambiguous` at 00:00
-///   on the day after a fall-back at 24:00 (Santiago in April, Cairo and
-///   Beirut in October), where one side of the pair is the transition
-///   instant, which reads 23:00 the day before.
+///   fall-back fold at midnight (America/Havana in November, under its
+///   rules before tzdb 2026).
 /// - The first instant the day has when 00:00 is skipped, i.e. a
 ///   spring-forward gap at midnight (America/Santiago in September,
 ///   America/Havana in March). That is the transition itself, which reads
 ///   01:00 on a one-hour gap. If a zone skipped the whole day (Pacific/Apia
 ///   on 2011-12-30), it is the first instant of the next day, so the skipped
 ///   day holds nothing.
+/// - On the day after a fall-back at 24:00 (Santiago in April, Cairo and
+///   Beirut in October), 00:00 happens once, and the day starts there, not at
+///   the transition, which reads 23:00 the day before (#1577).
 ///
-/// Total: it never returns `None` and never panics, for any date and zone.
+/// Total: it never panics, for any date and zone. jiff answers an error only
+/// where the day's start is not an instant it can represent, at the far ends
+/// of its range, and there this answers the nearest one it can.
+///
 /// The sites it replaced each lost a day on one of these (#1554): `.single()`
 /// is `None` on a fold, which dropped a task's due date or an all-day event;
-/// `.earliest()` on Unix `Local` is the later midnight of a fold; and a zone
-/// that reads a gap strictly (chrono-tz does) answers `None` to both, where
-/// the old fallbacks put `now` in place of the day's start.
-///
-/// Unix `Local` reads a gap that begins exactly at 00:00 two ways, and the
-/// gap arm matters for both. Through a `TZif` file's explicit transition table
-/// it answers `Single` at the pre-gap offset, which is already the transition
-/// instant. Where there is no table entry to read (a POSIX `TZ` string, slim
-/// tzdata, or any date past the table's end, 2037 in a "fat" `TZif`) it uses
-/// the TZ-string rule, and there chrono's southern-hemisphere branch closes
-/// the gap at its start (`tz_info/rule.rs:285-288`) and answers `None`:
-/// `TZ=America/Santiago` gives `None` for 2040-09-02 even on NixOS's fat
-/// files, and for 2026-09-06 under its POSIX rule.
+/// `.earliest()` on chrono's Unix `Local` is the later midnight of a fold
+/// (#1490); and a zone that reads a gap strictly answers `None` to both, where
+/// the old fallbacks put `now` in place of the day's start. Until #1694 this
+/// was a search over chrono's local → UTC lookup, which also had to step
+/// around `Local` reporting a fold's upper bound as part of the fold (#1577);
+/// jiff's `start_of_day` reads the zone's own transitions instead.
 #[must_use]
-pub fn local_midnight<Tz: TimeZone>(date: NaiveDate, tz: &Tz) -> DateTime<Tz> {
-    let midnight = date.and_time(NaiveTime::MIN);
-    // A candidate starts the day only if the zone's own UTC-to-local map reads
-    // it at `midnight` or later. chrono 0.4.44's Unix `Local` closes a fold at
-    // its upper end (`tz_info/timezone.rs:249-250`, `rule.rs:265-266` and
-    // `277-278`), so on the day after a fall-back at 24:00 it answers
-    // `Ambiguous` at 00:00, and the earlier of that pair reads 23:00 the day
-    // before (#1577 review).
-    let starts_the_day = |t: &DateTime<Tz>| t.with_timezone(tz).naive_local() >= midnight;
-    let start = match tz.from_local_datetime(&midnight) {
-        MappedLocalTime::Single(t) if starts_the_day(&t) => t,
-        MappedLocalTime::Ambiguous(a, b) => match (starts_the_day(&a), starts_the_day(&b)) {
-            (true, true) => a.min(b),
-            (true, false) => a,
-            (false, true) => b,
-            (false, false) => first_instant_reading_at_least(midnight, tz),
-        },
-        _ => first_instant_reading_at_least(midnight, tz),
-    };
-    // Re-read the offset from the instant, so `Local`'s gap-start
-    // `Single(pre-gap offset)` carries the offset the clock really shows.
-    // Without it, a day the zone skipped whole (Pacific/Apia 2011-12-30)
-    // keeps that day's date, and `next_day_start` returns the start itself.
-    start.with_timezone(tz)
-}
-
-/// The first instant whose wall clock in `tz` reads `wall` or later.
-///
-/// A wall clock only jumps forward across a gap, so a binary search over whole
-/// UTC seconds finds the transition exactly. No zone is a day or more off UTC
-/// (chrono's `FixedOffset` is bounded by ±24 h), so an instant 25 h before
-/// `wall` read as UTC still reads earlier than `wall`, and one 25 h after
-/// reads later. Out at the ends of `NaiveDate`'s range, where that window
-/// cannot be built, the answer degrades to `wall` read as UTC instead of
-/// panicking.
-fn first_instant_reading_at_least<Tz: TimeZone>(wall: NaiveDateTime, tz: &Tz) -> DateTime<Tz> {
-    const WINDOW: i64 = 25 * 60 * 60;
-    let reads_at_least = |secs: i64| {
-        DateTime::<Utc>::from_timestamp(secs, 0).is_some_and(|utc| {
-            let utc = utc.naive_utc();
-            let offset = tz.offset_from_utc_datetime(&utc).fix();
-            utc.checked_add_offset(offset)
-                .is_none_or(|local| local >= wall)
-        })
-    };
-    let target = wall.and_utc().timestamp();
-    let (Some(mut lo), Some(mut hi)) = (target.checked_sub(WINDOW), target.checked_add(WINDOW))
-    else {
-        return tz.from_utc_datetime(&wall);
-    };
-    if reads_at_least(lo) || !reads_at_least(hi) {
-        return tz.from_utc_datetime(&wall);
-    }
-    // Invariant: `lo` reads before `wall`, `hi` reads `wall` or later.
-    while hi - lo > 1 {
-        let mid = lo + (hi - lo) / 2;
-        if reads_at_least(mid) {
-            hi = mid;
+pub fn local_midnight(date: jiff::civil::Date, tz: &jiff::tz::TimeZone) -> jiff::ZonedDateTime {
+    date.to_zoned_datetime(tz.clone()).unwrap_or_else(|_| {
+        let nearest = if date.year() < 0 {
+            jiff::Timestamp::MIN
         } else {
-            lo = mid;
-        }
-    }
-    DateTime::<Utc>::from_timestamp(hi, 0)
-        .map_or_else(|| tz.from_utc_datetime(&wall), |utc| utc.with_timezone(tz))
+            jiff::Timestamp::MAX
+        };
+        nearest.to_zoned_datetime(tz.clone())
+    })
 }
 
-/// The first instant of the calendar day after `dt`'s, by [`local_midnight`].
-/// A fixed `+ 24 h` is wrong on a DST transition: from local midnight it
-/// lands at 23:00 the same day on a 25-hour fall-back day and at 01:00 on a
-/// 23-hour spring-forward one. Not "the same wall-clock time tomorrow"
-/// either: an all-day start on a day whose midnight was skipped reads 01:00,
-/// and its next day starts at 00:00 (#1554). Only the last representable
-/// date, which has no next day, falls back to `+ 24 h`, or to `dt` itself if
-/// even that overflows.
-fn next_day_start<Tz: TimeZone>(dt: DateTime<Tz>) -> DateTime<Tz> {
-    match dt.date_naive().succ_opt() {
-        Some(next) => local_midnight(next, &dt.timezone()),
-        None => dt
-            .clone()
-            .checked_add_signed(Duration::hours(24))
-            .unwrap_or(dt),
+/// The first instant of the calendar day after `start`'s, by
+/// [`local_midnight`]. A fixed `+ 24 h` is wrong on a DST transition: from
+/// local midnight it lands at 23:00 the same day on a 25-hour fall-back day
+/// and at 01:00 on a 23-hour spring-forward one. Not "the same wall-clock time
+/// tomorrow" either: an all-day start on a day whose midnight was skipped
+/// reads 01:00, and its next day starts at 00:00 (#1554). Only the last
+/// representable date, which has no next day, falls back to `+ 24 h`, or to
+/// `start` itself if even that overflows.
+fn next_day_start(start: &jiff::ZonedDateTime) -> jiff::ZonedDateTime {
+    match start.date().tomorrow() {
+        Ok(next) => local_midnight(next, start.time_zone()),
+        Err(_) => start
+            .timestamp()
+            .checked_add(jiff::SignedDuration::from_hours(24))
+            .map_or_else(
+                |_| start.clone(),
+                |at| at.to_zoned_datetime(start.time_zone().clone()),
+            ),
     }
 }
 
-/// Convert a POSIX UTC timestamp to local time. For all-day instances we
+/// Convert a POSIX UTC timestamp to the viewer's zone, jiff's
+/// [`TimeZone::system`](jiff::tz::TimeZone::system). For all-day instances we
 /// anchor to the start of the same calendar date ([`local_midnight`]):
 /// libecal hands back a midnight-UTC `time_t` for DATE values, and
 /// reinterpreting it as a local date keeps the dot on the intended day
 /// regardless of the viewer's offset.
-fn unix_to_local(unix: i64, all_day: bool) -> Option<DateTime<Local>> {
-    unix_to_zone(unix, all_day, &Local)
+fn unix_to_local(unix: i64, all_day: bool) -> Option<jiff::ZonedDateTime> {
+    unix_to_zone(unix, all_day, &jiff::tz::TimeZone::system())
 }
 
 /// [`unix_to_local`] in an explicit zone, so the all-day anchor can be tested
 /// against a real DST rule without touching the process-wide `TZ`. `None`
-/// only for a timestamp outside chrono's range. The all-day arm was
+/// only for a timestamp outside jiff's range. The all-day arm was
 /// `.single()`, which is `None` when the date's midnight happens twice
 /// (Havana's November fall-back), and that dropped the event (#1554).
-fn unix_to_zone<Tz: TimeZone>(unix: i64, all_day: bool, tz: &Tz) -> Option<DateTime<Tz>> {
-    let utc = DateTime::<Utc>::from_timestamp(unix, 0)?;
+fn unix_to_zone(unix: i64, all_day: bool, tz: &jiff::tz::TimeZone) -> Option<jiff::ZonedDateTime> {
+    let at = jiff::Timestamp::from_second(unix).ok()?;
     if all_day {
-        Some(local_midnight(utc.date_naive(), tz))
+        let date = jiff::tz::Offset::UTC.to_datetime(at).date();
+        Some(local_midnight(date, tz))
     } else {
-        Some(utc.with_timezone(tz))
+        Some(at.to_zoned_datetime(tz.clone()))
     }
+}
+
+/// `at` as chrono's `DateTime<Local>`, the type [`CalendarEvent`] and
+/// [`Task`](crate::tasks::Task) still hold until #1696 moves them to jiff. A
+/// plain UTC → local reading: an instant has one wall clock, so there is no
+/// DST choice left to make here. `None` outside chrono's range.
+pub(crate) fn local_datetime(at: jiff::Timestamp) -> Option<DateTime<Local>> {
+    // jiff gives a negative instant's fraction the instant's sign; chrono
+    // wants it non-negative, with the second below.
+    let (secs, nanos) = match at.subsec_nanosecond() {
+        nanos if nanos < 0 => (at.as_second().checked_sub(1)?, nanos + 1_000_000_000),
+        nanos => (at.as_second(), nanos),
+    };
+    DateTime::from_timestamp(secs, u32::try_from(nanos).ok()?).map(|utc| utc.with_timezone(&Local))
 }
 
 /// Per-component metadata pulled out of an instance's iCal serialisation —
@@ -883,7 +868,7 @@ fn format_when_on(event: &CalendarEvent, today: NaiveDate) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
+    use chrono::{Duration, NaiveTime, TimeZone};
 
     fn ev_at(start: DateTime<Local>, end: DateTime<Local>, all_day: bool) -> CalendarEvent {
         CalendarEvent {
@@ -1298,11 +1283,17 @@ mod tests {
     fn next_day_start_is_the_next_calendar_date() {
         // Only bites when the host zone observes DST (e.g. Europe/Berlin);
         // under UTC it still pins the contract.
+        let system = jiff::tz::TimeZone::system();
         for (y, m, d) in DAYS {
-            let today = ymd(y, m, d);
-            let next = next_day_start(local_at(today, 0));
-            assert_eq!(next.date_naive(), today.succ_opt().unwrap());
-            assert_eq!(next.time(), NaiveTime::from_hms_opt(0, 0, 0).unwrap());
+            let today = jiff::civil::Date::new(
+                i16::try_from(y).unwrap(),
+                i8::try_from(m).unwrap(),
+                i8::try_from(d).unwrap(),
+            )
+            .unwrap();
+            let next = next_day_start(&local_midnight(today, &system));
+            assert_eq!(next.date(), today.tomorrow().unwrap());
+            assert_eq!(next.time(), jiff::civil::Time::midnight());
         }
     }
 
@@ -1328,260 +1319,193 @@ mod tests {
 }
 
 /// #1554: where a day starts when the zone skips or doubles its 00:00, against
-/// real IANA rules (chrono-tz's bundled tz database). An explicit zone is what
-/// makes these bite on a UTC CI host; the process-wide `TZ` cannot be set per
-/// test without racing the parallel suite (#1472).
+/// real IANA rules from the host tzdb (jiff reads `TZDIR`, else the standard
+/// zoneinfo directories) and, for Havana's 2026, a POSIX rule no tzdb release
+/// can change. An explicit zone is what makes these bite on a UTC CI host; the
+/// process-wide `TZ` cannot be set per test without racing the parallel suite
+/// (#1472).
+///
+/// A test that needs a tzdb zone skips with a line where there is none, and
+/// fails instead under `TROLLSHELL_REQUIRE_TZDATA=1`, which the test checks
+/// set (#1595), so a skip there cannot pass for a run.
 #[cfg(test)]
-mod local_midnight_tests {
+pub(crate) mod local_midnight_tests {
     use super::*;
-    use chrono::FixedOffset;
-    use chrono_tz::America::{Asuncion, Havana, Santiago, Sao_Paulo};
-    use chrono_tz::Asia::Beirut;
-    use chrono_tz::{Tz, TzOffset};
+    use jiff::civil::Date;
+    use jiff::tz::{AmbiguousOffset, TimeZone};
+    use jiff::{SignedDuration, Timestamp};
 
-    fn ymd(y: i32, m: u32, d: u32) -> NaiveDate {
-        NaiveDate::from_ymd_opt(y, m, d).unwrap()
+    /// America/Havana under the rules it kept until tzdb 2026: CST (−05:00)
+    /// and CDT (−04:00), springing forward at 00:00 on the second Sunday of
+    /// March and falling back at 01:00 CDT on the first Sunday of November.
+    /// So 2026-03-08 skips 00:00 and 2026-11-01 has it twice. tzdb 2026
+    /// dropped Havana's 2026 fall-back, so the IANA zone no longer has that
+    /// doubled midnight (#1685); as a POSIX rule the fixture is the rule these
+    /// tests are about, whatever tzdb the host has.
+    pub(crate) const HAVANA_RULE: &str = "CST5CDT,M3.2.0/0,M11.1.0/1";
+
+    /// [`HAVANA_RULE`] as a zone.
+    pub(crate) fn havana() -> TimeZone {
+        TimeZone::posix(HAVANA_RULE).expect("a POSIX TZ string")
     }
 
-    fn utc(y: i32, m: u32, d: u32, h: u32) -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(y, m, d, h, 0, 0).unwrap()
-    }
-
-    /// A `chrono_tz` zone that hands a fold back the way chrono 0.4.44's Unix
-    /// `Local` does: ordered by offset, which for a fall-back fold is
-    /// `(later, earlier)` (#1490). Production runs on `Local`, so this is the
-    /// order the helper meets there. Plain `chrono_tz` answers
-    /// `(earlier, later)`, where `.earliest()` and comparing by value agree,
-    /// so it alone could not tell the two apart.
-    ///
-    /// It models that order and nothing else. In particular it does **not**
-    /// model where `Local` puts a fold's upper bound: `Local` closes a fold at
-    /// its upper end, so on the day after a fall-back at 24:00 (Santiago in
-    /// April, Cairo and Beirut in October) it answers `Ambiguous` at 00:00,
-    /// where chrono-tz, and so this wrapper, answer `Single`. A helper that
-    /// passes every `LocalOrder` sweep below can still be wrong on `Local`
-    /// there; it was, until the #1577 review. `TzInfoFallBack` and
-    /// `local_midnight_local_tests` cover that case.
-    ///
-    /// Nor does it model `Local`'s gaps. chrono-tz answers `None` throughout a
-    /// gap, and so does this wrapper; `Local` answers `Single` at a gap's start
-    /// through a `TZif` transition table, and `None` there through the TZ-string
-    /// rule (see [`local_midnight`]). The `None` arm is what these tests drive,
-    /// and `local_midnight_local_tests` drives the rule path's `None` on the
-    /// real `Local`.
-    #[derive(Clone, Copy, Debug)]
-    struct LocalOrder(Tz);
-
-    fn by_offset(r: MappedLocalTime<TzOffset>) -> MappedLocalTime<TzOffset> {
-        match r {
-            MappedLocalTime::Ambiguous(a, b)
-                if a.fix().local_minus_utc() > b.fix().local_minus_utc() =>
-            {
-                MappedLocalTime::Ambiguous(b, a)
-            }
-            other => other,
-        }
-    }
-
-    impl TimeZone for LocalOrder {
-        type Offset = TzOffset;
-
-        fn from_offset(offset: &TzOffset) -> Self {
-            Self(Tz::from_offset(offset))
-        }
-
-        fn offset_from_local_date(&self, local: &NaiveDate) -> MappedLocalTime<TzOffset> {
-            by_offset(self.0.offset_from_local_date(local))
-        }
-
-        fn offset_from_local_datetime(&self, local: &NaiveDateTime) -> MappedLocalTime<TzOffset> {
-            by_offset(self.0.offset_from_local_datetime(local))
-        }
-
-        fn offset_from_utc_date(&self, utc: &NaiveDate) -> TzOffset {
-            self.0.offset_from_utc_date(utc)
-        }
-
-        fn offset_from_utc_datetime(&self, utc: &NaiveDateTime) -> TzOffset {
-            self.0.offset_from_utc_datetime(utc)
-        }
-    }
-
-    /// A hermetic zone with one fall-back, at the UTC instant `at`, from
-    /// `before` to `after` seconds east (`before > after`), whose local lookup
-    /// transcribes chrono 0.4.44's Unix `Local` for a backward transition
-    /// (`tz_info/timezone.rs:243-257`): a wall clock below the fold is `before`,
-    /// one from the fold's lower end **up to and including** its upper end is
-    /// `Ambiguous(after, before)`, and one above it is `after`. chrono-tz
-    /// excludes the upper end, so only this zone, not `LocalOrder`, shows the
-    /// spurious fold `Local` reports at 00:00 after a fall-back at 24:00.
-    #[derive(Clone, Copy, Debug)]
-    struct TzInfoFallBack {
-        at: i64,
-        before: i32,
-        after: i32,
-    }
-
-    /// The offset a [`TzInfoFallBack`] hands chrono. It carries its zone
-    /// because chrono rebuilds a `TimeZone` from an offset alone.
-    #[derive(Clone, Copy, Debug)]
-    struct TzInfoOffset {
-        zone: TzInfoFallBack,
-        fix: FixedOffset,
-    }
-
-    impl Offset for TzInfoOffset {
-        fn fix(&self) -> FixedOffset {
-            self.fix
-        }
-    }
-
-    impl TzInfoFallBack {
-        fn offset(self, secs_east: i32) -> TzInfoOffset {
-            TzInfoOffset {
-                zone: self,
-                fix: FixedOffset::east_opt(secs_east).unwrap(),
+    /// The host tzdb's zone `name`, or `None` with a skip line where jiff
+    /// finds no zoneinfo. Under `TROLLSHELL_REQUIRE_TZDATA=1` (the test
+    /// checks, #1595) that is a failure naming `TZDIR` instead, on the
+    /// `TROLLSHELL_REQUIRE_GL` precedent: a skip reads as a pass.
+    pub(crate) fn tzdb_zone_or_skip(name: &str) -> Option<TimeZone> {
+        match TimeZone::get(name) {
+            Ok(tz) => Some(tz),
+            Err(e) => {
+                let required =
+                    std::env::var_os("TROLLSHELL_REQUIRE_TZDATA").is_some_and(|want| want == "1");
+                assert!(
+                    !required,
+                    "TROLLSHELL_REQUIRE_TZDATA=1, but jiff cannot read the zone {name} ({e}): \
+                     no zoneinfo under TZDIR={:?} or the system zoneinfo paths",
+                    std::env::var_os("TZDIR")
+                );
+                eprintln!("skipped: jiff cannot read the zone {name} here ({e})");
+                None
             }
         }
     }
 
-    impl TimeZone for TzInfoFallBack {
-        type Offset = TzInfoOffset;
+    /// [`tzdb_zone_or_skip`] for several zones at once: all of them, or `None`.
+    pub(crate) fn tzdb_zones_or_skip<const N: usize>(names: [&str; N]) -> Option<[TimeZone; N]> {
+        let zones: Vec<TimeZone> = names
+            .iter()
+            .map(|name| tzdb_zone_or_skip(name))
+            .collect::<Option<_>>()?;
+        zones.try_into().ok()
+    }
 
-        fn from_offset(offset: &TzInfoOffset) -> Self {
-            offset.zone
-        }
+    pub(crate) fn ymd(y: i16, m: i8, d: i8) -> Date {
+        Date::new(y, m, d).unwrap()
+    }
 
-        fn offset_from_local_date(&self, local: &NaiveDate) -> MappedLocalTime<TzInfoOffset> {
-            self.offset_from_local_datetime(&local.and_time(NaiveTime::MIN))
-        }
-
-        fn offset_from_local_datetime(
-            &self,
-            local: &NaiveDateTime,
-        ) -> MappedLocalTime<TzInfoOffset> {
-            let wall = local.and_utc().timestamp();
-            // `transition_start`/`transition_end` in chrono's own naming: the
-            // wall clock at `at` on the old offset, and on the new one.
-            let upper = self.at + i64::from(self.before);
-            let lower = self.at + i64::from(self.after);
-            if wall < lower {
-                MappedLocalTime::Single(self.offset(self.before))
-            } else if wall <= upper {
-                MappedLocalTime::Ambiguous(self.offset(self.after), self.offset(self.before))
-            } else {
-                MappedLocalTime::Single(self.offset(self.after))
-            }
-        }
-
-        fn offset_from_utc_date(&self, utc: &NaiveDate) -> TzInfoOffset {
-            self.offset_from_utc_datetime(&utc.and_time(NaiveTime::MIN))
-        }
-
-        fn offset_from_utc_datetime(&self, utc: &NaiveDateTime) -> TzInfoOffset {
-            if utc.and_utc().timestamp() < self.at {
-                self.offset(self.before)
-            } else {
-                self.offset(self.after)
-            }
-        }
+    /// The instant `y-m-d h:00` UTC.
+    pub(crate) fn utc(y: i16, m: i8, d: i8, h: i8) -> Timestamp {
+        jiff::tz::Offset::UTC
+            .to_timestamp(ymd(y, m, d).at(h, 0, 0, 0))
+            .unwrap()
     }
 
     /// The day after a fall-back at 24:00 starts at its own 00:00, not at the
-    /// transition, on a zone with `Local`'s fold bounds (#1577 review). Modelled
-    /// on Santiago 2026: Saturday 04-04 24:00 -03 (2026-04-05T03:00Z) becomes
-    /// 23:00 -04, so Sunday 00:00 happens once, at 04:00Z.
+    /// transition (#1577 review). chrono's Unix `Local` reported a fold at
+    /// that 00:00, whose earlier side is the transition instant, which reads
+    /// 23:00 the day before; this ran on a model of that `Local` until #1694.
+    /// jiff answers from the zone's own transitions, so the model went, and
+    /// the case runs on the real rule instead: Santiago's POSIX string, where
+    /// Saturday 2026-04-04 24:00 −03 (2026-04-05T03:00Z) becomes 23:00 −04, so
+    /// Sunday 00:00 happens once, at 04:00Z.
     #[test]
     fn a_fall_back_at_24_00_starts_the_next_day_at_its_own_midnight() {
-        let zone = TzInfoFallBack {
-            at: utc(2026, 4, 5, 3).timestamp(),
-            before: -3 * 3600,
-            after: -4 * 3600,
-        };
+        let zone = TimeZone::posix("CLT4CLST,M9.1.6/24,M4.1.6/24").unwrap();
         let day = ymd(2026, 4, 5);
-        let midnight = day.and_time(NaiveTime::MIN);
-        let MappedLocalTime::Ambiguous(a, b) = zone.from_local_datetime(&midnight) else {
-            panic!("this zone must answer the spurious fold `Local` does, or nothing is tested");
-        };
-        assert_eq!(
-            a.min(b),
-            utc(2026, 4, 5, 3),
-            "the earlier side is the transition"
+        let midnight = day.to_datetime(jiff::civil::Time::midnight());
+        assert!(
+            matches!(
+                zone.to_ambiguous_timestamp(midnight).offset(),
+                AmbiguousOffset::Unambiguous { .. }
+            ),
+            "fixture: 00:00 on the day after the fall-back happens once"
         );
         assert_eq!(
-            utc(2026, 4, 5, 3).with_timezone(&zone).naive_local(),
-            ymd(2026, 4, 4).and_hms_opt(23, 0, 0).unwrap(),
-            "and the clock reads 23:00 the day before there"
+            utc(2026, 4, 5, 3)
+                .to_zoned_datetime(zone.clone())
+                .datetime(),
+            ymd(2026, 4, 4).at(23, 0, 0, 0),
+            "fixture: the transition reads 23:00 the day before"
+        );
+        assert_eq!(
+            utc(2026, 4, 5, 3)
+                .checked_sub(SignedDuration::from_secs(1))
+                .unwrap()
+                .to_zoned_datetime(zone.clone())
+                .datetime(),
+            ymd(2026, 4, 4).at(23, 59, 59, 0),
+            "fixture: and a second before it reads 23:59:59, so the fold ends at 00:00"
         );
 
         let start = local_midnight(day, &zone);
-        assert_eq!(start, utc(2026, 4, 5, 4));
-        assert_first_instant_of(&start, day, "tz_info fall-back at 24:00");
+        assert_eq!(start.timestamp(), utc(2026, 4, 5, 4));
+        assert_first_instant_of(&start, day, "Santiago's fall-back at 24:00");
         // The sites that go through it.
         assert_eq!(
-            next_day_start(local_midnight(ymd(2026, 4, 4), &zone)),
+            next_day_start(&local_midnight(ymd(2026, 4, 4), &zone)).timestamp(),
             utc(2026, 4, 5, 4)
         );
-        let at = day.and_time(NaiveTime::MIN).and_utc().timestamp();
+        let at = utc(2026, 4, 5, 0).as_second();
         assert_eq!(
-            unix_to_zone(at, true, &zone).map(|t| t.with_timezone(&Utc)),
+            unix_to_zone(at, true, &zone).map(|t| t.timestamp()),
             Some(utc(2026, 4, 5, 4))
         );
         // Viewing May, whose grid starts on Monday 2026-04-27, the scan
         // reaches back to today.
-        let now = zone.with_ymd_and_hms(2026, 4, 5, 15, 0, 0).unwrap();
+        let now = utc(2026, 4, 5, 19).to_zoned_datetime(zone.clone());
         let (scan_start, _) = scan_window(&now, Some((2026, 5)));
         assert_eq!(scan_start, utc(2026, 4, 5, 4));
     }
 
-    /// One midnight gap per zone #1554 names, each checked against the bundled
-    /// tz data by the first assertion of the test below.
-    const MIDNIGHT_GAPS: [(Tz, (i32, u32, u32)); 5] = [
+    /// One midnight gap per zone #1554 names, each checked against the zone's
+    /// own data by the first assertion of the test below: the IANA name for
+    /// the tzdb ones, `None` for Havana's [`HAVANA_RULE`].
+    const MIDNIGHT_GAPS: [(&str, (i16, i8, i8)); 5] = [
         // Brazil's last spring-forward; Brazil dropped DST in 2019.
-        (Sao_Paulo, (2018, 11, 4)),
-        (Havana, (2026, 3, 8)),
-        (Beirut, (2026, 3, 29)),
+        ("America/Sao_Paulo", (2018, 11, 4)),
+        ("Havana", (2026, 3, 8)),
+        ("Asia/Beirut", (2026, 3, 29)),
         // Paraguay's last; it has been on permanent -03 since 2024-10-15.
-        (Asuncion, (2024, 10, 6)),
-        (Santiago, (2026, 9, 6)),
+        ("America/Asuncion", (2024, 10, 6)),
+        ("America/Santiago", (2026, 9, 6)),
     ];
 
     /// `start` is the first instant of `day` in `start`'s zone: it reads `day`
     /// or later, and one second earlier still reads an earlier day.
-    fn assert_first_instant_of<Z: TimeZone>(start: &DateTime<Z>, day: NaiveDate, what: &str) {
-        let midnight = day.and_time(NaiveTime::MIN);
+    fn assert_first_instant_of(start: &jiff::ZonedDateTime, day: Date, what: &str) {
+        let midnight = day.to_datetime(jiff::civil::Time::midnight());
         assert!(
-            start.naive_local() >= midnight,
+            start.datetime() >= midnight,
             "{what} {day}: the start reads {}, before the day",
-            start.naive_local()
+            start.datetime()
         );
-        let before = start.clone() - Duration::seconds(1);
+        let before = start
+            .timestamp()
+            .checked_sub(SignedDuration::from_secs(1))
+            .unwrap()
+            .to_zoned_datetime(start.time_zone().clone());
         assert!(
-            before.naive_local() < midnight,
+            before.datetime() < midnight,
             "{what} {day}: one second before the start already reads {}, so the day began earlier",
-            before.naive_local()
+            before.datetime()
         );
     }
 
     #[test]
     fn a_skipped_midnight_starts_the_day_at_the_transition() {
-        for (tz, (y, m, d)) in MIDNIGHT_GAPS {
+        for (name, (y, m, d)) in MIDNIGHT_GAPS {
+            let tz = if name == "Havana" {
+                havana()
+            } else {
+                let Some(tz) = tzdb_zone_or_skip(name) else {
+                    continue;
+                };
+                tz
+            };
             let day = ymd(y, m, d);
             assert!(
                 matches!(
-                    tz.from_local_datetime(&day.and_time(NaiveTime::MIN)),
-                    MappedLocalTime::None
+                    tz.to_ambiguous_timestamp(day.to_datetime(jiff::civil::Time::midnight()))
+                        .offset(),
+                    AmbiguousOffset::Gap { .. }
                 ),
-                "{tz} {day}: 00:00 must fall in a gap for this case to test anything"
+                "{name} {day}: 00:00 must fall in a gap for this case to test anything"
             );
             let start = local_midnight(day, &tz);
             // A one-hour gap at midnight: the day's first instant reads 01:00.
-            assert_eq!(
-                start.naive_local(),
-                day.and_hms_opt(1, 0, 0).unwrap(),
-                "{tz} {day}"
-            );
-            assert_first_instant_of(&start, day, &tz.to_string());
+            assert_eq!(start.datetime(), day.at(1, 0, 0, 0), "{name} {day}");
+            assert_first_instant_of(&start, day, name);
         }
     }
 
@@ -1589,39 +1513,52 @@ mod local_midnight_tests {
     fn a_doubled_midnight_starts_the_day_at_the_earlier_one() {
         // Havana falls back from 01:00 CDT to 00:00 CST on 2026-11-01, so
         // 00:00 happens at 04:00Z (CDT) and again at 05:00Z (CST).
+        let havana = havana();
         let day = ymd(2026, 11, 1);
-        let midnight = day.and_time(NaiveTime::MIN);
+        let midnight =
+            havana.to_ambiguous_timestamp(day.to_datetime(jiff::civil::Time::midnight()));
         assert!(
-            matches!(
-                Havana.from_local_datetime(&midnight),
-                MappedLocalTime::Ambiguous(..)
-            ),
+            matches!(midnight.offset(), AmbiguousOffset::Fold { .. }),
             "Havana's 2026-11-01 00:00 must be a fold for this case to test anything"
         );
-        let local_order = LocalOrder(Havana);
         assert_eq!(
-            local_order
-                .from_local_datetime(&midnight)
-                .earliest()
-                .map(|t| t.with_timezone(&Utc)),
-            Some(utc(2026, 11, 1, 5)),
-            "the test zone must hand the fold back (later, earlier), as Unix `Local` does"
+            midnight.later().unwrap(),
+            utc(2026, 11, 1, 5),
+            "fixture: the fold's later midnight is the one a wrong pick would take"
         );
-        assert_eq!(local_midnight(day, &Havana), utc(2026, 11, 1, 4));
-        assert_eq!(local_midnight(day, &local_order), utc(2026, 11, 1, 4));
+        assert_eq!(
+            local_midnight(day, &havana).timestamp(),
+            utc(2026, 11, 1, 4)
+        );
     }
 
     #[test]
     fn an_ordinary_midnight_is_local_00_00() {
+        let Some(santiago) = tzdb_zone_or_skip("America/Santiago") else {
+            return;
+        };
         let day = ymd(2026, 6, 10);
         // Both zones are on -04 in June.
-        assert_eq!(local_midnight(day, &Santiago), utc(2026, 6, 10, 4));
-        assert_eq!(local_midnight(day, &Havana), utc(2026, 6, 10, 4));
-        assert_eq!(local_midnight(day, &Utc), utc(2026, 6, 10, 0));
-        let ist = FixedOffset::east_opt(5 * 3600 + 1800).unwrap();
         assert_eq!(
-            local_midnight(day, &ist),
-            utc(2026, 6, 9, 18) + Duration::minutes(30)
+            local_midnight(day, &santiago).timestamp(),
+            utc(2026, 6, 10, 4)
+        );
+        assert_eq!(
+            local_midnight(day, &havana()).timestamp(),
+            utc(2026, 6, 10, 4)
+        );
+        assert_eq!(
+            local_midnight(day, &TimeZone::UTC).timestamp(),
+            utc(2026, 6, 10, 0)
+        );
+        let ist = jiff::tz::Offset::from_seconds(5 * 3600 + 1800)
+            .unwrap()
+            .to_time_zone();
+        assert_eq!(
+            local_midnight(day, &ist).timestamp(),
+            utc(2026, 6, 9, 18)
+                .checked_add(SignedDuration::from_mins(30))
+                .unwrap()
         );
     }
 
@@ -1629,97 +1566,155 @@ mod local_midnight_tests {
     fn a_skipped_day_holds_nothing() {
         // Samoa skipped 2011-12-30 entirely: 2011-12-29 24:00 (-10) became
         // 2011-12-31 00:00 (+14) at 2011-12-30 10:00Z.
-        let apia = chrono_tz::Pacific::Apia;
+        let Some(apia) = tzdb_zone_or_skip("Pacific/Apia") else {
+            return;
+        };
         let skipped = local_midnight(ymd(2011, 12, 30), &apia);
-        assert_eq!(skipped, utc(2011, 12, 30, 10));
+        assert_eq!(skipped.timestamp(), utc(2011, 12, 30, 10));
         assert_eq!(skipped, local_midnight(ymd(2011, 12, 31), &apia));
         assert_first_instant_of(&skipped, ymd(2011, 12, 30), "Pacific/Apia");
     }
 
     /// The definition itself, for every day of three years, in zones with a
-    /// midnight gap, a midnight fold, a gap and a fold away from midnight and a
-    /// 30-minute shift, each also in the Unix-`Local` fold order.
+    /// midnight gap, a midnight fold, a gap and a fold away from midnight and
+    /// a 30-minute shift, and in the POSIX rules the re-exec tests read
+    /// production's system zone through (whose answers come from the rule,
+    /// not a transition table). Until #1694 each tzdb zone also ran in the
+    /// fold order of chrono's Unix `Local`, which no longer has a part here.
     #[test]
     fn every_day_starts_at_its_first_instant() {
-        fn sweep<Z: TimeZone>(tz: &Z, what: &str) {
+        fn sweep(tz: &TimeZone, what: &str) {
             let mut day = ymd(2024, 1, 1);
             while day < ymd(2027, 1, 1) {
                 assert_first_instant_of(&local_midnight(day, tz), day, what);
-                day = day.succ_opt().unwrap();
+                day = day.tomorrow().unwrap();
             }
         }
-        for tz in [
-            Santiago,
-            Havana,
-            Beirut,
-            Asuncion,
-            chrono_tz::Europe::Berlin,
-            chrono_tz::Australia::Lord_Howe,
+        sweep(&havana(), HAVANA_RULE);
+        for rule in [
+            "CLT4CLST,M9.1.6/24,M4.1.6/24",
+            "EET-2EEST,M4.5.5/0,M10.5.4/24",
+            "EET-2EEST,M3.5.0/0,M10.5.0/0",
         ] {
-            sweep(&tz, &tz.to_string());
-            sweep(&LocalOrder(tz), &format!("{tz} in Local's fold order"));
+            sweep(&TimeZone::posix(rule).unwrap(), rule);
+        }
+        for name in [
+            "America/Santiago",
+            "America/Havana",
+            "Asia/Beirut",
+            "America/Asuncion",
+            "Europe/Berlin",
+            "Australia/Lord_Howe",
+        ] {
+            if let Some(tz) = tzdb_zone_or_skip(name) {
+                sweep(&tz, name);
+            }
         }
     }
 
-    /// Never `None`, never a panic, even where the search window around
-    /// midnight runs off the end of chrono's range.
+    /// Never a panic, even where the day's start is past the end of jiff's
+    /// range: there the answer is the nearest instant jiff has.
     #[test]
     fn local_midnight_is_total_at_the_ends_of_the_calendar() {
-        for day in [NaiveDate::MIN, NaiveDate::MAX] {
-            let _ = local_midnight(day, &Utc);
-            let _ = local_midnight(day, &FixedOffset::east_opt(86_399).unwrap());
-            let _ = local_midnight(day, &FixedOffset::west_opt(86_399).unwrap());
-            let _ = local_midnight(day, &Santiago);
-            let _ = local_midnight(day, &chrono_tz::Asia::Tokyo);
-            let _ = local_midnight(day, &LocalOrder(Havana));
+        let mut zones = vec![
+            TimeZone::UTC,
+            jiff::tz::Offset::from_seconds(86_399)
+                .unwrap()
+                .to_time_zone(),
+            jiff::tz::Offset::from_seconds(-86_399)
+                .unwrap()
+                .to_time_zone(),
+            jiff::tz::Offset::MAX.to_time_zone(),
+            jiff::tz::Offset::MIN.to_time_zone(),
+            havana(),
+        ];
+        if let Some(more) = tzdb_zones_or_skip(["America/Santiago", "Asia/Tokyo"]) {
+            zones.extend(more);
         }
+        for tz in &zones {
+            let _ = local_midnight(Date::MIN, tz);
+            let _ = local_midnight(Date::MAX, tz);
+        }
+        // In UTC neither end day starts inside jiff's range (which leaves
+        // room for every offset): the nearest instants it has.
+        assert_eq!(
+            local_midnight(Date::MIN, &TimeZone::UTC).timestamp(),
+            Timestamp::MIN
+        );
+        assert_eq!(
+            local_midnight(Date::MAX, &TimeZone::UTC).timestamp(),
+            Timestamp::MAX
+        );
     }
 
     #[test]
     fn next_day_start_lands_on_the_next_days_first_instant() {
+        let Some(santiago) = tzdb_zone_or_skip("America/Santiago") else {
+            return;
+        };
         // Out of a day that began at 01:00 because its midnight was skipped:
         // the next day still starts at its own 00:00, not at 01:00.
-        let gap_day = local_midnight(ymd(2026, 9, 6), &Santiago);
-        let next = next_day_start(gap_day);
-        assert_eq!(next.naive_local(), ymd(2026, 9, 7).and_time(NaiveTime::MIN));
-        // Into a skipped midnight, and into a doubled one in Local's order.
+        let gap_day = local_midnight(ymd(2026, 9, 6), &santiago);
+        let next = next_day_start(&gap_day);
         assert_eq!(
-            next_day_start(local_midnight(ymd(2026, 9, 5), &Santiago)),
+            next.datetime(),
+            ymd(2026, 9, 7).to_datetime(jiff::civil::Time::midnight())
+        );
+        // Into a skipped midnight, and into a doubled one.
+        assert_eq!(
+            next_day_start(&local_midnight(ymd(2026, 9, 5), &santiago)).timestamp(),
             utc(2026, 9, 6, 4)
         );
-        let havana = LocalOrder(Havana);
         assert_eq!(
-            next_day_start(local_midnight(ymd(2026, 10, 31), &havana)),
+            next_day_start(&local_midnight(ymd(2026, 10, 31), &havana())).timestamp(),
             utc(2026, 11, 1, 4)
+        );
+        // The last day has no next one: 24 hours on.
+        let last = local_midnight(Date::MAX, &TimeZone::UTC);
+        assert_eq!(
+            next_day_start(&last).timestamp(),
+            last.timestamp()
+                .checked_add(SignedDuration::from_hours(24))
+                .unwrap_or(last.timestamp())
         );
     }
 
     #[test]
     fn an_all_day_instance_on_a_skipped_or_doubled_midnight_is_kept() {
+        let Some(santiago) = tzdb_zone_or_skip("America/Santiago") else {
+            return;
+        };
         // libecal hands a DATE back as that date's midnight UTC.
-        let at = |day: NaiveDate| day.and_time(NaiveTime::MIN).and_utc().timestamp();
+        let at = |day: Date| {
+            jiff::tz::Offset::UTC
+                .to_timestamp(day.to_datetime(jiff::civil::Time::midnight()))
+                .unwrap()
+                .as_second()
+        };
         assert_eq!(
-            unix_to_zone(at(ymd(2026, 9, 6)), true, &Santiago).map(|t| t.with_timezone(&Utc)),
+            unix_to_zone(at(ymd(2026, 9, 6)), true, &santiago).map(|t| t.timestamp()),
             Some(utc(2026, 9, 6, 4))
         );
         assert_eq!(
-            unix_to_zone(at(ymd(2026, 11, 1)), true, &LocalOrder(Havana))
-                .map(|t| t.with_timezone(&Utc)),
+            unix_to_zone(at(ymd(2026, 11, 1)), true, &havana()).map(|t| t.timestamp()),
             Some(utc(2026, 11, 1, 4))
         );
         // A timed instant is the instant, whatever the day.
-        let t = utc(2026, 9, 6, 4).timestamp() - 1;
+        let t = utc(2026, 9, 6, 4).as_second() - 1;
         assert_eq!(
-            unix_to_zone(t, false, &Santiago).map(|t| t.timestamp()),
+            unix_to_zone(t, false, &santiago).map(|t| t.timestamp().as_second()),
             Some(t)
         );
     }
 
     #[test]
     fn the_scan_window_starts_a_skipped_midnight_at_the_transition() {
+        let Some(santiago) = tzdb_zone_or_skip("America/Santiago") else {
+            return;
+        };
         // Sunday 2026-09-06 skips 00:00 in Santiago. Viewing October, whose
         // grid starts on Monday 2026-09-28, the scan reaches back to today.
-        let now = Santiago.with_ymd_and_hms(2026, 9, 6, 15, 0, 0).unwrap();
+        let now = utc(2026, 9, 6, 18).to_zoned_datetime(santiago);
         let (start, _) = scan_window(&now, Some((2026, 10)));
         assert_eq!(start, utc(2026, 9, 6, 4));
     }
@@ -1728,32 +1723,39 @@ mod local_midnight_tests {
     fn the_scan_window_starts_a_doubled_midnight_at_the_earlier_one() {
         // Sunday 2026-11-01 has 00:00 twice in Havana. Viewing December, whose
         // grid starts on Monday 2026-11-30, the scan reaches back to today.
-        let havana = LocalOrder(Havana);
-        let now = havana.with_ymd_and_hms(2026, 11, 1, 15, 0, 0).unwrap();
+        let now = utc(2026, 11, 1, 20).to_zoned_datetime(havana());
         let (start, _) = scan_window(&now, Some((2026, 12)));
         assert_eq!(start, utc(2026, 11, 1, 4));
     }
 
     #[test]
     fn the_scan_window_spans_the_viewed_grid_and_the_forward_window() {
+        let Some(santiago) = tzdb_zone_or_skip("America/Santiago") else {
+            return;
+        };
         // June 2026 starts on a Monday, so its grid is 06-01 .. 07-14 (43 days).
-        let now = Santiago.with_ymd_and_hms(2026, 6, 10, 12, 0, 0).unwrap();
+        let now = utc(2026, 6, 10, 16).to_zoned_datetime(santiago);
         let (start, end) = scan_window(&now, None);
         assert_eq!(start, utc(2026, 6, 1, 4));
         assert_eq!(end, utc(2026, 7, 14, 4));
         // A grid that ends before the forward window: the forward end wins.
         let (_, end) = scan_window(&now, Some((2026, 5)));
-        assert_eq!(end, now + Duration::days(WINDOW_DAYS));
+        assert_eq!(
+            end,
+            now.timestamp()
+                .checked_add(SignedDuration::from_hours(24 * WINDOW_DAYS))
+                .unwrap()
+        );
     }
 }
 
-/// #1577 review: chrono 0.4.44's Unix `Local` closes a fold at its upper end
-/// (`offset/local/tz_info/timezone.rs:249-250`, `rule.rs:265-266` and
-/// `277-278`), so a zone that falls back at 24:00 answers `Ambiguous` at
-/// 00:00 the next day, and the earlier instant of that pair is the transition
-/// itself, which reads 23:00 the day before. chrono-tz, and `LocalOrder` over
-/// it, answer `Single` there, so only the real `Local` shows it. This re-execs
-/// the test binary with a POSIX `TZ` string, which chrono parses itself, so no
+/// #1577 review: on the day after a fall-back at 24:00, 00:00 happens once,
+/// and the day starts there; the transition itself reads 23:00 the day
+/// before. chrono 0.4.44's Unix `Local` reported a fold at that 00:00 and so
+/// put the start at the transition, which only the real system zone showed.
+/// Since #1694 production reads the system zone through jiff's
+/// `TimeZone::system()`, and this still drives it for real: it re-execs the
+/// test binary with a POSIX `TZ` string, which jiff parses itself, so no
 /// tzdata file is needed and the parallel suite's `TZ` is never touched.
 #[cfg(test)]
 mod local_midnight_local_tests {
@@ -1769,25 +1771,25 @@ mod local_midnight_local_tests {
             (
                 "CLT4CLST,M9.1.6/24,M4.1.6/24",
                 "2026-04-05",
-                "2026-04-05T04:00:00+00:00",
+                "2026-04-05T04:00:00Z",
             ),
             // Cairo: Thursday 2026-10-29 24:00 +03 becomes 23:00 +02.
             (
                 "EET-2EEST,M4.5.5/0,M10.5.4/24",
                 "2026-10-30",
-                "2026-10-29T22:00:00+00:00",
+                "2026-10-29T22:00:00Z",
             ),
             // Beirut: Saturday 2026-10-24 24:00 +03 becomes 23:00 +02.
             (
                 "EET-2EEST,M3.5.0/0,M10.5.0/0",
                 "2026-10-25",
-                "2026-10-24T22:00:00+00:00",
+                "2026-10-24T22:00:00Z",
             ),
-            // Santiago's gap at 00:00, which this `Local` answers `None`.
+            // Santiago's gap at 00:00.
             (
                 "CLT4CLST,M9.1.6/24,M4.1.6/24",
                 "2026-09-06",
-                "2026-09-06T04:00:00+00:00",
+                "2026-09-06T04:00:00Z",
             ),
         ] {
             let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
@@ -1817,20 +1819,28 @@ mod local_midnight_local_tests {
             return;
         };
         let (day, want) = arg.split_once(' ').expect("`<day> <want>`");
-        let day: NaiveDate = day.parse().expect("a date");
-        let start = local_midnight(day, &Local);
-        assert_eq!(start.with_timezone(&Utc).to_rfc3339(), want, "{day}");
+        let day: jiff::civil::Date = day.parse().expect("a date");
+        let system = jiff::tz::TimeZone::system();
+        let start = local_midnight(day, &system);
+        assert_eq!(start.timestamp().to_string(), want, "{day}");
         // Read back through the zone's own UTC-to-local map, not the offset
         // the result happens to carry.
-        let midnight = day.and_time(NaiveTime::MIN);
+        let midnight = day.to_datetime(jiff::civil::Time::midnight());
         assert!(
-            start.with_timezone(&Local).naive_local() >= midnight,
+            start
+                .timestamp()
+                .to_zoned_datetime(system.clone())
+                .datetime()
+                >= midnight,
             "{day}: reads the day before"
         );
         assert!(
-            (start - Duration::seconds(1))
-                .with_timezone(&Local)
-                .naive_local()
+            start
+                .timestamp()
+                .checked_sub(jiff::SignedDuration::from_secs(1))
+                .unwrap()
+                .to_zoned_datetime(system)
+                .datetime()
                 < midnight,
             "{day}: the day began earlier"
         );

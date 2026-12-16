@@ -106,6 +106,19 @@ pub struct Source {
     pub volume: f64,
     pub muted: bool,
     pub is_default: bool,
+    /// Whether the source has reported its volume yet, by the rule
+    /// [`Sink::volume_known`] states: `true` only once a `Props` from
+    /// `PipeWire` has carried a non-empty `channelVolumes`. Until then a
+    /// source is listed with `volume` at the placeholder `0.0`, which is not a
+    /// reading. A mute alone does not make it `true`, and neither does the
+    /// empty layout an unconfigured adapter node posts; the backend drops a
+    /// volume step to such a source too, for want of a layout.
+    ///
+    /// The shell's microphone OSD reads a default source with this `false` as
+    /// no reading, so a hot-plugged mic that becomes the default before it
+    /// reports seeds the OSD silently instead of popping it at its 0 %
+    /// placeholder and again at its first real reading (#1700).
+    pub volume_known: bool,
 }
 
 /// An application playback stream — Firefox tabs, Spotify, etc.

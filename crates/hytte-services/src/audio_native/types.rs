@@ -116,13 +116,15 @@ impl NodeEntry {
     }
 
     /// Whether the node has reported its volume: whether its channel cache is
-    /// non-empty. What a sink publishes as `Sink::volume_known` (#1552).
+    /// non-empty. What a sink publishes as `Sink::volume_known` (#1552) and a
+    /// source as `Source::volume_known` (#1700).
     ///
     /// The one definition of "reported" in this backend, and the one it
     /// already used: `send_volume` drops a volume step on an empty cache
     /// because no `Props` has supplied the layout yet
-    /// ([`Command::SetSinkVolume`]), so the backend never publishes a sink as
-    /// known while it would drop a volume step to it for want of a layout.
+    /// ([`Command::SetSinkVolume`], [`Command::SetSourceVolume`]), so the
+    /// backend never publishes a sink or a source as known while it would
+    /// drop a volume step to it for want of a layout.
     /// A mute alone is no reading, and neither is `PipeWire`'s
     /// `{mute: false, channelVolumes: []}`, which an adapter node posts before
     /// it is configured (a Bluetooth sink, until the session manager

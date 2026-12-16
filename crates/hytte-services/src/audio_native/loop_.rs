@@ -442,8 +442,8 @@ pub(super) fn run_once(
 
                     // Emit a snapshot so subscribers see the new node
                     // even before the first param event lands, with
-                    // placeholder volume 0 — a sink says so with
-                    // `volume_known: false` (#1552). The first param event
+                    // placeholder volume 0 — a sink or a source says so with
+                    // `volume_known: false` (#1552, #1700). The first param event
                     // with a channel layout overwrites them with real values.
                     emit_snapshots(&mut state_add.borrow_mut());
                 }
@@ -992,6 +992,7 @@ pub(super) fn emit_snapshots(state: &mut AudioState) {
                 volume,
                 muted: entry.mute,
                 is_default: default_source_name == Some(entry.name.as_str()),
+                volume_known: entry.volume_known(),
             }),
             AudioRole::OutputStream => {
                 // Playback stream → sink: the stream is the link's
@@ -1197,9 +1198,9 @@ pub(super) fn send_command(cmd: Command) {
 mod tests {
     use super::{
         AudioRole, AudioState, COMMAND_TX, Command, DEFAULT_VALUE_TYPE, NodeEntry, PW_INIT,
-        PipewireHandles, SessionEnd, Sink, build_props_pod, default_value_json, emit_snapshots,
-        fold_props_pod, initial_slot, parse_default_name, pw, reconnect_after, run_sessions_with,
-        send_command, session_receiver, supervise_sessions,
+        PipewireHandles, SessionEnd, Sink, Source, build_props_pod, default_value_json,
+        emit_snapshots, fold_props_pod, initial_slot, parse_default_name, pw, reconnect_after,
+        run_sessions_with, send_command, session_receiver, supervise_sessions,
     };
     use crate::retry;
     use hytte_reactive::test_lock::TEST_LOCK;
@@ -1264,6 +1265,15 @@ mod tests {
         let bt = published(&state, 42).expect("bt listed");
         assert!(bt.muted, "the mute is published: {bt:?}");
         assert!(!bt.volume_known, "a mute alone is no reading: {bt:?}");
+
+        // A pod carrying only the mute, no layout field at all.
+        fold_props_pod(&mut state, 42, &props_pod(None, Some(false)));
+        let bt = published(&state, 42).expect("bt listed");
+        assert!(!bt.muted, "the unmute is published: {bt:?}");
+        fold_props_pod(&mut state, 42, &props_pod(None, Some(true)));
+        let bt = published(&state, 42).expect("bt listed");
+        assert!(bt.muted, "the mute is published: {bt:?}");
+        assert!(!bt.volume_known, "a mute-only pod is no reading: {bt:?}");
     }
 
     /// #1552, through the `Props` listener's own fold: a pod with a channel
@@ -1364,6 +1374,84 @@ mod tests {
         let usb = published(&state, 42).expect("usb listed");
         assert!(usb.volume_known && usb.is_default, "{usb:?}");
         assert!((usb.volume - 0.6).abs() < 1e-6, "{usb:?}");
+    }
+
+    /// The source `id` as `sources()` publishes it.
+    fn published_source(state: &AudioState, id: u32) -> Option<Source> {
+        state
+            .handles
+            .sources
+            .get_cloned()
+            .into_iter()
+            .find(|s| s.id == id)
+    }
+
+    /// #1700, the source side of #1552, through the `Props` listener's own
+    /// fold: a source is published `volume_known` by the rule a sink is. A
+    /// source announced as the default (a hot-plugged mic the session manager
+    /// picks before it reports) is listed at once, unknown at the `0.0`
+    /// placeholder. `PipeWire`'s pre-layout pod
+    /// `{mute: false, channelVolumes: []}` leaves it unknown, and so does a
+    /// mute alone, which is published as a mute. Its first channel layout
+    /// makes it known, a 0 % one included: that publishes a change although
+    /// the level and mute it shows do not move, which is what lets the
+    /// microphone OSD seed on it. A later layout is published as the reading
+    /// it is.
+    ///
+    /// Falsify with `volume_known: true`, or `false`, on the `Source` in
+    /// `emit_snapshots`, or by skipping `apply_props` in `fold_props_pod`:
+    /// each reds.
+    #[test]
+    fn a_source_is_volume_unknown_until_a_props_pod_carries_its_channel_layout() {
+        let mut state = AudioState::new(PipewireHandles::default());
+        state.nodes.insert(
+            51,
+            NodeEntry::announced(
+                AudioRole::Source,
+                "usb-mic".to_owned(),
+                "USB mic".to_owned(),
+                None,
+            ),
+        );
+        state.default_source_name = Some("usb-mic".to_owned());
+        emit_snapshots(&mut state);
+        let mic = published_source(&state, 51).expect("listed as soon as it is announced");
+        assert!(mic.is_default, "{mic:?}");
+        assert!(
+            !mic.volume_known,
+            "a placeholder published as a reading: {mic:?}"
+        );
+
+        fold_props_pod(&mut state, 51, &props_pod(Some(Vec::new()), Some(false)));
+        let mic = published_source(&state, 51).expect("mic listed");
+        assert!(
+            !mic.volume_known,
+            "the pre-layout pod published as a reading: {mic:?}"
+        );
+
+        fold_props_pod(&mut state, 51, &props_pod(Some(Vec::new()), Some(true)));
+        let mic = published_source(&state, 51).expect("mic listed");
+        assert!(mic.muted, "the mute is published: {mic:?}");
+        assert!(!mic.volume_known, "a mute alone is no reading: {mic:?}");
+
+        // A pod carrying only the mute, no layout field at all.
+        fold_props_pod(&mut state, 51, &props_pod(None, Some(false)));
+        let mic = published_source(&state, 51).expect("mic listed");
+        assert!(!mic.muted, "the unmute is published: {mic:?}");
+        fold_props_pod(&mut state, 51, &props_pod(None, Some(true)));
+        let mic = published_source(&state, 51).expect("mic listed");
+        assert!(mic.muted, "the mute is published: {mic:?}");
+        assert!(!mic.volume_known, "a mute-only pod is no reading: {mic:?}");
+
+        fold_props_pod(&mut state, 51, &props_pod(Some(vec![0.0]), Some(true)));
+        let mic = published_source(&state, 51).expect("mic listed");
+        assert!(mic.volume_known, "a 0 % reading is a reading: {mic:?}");
+        assert!(mic.volume.abs() < 1e-6 && mic.muted, "{mic:?}");
+
+        fold_props_pod(&mut state, 51, &props_pod(Some(vec![0.4]), Some(false)));
+        let mic = published_source(&state, 51).expect("mic listed");
+        assert!(mic.volume_known && mic.is_default && !mic.muted, "{mic:?}");
+        assert!((mic.volume - 0.4).abs() < 1e-6, "{mic:?}");
     }
 
     /// The value a default pick writes is the one the reader takes back off the

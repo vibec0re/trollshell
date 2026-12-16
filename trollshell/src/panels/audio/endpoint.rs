@@ -1,6 +1,6 @@
 //! Generic keyed-diff row list for pipewire endpoints (sinks & sources).
 //!
-//! `Sink` and `Source` are structurally identical — id, name, description,
+//! `Sink` and `Source` carry the same row fields — id, name, description,
 //! volume, muted, `is_default` — and `sinks.rs`/`sources.rs` used to each
 //! hand-roll the exact same row (default-radio button, name label, volume
 //! slider, mute button) plus the same `HashMap<String, Row>` keyed-diff

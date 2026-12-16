@@ -74,6 +74,25 @@ pub struct Sink {
     /// `true` if this sink matches the current `default.audio.sink`
     /// metadata.
     pub is_default: bool,
+    /// Whether the sink has reported its volume yet: a `Props` from `PipeWire`
+    /// carrying its channel layout (a non-empty `channelVolumes`). The
+    /// registry announces a node before the node reports, so a new sink is
+    /// listed with this `false` and `volume` at the placeholder `0.0`, which
+    /// is not a reading.
+    ///
+    /// A mute alone does not make it `true`, so `muted` can already be real
+    /// while this is `false`. Neither does the empty layout an adapter node
+    /// posts before the session manager configures it (a Bluetooth sink
+    /// does); the backend drops a volume step to such a sink too, for want
+    /// of a layout. It is `true` from the first layout on, and `false` again
+    /// only if the node ever posts an empty one. A node re-created under a
+    /// new id is a new sink and starts at `false`.
+    ///
+    /// Only a consumer that diffs readings needs it. The shell's volume OSD
+    /// reads a default sink with this `false` as no reading, so a hot-plugged
+    /// sink that becomes the default before it reports seeds the OSD
+    /// silently instead of popping it at its real volume (#1552).
+    pub volume_known: bool,
 }
 
 /// One audio input device. Same shape as [`Sink`]; `PipeWire` treats the
@@ -152,7 +171,8 @@ impl Default for PipewireHandles {
 /// backend's first report included — which is indistinguishable from a real
 /// 0 % sink here. A consumer that must tell the two apart (the shell's OSD,
 /// which must not take the first real reading for a change) derives the
-/// default sink from [`sinks`] instead, where that state is an absent entry.
+/// default sink from [`sinks`] instead, where that state is an absent entry
+/// (or a default sink whose [`Sink::volume_known`] is still `false`).
 pub fn default_sink() -> impl Signal<Item = Volume> {
     registry::with(|r| {
         r.get::<PipewireHandles>()

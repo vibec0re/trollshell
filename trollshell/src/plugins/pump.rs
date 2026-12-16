@@ -293,9 +293,17 @@ fn rfc3339_like_chrono(dt: &jiff::ZonedDateTime) -> String {
     // chrono's `OffsetFormat` at minute precision: round half away from
     // zero, and never up to 24:00.
     let minutes = ((offset.abs() + 30) / 60).min(24 * 60 - 1);
+    // The year as chrono writes it: four digits, signed past that. jiff's
+    // `%Y` counts the sign in its width (`-999` for the year -999).
+    let y = dt.year();
+    let year = if (0..=9999).contains(&y) {
+        format!("{y:04}")
+    } else {
+        format!("{y:+05}")
+    };
     format!(
-        "{}{frac}{sign}{:02}:{:02}",
-        dt.strftime("%Y-%m-%dT%H:%M:%S"),
+        "{year}{}{frac}{sign}{:02}:{:02}",
+        dt.strftime("-%m-%dT%H:%M:%S"),
         minutes / 60,
         minutes % 60
     )
@@ -1672,8 +1680,10 @@ mod clock_state_tests {
             123_456_789,
             999_999_999,
         ];
-        // 2000-02-29T00:00:00Z among them, for the leap day.
-        for unix in [UNIX, 951_782_400, 0, -1] {
+        // 2000-02-29T00:00:00Z among them, for the leap day; then 0000-01-01
+        // and a year of -998, where chrono writes `-0998` (jiff cannot hold
+        // the year 10000 chrono writes `+10000`).
+        for unix in [UNIX, 951_782_400, 0, -1, -62_167_219_200, -93_660_000_000] {
             for &offset in &offsets {
                 for nanos in fractions {
                     let ours = to_clock_state(&zoned(unix, nanos, offset));

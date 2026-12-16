@@ -2300,7 +2300,7 @@ pub fn offset_map(tz: &jiff::tz::TimeZone) -> impl Fn(i64) -> Option<i32> + '_ {
 ///
 /// Every wall clock in jiff's civil range is read, and only that range check
 /// decides at the ends: `wall` is counted in seconds on the civil calendar
-/// ([`wall_seconds`]), not as a `Timestamp`, whose range is narrower. Until
+/// (`wall_seconds`), not as a `Timestamp`, whose range is narrower. Until
 /// #1696 it was read as a UTC `Timestamp` first, so a wall clock after
 /// 9999-12-30T22:00 had no instant even in a zone east of UTC where the
 /// instant it names is inside the range (+05:00 at 9999-12-30T23:00 names

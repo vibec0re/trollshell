@@ -300,7 +300,7 @@ pub fn refresh() {
 /// without waiting for the refresh round-trip.
 ///
 /// The due is written as the UTC instant it names (`DUE:…Z`), whatever zone
-/// it carries, byte for byte as before #1696 ([`new_todo`]).
+/// it carries, byte for byte as before #1696 (`new_todo`).
 #[must_use = "the returned UID is the only way to address the new task"]
 pub fn create_task(list_uid: String, summary: String, due: Option<jiff::ZonedDateTime>) -> String {
     let uid = generate_uid();
@@ -326,7 +326,7 @@ pub fn set_completed(list_uid: &str, uid: &str, completed: bool) {
 
 /// Edit a task's SUMMARY + DUE. Same read-modify-write cycle as
 /// [`set_completed`]. A due is written as the UTC instant it names, and
-/// `None` removes the `DUE` ([`edit_todo`]).
+/// `None` removes the `DUE` (`edit_todo`).
 pub fn edit_task(list_uid: &str, uid: &str, summary: String, due: Option<jiff::ZonedDateTime>) {
     send_op(Op::Edit {
         list_uid: list_uid.to_string(),

@@ -4318,7 +4318,10 @@ mod tests {
                 record_audit_at(OWING, &effect, AuditDecision::DroppedUngranted, None, t0);
             }
         });
-        assert!(lines.is_empty(), "the global bucket is still empty: {lines:?}");
+        assert!(
+            lines.is_empty(),
+            "the global bucket is still empty: {lines:?}"
+        );
         assert_eq!(super::pending_drop_audit(OWING), Some(owed));
         let global = with_drop_budgets(|budgets| budgets.global_suppressed);
         assert_eq!(
@@ -4461,7 +4464,13 @@ mod tests {
         let t1 = t0 + Duration::from_secs(10);
         let allowed = || {
             capture_audit(|| {
-                record_audit_at("audit-held-clicked", &effect, AuditDecision::Allowed, None, t1);
+                record_audit_at(
+                    "audit-held-clicked",
+                    &effect,
+                    AuditDecision::Allowed,
+                    None,
+                    t1,
+                );
             })
             .1
         };
@@ -4629,7 +4638,13 @@ mod tests {
 
             t += Duration::from_secs(10);
             let ((), lines) = capture_audit(|| {
-                record_audit_at("schedule-click", &effect, AuditDecision::Allowed, None, t0 + t);
+                record_audit_at(
+                    "schedule-click",
+                    &effect,
+                    AuditDecision::Allowed,
+                    None,
+                    t0 + t,
+                );
             });
             written += lines
                 .iter()
@@ -4676,13 +4691,20 @@ mod tests {
                 flush_drop_audit_at(&id, at);
                 flush_drop_audit_at("reconnect-other", at);
             });
-            for line in lines.iter().filter(|line| !line.ends_with(" decision=allowed")) {
+            for line in lines
+                .iter()
+                .filter(|line| !line.ends_with(" decision=allowed"))
+            {
                 drop_times.push(t);
                 written += records_in(line);
             }
         }
         assert_global_drop_window_bound(&drop_times, 0);
-        assert!(drop_times.len() <= 79, "{} drop-related lines", drop_times.len());
+        assert!(
+            drop_times.len() <= 79,
+            "{} drop-related lines",
+            drop_times.len()
+        );
         assert_eq!(written + pending_drop_records(), IDS * PER_ID);
     }
 

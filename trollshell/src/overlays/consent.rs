@@ -9,41 +9,54 @@
 //! and routes the choice back to the requesting plugin as
 //! `HostMsg::ConsentDecision` over its outbound channel.
 //!
-//! # Two cards, and the difference is what silence means (#947 P3)
+//! # Two cards, and silence sends nothing on either (#947 P3, #1542)
 //!
 //! The effect carries a [`ConsentChoices`], and this module is the only place
 //! that turns it into widgets:
 //!
-//! | [`ConsentChoices`] | buttons | 60 s / `Esc` | keyboard default |
+//! | [`ConsentChoices`] | buttons | 60 s / `Esc` / no output | keyboard default |
 //! | --- | --- | --- | --- |
-//! | `Grant` (default) | Allow once / This session / Always / Deny | [`ConsentDecision::Deny`] | `Always` |
+//! | `Grant` (default) | Allow once / This session / Always / Deny | **nothing is sent** | none |
 //! | `Approval` | **Approve / Deny** | **nothing is sent** | none |
 //!
-//! `Grant` is #487 unchanged, down to the byte: `GRANT_CARD` is the same four
-//! labels in the same order with the same style classes, and `golden_card_*`
-//! pins that.
+//! `Grant`'s buttons are #487's, down to the byte: `GRANT_CARD` is the same
+//! four labels in the same order with the same style classes, and
+//! `golden_card_*` pins that.
 //!
 //! `Approval` (spec §6.5) is for a one-shot decision on a queued item — a
 //! hyperhive approval — where "This session" and "Always" would name a standing
-//! grant the requester cannot honour. Its silence rule is the load-bearing half:
-//! an unanswered prompt sends **no** decision, because a `Deny` there resolves
-//! the item durably on the far side and "nobody was at the screen" is not
-//! evidence for that. The requester keeps the item pending and re-raises on
-//! demand. See [`ConsentChoices::unanswered`], which is where that rule lives so
-//! both ends read it from one place.
+//! grant the requester cannot honour.
 //!
-//! For the same reason the `Approval` card focuses **no** button: the surface
-//! takes the keyboard exclusively, so a stray `Return` must not be able to
-//! answer it either way. `Esc` still dismisses (sending nothing), which is the
-//! deliberate no-op the card wants a key for.
+//! **Silence decides nothing**, on either card. A `Deny` is a durable answer
+//! on both requesters' far sides — the hive resolves the approval, and the
+//! infobroker persists a standing refusal to `grants.toml` — and "nobody was at
+//! the screen" is not evidence for either. So only a click on **Deny** sends
+//! `Deny`. A prompt that times out, is dismissed with `Esc`, or has no output
+//! to be drawn on sends no decision at all, and the requester's own deadline
+//! answers for it: the agents plugin keeps the approval pending and re-raises
+//! on demand, and the infobroker's park timeout answers the agent with a
+//! transient, retryable refusal and persists nothing. That was the approval
+//! card's rule from the start (#947 P3); the grant card denied on silence until
+//! #1542 item 5 (Annika, 2026-10-27, from #1489's owner question 2). See
+//! [`ConsentChoices::unanswered`], which is where the rule lives so both ends
+//! read it from one place.
+//!
+//! **Neither card focuses a button** when it opens (Annika on #1601,
+//! 2026-12-16: "none, so you have to click"). The surface takes the keyboard
+//! exclusively, so a stray `Return` or `Space` must not be able to answer it
+//! either way — on the grant card, #487's default (`Always`) let one grant an
+//! agent permanent access. `Esc` dismisses either card, sending nothing, and
+//! the buttons stay focusable, so `Tab` reaches them for a keyboard user who
+//! means to answer ("I'd prefer to tab to the button"). See
+//! `keyboard_default`.
 //!
 //! **Bounded (60 s).** Every prompt tears down after `PROMPT_TIMEOUT`, so a
-//! wedged UI never leaves a card on screen; whether that teardown *sends* a
-//! decision is the table above. Every prompt resolves **exactly once** — the
-//! first of a button click, `Esc`, or the timeout wins and cancels the rest.
-//! A card taken off the screen unresolved — superseded by a newer request,
-//! closed by a hot-plug — sends **nothing**: its requester falls back to its
-//! own deadline, and no decision is made for a card nobody can see.
+//! wedged UI never leaves a card on screen; that teardown sends nothing (the
+//! table above). Every prompt resolves **exactly once** — the first of a
+//! button click, `Esc`, or the timeout wins and cancels the rest. A card taken
+//! off the screen unresolved — superseded by a newer request, closed by a
+//! hot-plug — sends **nothing** either: its requester falls back to its own
+//! deadline, and no decision is made for a card nobody can see.
 //!
 //! **Focused output.** [`install`] registers each monitor by connector;
 //! [`request`] picks the monitor for niri's focused output via the shared
@@ -72,13 +85,14 @@ use tokio::sync::mpsc;
 
 /// How long a prompt stays up unanswered before it tears itself down (#487).
 ///
-/// Read from the **proto**, not spelled here, since #1140: a requester using
-/// [`ConsentChoices::Approval`] receives nothing when this fires and must run
-/// its own deadline, so the number is one both processes read rather than two
-/// that happen to agree today ([`CONSENT_PROMPT_TIMEOUT_SECS`]).
+/// Read from the **proto**, not spelled here, since #1140: a requester
+/// receives nothing when this fires and must run its own deadline, so the
+/// number is one both processes read rather than two that happen to agree
+/// today ([`CONSENT_PROMPT_TIMEOUT_SECS`]).
 ///
 /// What the teardown *sends* is [`ConsentChoices::unanswered`]'s call, not this
-/// constant's: `Deny` for a grant, nothing at all for an approval.
+/// constant's: nothing at all, on either card (#1542 item 5 made that true of
+/// the grant card too).
 const PROMPT_TIMEOUT: Duration = Duration::from_secs(CONSENT_PROMPT_TIMEOUT_SECS);
 
 /// The timeout [`request`] arms: [`PROMPT_TIMEOUT`], except under `gtk_tests`,
@@ -207,20 +221,27 @@ pub(crate) fn plan(choices: ConsentChoices) -> CardPlan {
 }
 
 /// Which button (as an index into [`card`]) takes the keyboard focus when the
-/// prompt appears, if any.
+/// prompt appears, if any: **none**, on either card (Annika on #1601,
+/// 2026-12-16: "none, so you have to click").
 ///
-/// `Grant` focuses the **least-destructive** choice — #487's rule, so a
-/// keyboard user cannot fall onto `Deny`. `Approval` focuses **nothing**: both
-/// of its buttons are consequential (one merges a config change, the other
-/// resolves the request negatively), and the surface holds the keyboard
-/// exclusively, so any default would let a stray `Return` from another window
-/// answer it. `Esc` remains the keyboard's only reach into that card, and it
-/// sends nothing.
+/// The surface holds the keyboard exclusively, so any default would let a
+/// stray `Return` or `Space` from another window answer the card. Every button
+/// on both cards is consequential: the approval card's two merge a config
+/// change or resolve the request negatively, and on the grant card the old
+/// default, `Always`, granted an agent permanent access. `Esc` dismisses
+/// either card and sends nothing.
+///
+/// No default is not no keyboard: the buttons stay focusable, so `Tab` and
+/// `Shift+Tab` reach them for a keyboard user who means to answer (Annika, the
+/// same comment: "I'd prefer to tab to the button"). Nothing here or in
+/// [`request`] may make them unfocusable.
+///
+/// Kept, with [`CardPlan::focus`], although it answers `None` throughout: the
+/// goldens pin its answer per card, and a card that ever wants a default has
+/// one place to name it.
 pub(crate) const fn keyboard_default(choices: ConsentChoices) -> Option<usize> {
     match choices {
-        // The last entry, `Always` — see `GRANT_CARD`.
-        ConsentChoices::Grant => Some(GRANT_CARD.len() - 1),
-        ConsentChoices::Approval => None,
+        ConsentChoices::Grant | ConsentChoices::Approval => None,
     }
 }
 
@@ -261,6 +282,28 @@ thread_local! {
     /// [`close_all`] + [`install`].
     static MONITORS: RefCell<BTreeMap<String, Monitor>> =
         const { RefCell::new(BTreeMap::new()) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Every `(request_id, plan)` [`request`] resolved on this thread, oldest
+    /// first: the [`CardPlan`] it went on to draw, recorded **after** `plan`
+    /// is built, not the `choices` argument it was handed. Test builds only.
+    ///
+    /// `plugins::effects`' pass-through test reads it. Since #1542 item 5 the
+    /// channel cannot tell the two cards apart (neither sends anything on
+    /// silence, so with no output to draw on both answer nothing), and this
+    /// record is what still can. Recording the plan rather than the argument
+    /// is the point: a `request` that ignored its `choices` — built the card
+    /// from `ConsentChoices::default()`, say, which is the four-button grant
+    /// card — would record the plan it actually drew (#1601 review, MED-1).
+    static REQUESTED: RefCell<Vec<(u64, CardPlan)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Drain what [`request`] has recorded on this thread (see `REQUESTED`).
+#[cfg(test)]
+pub(crate) fn take_requested() -> Vec<(u64, CardPlan)> {
+    REQUESTED.with(RefCell::take)
 }
 
 /// Register `monitor` as a candidate output for consent prompts. Called per
@@ -328,9 +371,10 @@ pub fn close_all() {
 ///
 /// `choices` picks the card — see the module docs' table. If no output is
 /// mounted there is nowhere to ask, and the fallback follows the same rule the
-/// timeout does ([`ConsentChoices::unanswered`]): a grant is denied immediately
-/// so the agent is never left hanging, an approval sends nothing and stays
-/// pending on the requester's side.
+/// timeout does ([`ConsentChoices::unanswered`]): nothing is sent, on either
+/// card, and the requester's own deadline answers for it — the infobroker's
+/// park timeout with a transient refusal, the agents plugin by keeping the
+/// approval pending.
 // One cohesive overlay-construction function (card + buttons + Esc + the
 // bounded-resolve wiring); the length is the widget count, not branching — like
 // `osd::build_osd_view`, splitting it would scatter the paired setup for no gain.
@@ -366,17 +410,19 @@ pub fn request(
     // The one place this function decides anything about the card. Every site
     // below reads `plan`; none names a decision of its own.
     let plan = plan(choices);
+    #[cfg(test)]
+    REQUESTED.with(|r| r.borrow_mut().push((request_id, plan)));
 
     let Some(monitor) = focused_monitor() else {
         // No output to prompt on — which is silence of the most literal kind,
-        // so it follows the same rule the timeout does. A grant is denied
-        // straight away rather than stranding the agent; an approval sends
-        // nothing, because the whole point of `ConsentChoices::Approval` is
-        // that a decision nobody made is not a decision (spec §6.5) — the
-        // requester's own badge is what surfaces it instead.
+        // so it follows the same rule the timeout does: a decision nobody
+        // made is not a decision (spec §6.5, #1542 item 5), so nothing is
+        // sent on either card and the requester's own deadline answers. The
+        // `Some` arm is kept for a future card whose silence rule says
+        // otherwise; no card's does today.
         match plan.on_silence {
             Some(decision) => {
-                tracing::warn!(request_id, %agent, "consent prompt: no monitor to show on; denying");
+                tracing::warn!(request_id, %agent, ?decision, "consent prompt: no monitor to show on; sending the card's silence answer");
                 let _ = outbound.try_send(HostMsg::ConsentDecision {
                     request_id,
                     decision,
@@ -436,10 +482,10 @@ pub fn request(
     // the window, and cancels the timer. `done` is the guard.
     //
     // `resolve` takes an `Option`: `Some(d)` sends `d` back to the plugin,
-    // `None` tears the card down **silently**. Only the second exists because of
-    // `ConsentChoices::Approval` — see the module docs — and routing both
-    // through one closure is what keeps "exactly once" a single guard rather
-    // than two that could both fire.
+    // `None` tears the card down **silently**. A click is always the first;
+    // `Esc` and the timeout are the second on both cards (the module docs'
+    // silence rule) — and routing both through one closure is what keeps
+    // "exactly once" a single guard rather than two that could both fire.
     let done: Rc<Cell<bool>> = Rc::new(Cell::new(false));
     let timeout: Rc<Cell<Option<glib::SourceId>>> = Rc::new(Cell::new(None));
 
@@ -545,6 +591,10 @@ pub fn request(
     // if it is still this card's (the compositor closing the surface on its
     // own would otherwise strand it). `resolve`'s own `close` lands here after
     // it has done all three — a no-op. The `prompt` overlay's teardown idiom.
+    //
+    // Since #1542 item 5 a late timer would send nothing anyway (no card's
+    // silence sends a decision), so for decisions this is the second of two
+    // guards; for the slot and the timer it is still the only one.
     {
         let done = done.clone();
         let timeout = timeout.clone();
@@ -562,10 +612,12 @@ pub fn request(
 
     window.set_visible(true);
     window.present();
-    // Focus the card's keyboard default, or explicitly nothing — see
-    // `keyboard_default`. The `set_focus(None)` is not redundant: GTK focuses
-    // the first focusable child of a freshly-presented window on its own, which
-    // on the approval card would be `Deny`.
+    // Focus explicitly nothing, on either card — `keyboard_default` answers
+    // `None` for both (Annika on #1601). The `set_focus(None)` is not
+    // redundant: GTK focuses the first focusable child of a freshly-presented
+    // window on its own, which on either card would be `Deny`. It only clears
+    // the focus; `Tab` still reaches every button. The `Some` arm is kept for
+    // a card that ever names a default; none does today.
     match plan.focus.and_then(|i| widgets.get(i)) {
         Some(btn) => {
             btn.grab_focus();
@@ -680,22 +732,18 @@ mod tests {
     /// `MONITORS` empty (its state in any test thread) every call takes it.
     ///
     /// Falsification: make that arm deny unconditionally — the exact mutation
-    /// the review shipped green — and the second half fails, because an
-    /// approval nobody could be shown would answer `Deny { id }` to the hive.
+    /// the review shipped green — and both halves fail. For the approval, the
+    /// hive would hear `Deny { id }`; for the grant, the infobroker would
+    /// persist a standing refusal for an agent whose card was never drawn
+    /// (#1542: a session with every output gone, say a closed lid).
     #[test]
     fn the_no_monitor_arm_follows_the_silence_rule() {
         let (tx, mut rx) = mpsc::channel::<HostMsg>(4);
         request(1, "a", "", "s", "d", ConsentChoices::Grant, tx.clone());
-        match rx.try_recv() {
-            Ok(HostMsg::ConsentDecision {
-                request_id,
-                decision,
-            }) => {
-                assert_eq!(request_id, 1);
-                assert_eq!(decision, ConsentDecision::Deny);
-            }
-            other => panic!("a grant with no output must deny (#487), got {other:?}"),
-        }
+        assert!(
+            rx.try_recv().is_err(),
+            "a grant with no output must answer nothing: the infobroker persists a Deny (#1542)"
+        );
 
         request(2, "a", "", "s", "d", ConsentChoices::Approval, tx);
         assert!(
@@ -720,9 +768,13 @@ mod tests {
     ///
     /// Its limit, stated rather than papered over: a mutation that reaches the
     /// same wrong outcome without naming a variant (say, hardcoding
-    /// `ConsentChoices::Grant` into the `plan(…)` call) is invisible here —
-    /// that one is caught by `the_no_monitor_arm_follows_the_silence_rule`
-    /// instead, which is why both exist.
+    /// `ConsentChoices::Grant` into the `plan(…)` call) is invisible here.
+    /// `the_no_monitor_arm_follows_the_silence_rule` used to catch that one,
+    /// while a grant card's silence still sent `Deny`; since #1542 item 5
+    /// neither card's does, so it is `plugins::effects`'
+    /// `the_broker_passes_the_effects_own_choice_set_through` that catches
+    /// it now, by reading the [`CardPlan`](super::CardPlan) `request` actually
+    /// resolved from `REQUESTED` (#1601 review, MED-1).
     #[test]
     fn request_never_names_a_decision_of_its_own() {
         let body = request_fn_body();
@@ -781,13 +833,23 @@ mod tests {
     }
 
     /// #487's card, pinned literally. #947 P3 made the buttons table-driven and
-    /// added a second card; this is the assertion that the first one did not
-    /// move by so much as a label, an order, a style class or a decision.
+    /// added a second card; this is the assertion that the first one's buttons
+    /// did not move by so much as a label, an order, a style class or a
+    /// decision.
+    ///
+    /// The last two lines are where it now differs from #487, and both are
+    /// deliberate: `unanswered=None` since #1542 item 5 (an unanswered grant
+    /// card used to send `Some(Deny)`, which the infobroker persisted as a
+    /// standing refusal), and `keyboard_default=none` since Annika's answer on
+    /// #1601, 2026-12-16 (it used to be `3`, `Always`, so a stray `Return`
+    /// granted an agent permanent access).
     ///
     /// Falsification: swap two labels, drop `destructive-action`, or re-order
-    /// the table, and this goes red with a diff naming the row.
+    /// the table, and this goes red with a diff naming the row; give the grant
+    /// card its `Some(Deny)` silence rule back and the last line does; give it
+    /// `Always` as its keyboard default back and the line above it does.
     #[test]
-    fn golden_card_grant_is_487_unchanged() {
+    fn golden_card_grant_keeps_487s_buttons() {
         assert_eq!(
             render_card(ConsentChoices::Grant),
             "\
@@ -795,8 +857,8 @@ Deny|Deny|destructive-action
 Allow once|AllowOnce|
 This session|AllowSession|
 Always|AllowAlways|suggested-action
-keyboard_default=3
-unanswered=Some(Deny)
+keyboard_default=none
+unanswered=None
 "
         );
     }
@@ -839,17 +901,20 @@ unanswered=None
         }
     }
 
-    /// The approval card's silence rule is the one the keyboard must not be
-    /// able to route around, so no button may hold the default focus.
+    /// Neither card's silence rule may be routed around from the keyboard, so
+    /// no button on either holds the default focus (Annika on #1601,
+    /// 2026-12-16): a stray `Return` must answer nothing. The widget half is
+    /// pinned under a display by `gtk_tests`'
+    /// `no_card_opens_focused_and_tab_reaches_its_buttons`.
+    ///
+    /// Falsification: give the grant card `Always` (`Some(GRANT_CARD.len() -
+    /// 1)`) back as its default and this reds on the grant row.
     #[test]
-    fn the_approval_card_focuses_no_button() {
-        assert_eq!(keyboard_default(ConsentChoices::Approval), None);
-        // …and the grant card's default is an `Allow*`, never `Deny` (#487).
-        let idx = keyboard_default(ConsentChoices::Grant).expect("a default");
-        assert_ne!(
-            card(ConsentChoices::Grant)[idx].decision,
-            ConsentDecision::Deny
-        );
+    fn no_card_focuses_a_button() {
+        for choices in [ConsentChoices::Grant, ConsentChoices::Approval] {
+            assert_eq!(keyboard_default(choices), None, "{choices:?}");
+            assert_eq!(plan(choices).focus, None, "{choices:?}");
+        }
     }
 
     /// #487's sentence, unchanged whenever a datasource is named.
@@ -1006,22 +1071,41 @@ pub(crate) mod gtk_tests {
         panic!("no {label:?} button on the card");
     }
 
-    /// Press `Esc` on the card, through its own key controller.
-    fn escape(window: &gtk::Window) {
+    /// Press `key` on the card, through its own key controller. Answers what
+    /// the controller did with it: `true` if it stopped the key, `false` if it
+    /// let it on to the window's own bindings.
+    fn press(window: &gtk::Window, key: gdk::Key, modifiers: gdk::ModifierType) -> bool {
         let controller = window
             .observe_controllers()
             .into_iter()
             .filter_map(Result::ok)
             .find_map(|c| c.downcast::<gtk::EventControllerKey>().ok())
             .expect("the card has a key controller");
-        controller.emit_by_name::<bool>(
-            "key-pressed",
-            &[
-                &gdk::Key::Escape.into_glib(),
-                &0u32,
-                &gdk::ModifierType::empty(),
-            ],
+        controller.emit_by_name::<bool>("key-pressed", &[&key.into_glib(), &0u32, &modifiers])
+    }
+
+    /// Press `Esc` on the card, through its own key controller.
+    fn escape(window: &gtk::Window) {
+        assert!(
+            press(window, gdk::Key::Escape, gdk::ModifierType::empty()),
+            "the card's controller stops `Esc`"
         );
+    }
+
+    /// The window's focus widget, as `gtk_window_get_focus` reports it.
+    /// Disambiguated: `GtkWindowExt` and `RootExt` both carry `focus`.
+    fn focus_of(window: &gtk::Window) -> Option<gtk::Widget> {
+        gtk::prelude::GtkWindowExt::focus(window)
+    }
+
+    /// The label of the button holding `window`'s focus — `None` when the
+    /// focus is on nothing or on something that is not a button.
+    fn focused_button(window: &gtk::Window) -> Option<String> {
+        focus_of(window)?
+            .downcast::<gtk::Button>()
+            .ok()?
+            .label()
+            .map(Into::into)
     }
 
     fn a_dialog_may_raise() -> bool {
@@ -1059,9 +1143,15 @@ pub(crate) mod gtk_tests {
     }
 
     /// The timer's resolution releases the slot too — the commonest way a
-    /// card ends, since an unanswered approval is the expected case.
+    /// card ends, since an unanswered card is the expected case — and, for a
+    /// grant card, sends nothing (#1542 item 5): the infobroker would persist
+    /// a `Deny` as a standing refusal, so 60 s with nobody at the screen must
+    /// leave the requester to its own park deadline and its transient answer.
+    ///
+    /// Falsification: give `ConsentChoices::Grant` its `Some(Deny)` silence
+    /// rule back and the last assertion reds with the timer's `Deny`.
     #[gtk::test]
-    fn a_timed_out_card_releases_its_slot() {
+    fn a_timed_out_card_releases_its_slot_and_sends_nothing() {
         let _mounted = Mounted::new();
         let (tx, mut rx) = mpsc::channel(4);
         TIMEOUT.set(Some(SHORT));
@@ -1072,17 +1162,20 @@ pub(crate) mod gtk_tests {
 
         assert!(!is_up(), "a timed-out card must give up the slot");
         assert!(a_dialog_may_raise());
-        assert!(matches!(
-            rx.try_recv(),
-            Ok(HostMsg::ConsentDecision {
-                request_id: 1,
-                decision: ConsentDecision::Deny,
-            })
-        ));
+        let sent = rx.try_recv();
+        assert!(
+            sent.is_err(),
+            "a timed-out grant card must send nothing (#1542), got {sent:?}"
+        );
     }
 
     /// `Esc` — the same `resolve(plan.on_silence)` call the timer makes —
-    /// releases the slot on both cards, whatever it sends.
+    /// releases the slot on both cards and sends nothing on either: an `Esc`
+    /// is a dismissal, not a refusal (#1542 item 5 for the grant card, §6.5
+    /// for the approval card).
+    ///
+    /// Falsification: give `ConsentChoices::Grant` its `Some(Deny)` silence
+    /// rule back and the first card's assertion reds.
     #[gtk::test]
     fn an_unanswered_card_releases_its_slot() {
         let _mounted = Mounted::new();
@@ -1092,13 +1185,11 @@ pub(crate) mod gtk_tests {
         escape(&grant);
         assert!(!is_up());
         assert!(a_dialog_may_raise());
-        assert!(matches!(
-            rx.try_recv(),
-            Ok(HostMsg::ConsentDecision {
-                request_id: 1,
-                decision: ConsentDecision::Deny,
-            })
-        ));
+        let sent = rx.try_recv();
+        assert!(
+            sent.is_err(),
+            "an Esc on a grant card must send nothing (#1542), got {sent:?}"
+        );
 
         let approval = raise(2, ConsentChoices::Approval, &tx);
         escape(&approval);
@@ -1110,14 +1201,41 @@ pub(crate) mod gtk_tests {
         );
     }
 
+    /// The control for the two tests above: with silence sending nothing, a
+    /// click on **Deny** is the one way a grant card refuses, and it still
+    /// does — the decision the infobroker persists as a standing no.
+    ///
+    /// Falsification: the over-correction — have `resolve` drop every `Deny`,
+    /// so that no card can ever refuse — and this reds (nothing arrives).
+    #[gtk::test]
+    fn a_deny_click_still_denies() {
+        let _mounted = Mounted::new();
+        let (tx, mut rx) = mpsc::channel(4);
+        let card = raise(1, ConsentChoices::Grant, &tx);
+
+        button(&card, "Deny").emit_clicked();
+
+        assert!(!is_up());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(HostMsg::ConsentDecision {
+                request_id: 1,
+                decision: ConsentDecision::Deny,
+            })
+        ));
+    }
+
     /// A superseded card is over when the newer one replaces it: its timer
     /// must neither send a late decision for the old request — a grant's
     /// `Deny`, which the infobroker persists, for a card nobody could still
     /// see — nor release the slot the replacement now holds, or a dialog could
     /// be raised over a live card (#1361 review, HIGH-1).
     ///
-    /// Falsified by deleting the `connect_unmap` teardown (the late `Deny`
-    /// arrives).
+    /// Two guards hold the first half since #1542 item 5: the `connect_unmap`
+    /// teardown disarms the timer, and the grant card's silence rule sends
+    /// nothing even if it fires. So this goes red only when **both** regress —
+    /// delete the teardown *and* give `ConsentChoices::Grant` its `Some(Deny)`
+    /// back, and the late `Deny` arrives; either mutation alone stays green.
     #[gtk::test]
     fn a_superseded_card_sends_nothing_and_keeps_the_live_cards_slot() {
         let _mounted = Mounted::new();
@@ -1178,6 +1296,86 @@ pub(crate) mod gtk_tests {
         assert!(
             rx.try_recv().is_err(),
             "nothing is decided for a card nobody saw out"
+        );
+    }
+
+    /// Annika's answer on #1601 (2026-12-16), both halves, on both cards.
+    /// "None, so you have to click": a card opens with **no** focus widget, so
+    /// a stray `Return` or `Space` has nothing to activate. "I'd prefer to tab
+    /// to the button": the buttons stay focusable, and GTK's own `Tab`
+    /// binding lands on one.
+    ///
+    /// `Tab` is driven the way GTK drives it: `GtkWindow` binds `Tab` and
+    /// `Shift+Tab` to its `move-focus` keybinding signal, emitted here with
+    /// the direction each key carries. That the card's own key controller lets
+    /// both keys through to those bindings — it stops `Esc` and nothing else
+    /// — is the other half, asserted through the controller itself. Each
+    /// direction starts from a freshly raised card, which is the state a
+    /// keyboard user meets.
+    ///
+    /// Measured under `xvfb-run`, from nothing focused: `Tab` lands on the
+    /// leftmost button, `Deny`, on both cards; `Shift+Tab` on the rightmost,
+    /// the card's affirmative end (`Always` on the grant card, `Approve` on
+    /// the approval card).
+    ///
+    /// Falsification: give the grant card `Always` back as its keyboard
+    /// default and the grant card's first assertion reds with `"Always"`;
+    /// delete the `set_focus(None)` arm in `request` and GTK's own initial
+    /// focus leaves `Deny` focused on both cards; make the buttons
+    /// `set_focusable(false)` and the `Tab` half reds; have the key controller
+    /// stop every key rather than only `Esc` and the controller half does.
+    #[gtk::test]
+    fn no_card_opens_focused_and_tab_reaches_its_buttons() {
+        let _mounted = Mounted::new();
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut id = 0;
+        for (choices, forward, backward) in [
+            (ConsentChoices::Grant, "Deny", "Always"),
+            (ConsentChoices::Approval, "Deny", "Approve"),
+        ] {
+            for (direction, lands_on) in [
+                (gtk::DirectionType::TabForward, forward),
+                (gtk::DirectionType::TabBackward, backward),
+            ] {
+                id += 1;
+                let card = raise(id, choices, &tx);
+                run_for(SHORT * 10);
+
+                assert!(
+                    focus_of(&card).is_none(),
+                    "{choices:?}: the card must open with nothing focused, found {:?} (button {:?})",
+                    focus_of(&card).map(|w| w.type_().name()),
+                    focused_button(&card),
+                );
+
+                for (key, modifiers) in [
+                    (gdk::Key::Tab, gdk::ModifierType::empty()),
+                    (gdk::Key::ISO_Left_Tab, gdk::ModifierType::SHIFT_MASK),
+                ] {
+                    assert!(
+                        !press(&card, key, modifiers),
+                        "{choices:?}: the card's controller must let {:?} through to the window's bindings",
+                        key.name(),
+                    );
+                }
+                assert!(is_up(), "{choices:?}: a Tab press must not end the card");
+
+                card.emit_move_focus(direction);
+                run_for(SHORT * 10);
+                assert_eq!(
+                    focused_button(&card).as_deref(),
+                    Some(lands_on),
+                    "{choices:?}: {direction:?} from nothing focused must land on a button"
+                );
+
+                escape(&card);
+                assert!(!is_up(), "{choices:?}: Esc gives the slot back");
+            }
+        }
+        let sent = rx.try_recv();
+        assert!(
+            sent.is_err(),
+            "focus moves and an Esc decide nothing, got {sent:?}"
         );
     }
 }

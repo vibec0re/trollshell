@@ -17,6 +17,9 @@
 //! and back to networkd once it manages a link again (N8), stays
 //! networkd's while no `NetworkManager` runs, without starting one (N9),
 //! and stays networkd's through a restart within the grace period (N10).
+//! Since #1713's review, a `NetworkManager` that leaves between answering
+//! `GetDevices` and the read of its device is not taken for one with no
+//! links (N11 gives its name up, N12 drops off with the read in flight).
 //!
 //! Each test re-execs this test binary with `DBUS_SYSTEM_BUS_ADDRESS` set to
 //! a fresh broker, for the reason and in the shape `bluetooth::devices`'
@@ -1688,5 +1691,155 @@ async fn n10_a_networkd_restarted_within_the_grace_period_is_kept() {
         "the control: a plain ListLinks starts networkd ({:?})",
         plain.err()
     );
+    println!("{CHILD_OK} {}", test_name(TEST));
+}
+
+// ── #1713 review: a NetworkManager that leaves mid-read ─────────────────────
+
+/// A device `GetAll` to `NetworkManager`'s name, as [`monitor`] records it:
+/// the first call of a read once `GetDevices` has answered.
+const NM_DEVICE_GET_ALL: &str =
+    "org.freedesktop.NetworkManager GetAll org.freedesktop.NetworkManager.Device";
+
+/// A `NetworkManager` that answers `GetDevices` with one device and has left
+/// by the time that device is read, the way `how` says: it gives its name up
+/// before it answers `GetDevices`, so the device's `GetAll` meets no owner
+/// ([`Leave::Release`]), or it answers and drops off the bus when the
+/// `GetAll` arrives, which the bus answers `NoReply` ([`Leave::Disconnect`]).
+/// Returns the members it was sent.
+async fn leaving_networkmanager(address: &str, how: Leave) -> Arc<Mutex<Vec<String>>> {
+    let conn = zbus::connection::Builder::address(address)
+        .build()
+        .await
+        .expect("the leaving NetworkManager connects");
+    let mut stream = zbus::MessageStream::from(&conn);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let (task_conn, task_calls) = (conn.clone(), calls.clone());
+    tokio::spawn(async move {
+        while let Some(Ok(msg)) = stream.next().await {
+            if msg.message_type() != zbus::message::Type::MethodCall {
+                continue;
+            }
+            let hdr = msg.header();
+            let member = hdr.member().map(ToString::to_string).unwrap_or_default();
+            task_calls.lock().expect("calls").push(member.clone());
+            match (member.as_str(), how) {
+                ("GetDevices", _) => {
+                    if how == Leave::Release {
+                        let _ = task_conn.release_name(NM_NAME).await;
+                    }
+                    let devices = vec![OwnedObjectPath::try_from(NM_DEVICE).expect("a path")];
+                    let _ = task_conn.reply(&hdr, &devices).await;
+                }
+                ("GetAll", Leave::Disconnect) => {
+                    let _ = task_conn.close().await;
+                    return;
+                }
+                _ => {
+                    let _ = task_conn
+                        .reply_error(&hdr, "org.freedesktop.DBus.Error.UnknownMethod", &"no")
+                        .await;
+                }
+            }
+        }
+    });
+    conn.request_name(NM_NAME)
+        .await
+        .expect("own org.freedesktop.NetworkManager");
+    calls
+}
+
+/// The body of n11 and n12: networkd stops, and the `NetworkManager` the
+/// watch reads after the grace period leaves as `how` says, between
+/// `GetDevices` and its device's `GetAll`. The watch reads it `reads` times
+/// in all. Nothing it answered is published: networkd's last links stay,
+/// marked unanswered, as with no `NetworkManager` at all (n9).
+async fn a_networkmanager_leaving_mid_read(address: &str, how: Leave, reads: usize) {
+    let seen = monitor(address).await;
+    let nm_calls = leaving_networkmanager(address, how).await;
+    let networkd = scripted_networkd(address, TWO_LINKS, None).await;
+    let service = spawn_service();
+    wait_published(&service, LinkSource::Networkd, &["eth0", "wlan0"]).await;
+    wait_seen(&seen, NETWORKD_HAS_OWNER, 1).await;
+    let published = record(&service);
+
+    networkd
+        .conn
+        .release_name(NETWORKD_NAME)
+        .await
+        .expect("release org.freedesktop.network1");
+    wait_seen(&seen, NM_GET_DEVICES, reads).await;
+    // Let the service act on the last answer before looking.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        count(&seen, NM_DEVICE_GET_ALL) >= 1,
+        "the read never got to the device, so this test shows nothing: {:?}",
+        seen.lock().expect("seen")
+    );
+    assert_eq!(
+        count(&seen, NM_GET_DEVICES),
+        reads,
+        "NetworkManager was read again with nothing to say it is back (it was sent {:?})",
+        nm_calls.lock().expect("calls")
+    );
+    let published = published.lock().expect("published").clone();
+    assert!(
+        published.iter().all(|(links, _)| !links.is_empty()),
+        "an empty list was published: {published:?}"
+    );
+    assert!(
+        published
+            .iter()
+            .all(|(_, source)| *source != LinkSource::NetworkManager),
+        "a reading NetworkManager never finished was published as its answer: {published:?}"
+    );
+    assert_eq!(
+        (link_names(&service.links), service.source.get()),
+        (
+            vec!["eth0".to_owned(), "wlan0".to_owned()],
+            LinkSource::Unknown
+        ),
+        "networkd's last links were not kept, marked unanswered"
+    );
+    assert_eq!(activations(), 0, "networkd was started on the way");
+    service.task.abort();
+}
+
+/// networkd stops, and the `NetworkManager` the watch then reads gives its
+/// name up after answering `GetDevices`, so its device's `GetAll` meets no
+/// owner (#1713 review, LOW-1). That read fails as a whole, on the bus's
+/// no-owner answer, which is `NetworkManager` not running: the watch waits
+/// for a sign and reads it once only. The review measured the read
+/// answering `Ok([])` instead, and the list ending on `[]` from an
+/// answering source.
+///
+/// **Falsification:** let `link_from_device` leave the device out on the
+/// no-owner answer (`Ok(None)`, the rule before the review) and the
+/// recording ends on `([], NetworkManager)`.
+#[tokio::test(flavor = "multi_thread")]
+async fn n11_a_networkmanager_that_leaves_mid_read_is_not_its_answer() {
+    const TEST: &str = "n11_a_networkmanager_that_leaves_mid_read_is_not_its_answer";
+    let Some(address) = in_child(TEST) else {
+        return run_in_child(TEST).await;
+    };
+    a_networkmanager_leaving_mid_read(&address, Leave::Release, 1).await;
+    println!("{CHILD_OK} {}", test_name(TEST));
+}
+
+/// n11 with the `NetworkManager` dropping off the bus while its device's
+/// `GetAll` is in flight, which the bus answers `NoReply` (#1713 review,
+/// LOW-1). That read fails as a whole too. `NoReply` is not the no-owner
+/// answer, so the watch reads `NetworkManager` again 10 s later
+/// (`NmFailed`), which then meets no owner and waits for a sign: two reads.
+///
+/// **Falsification:** let `link_from_device` leave the device out on
+/// `NoReply` and the first read publishes `([], NetworkManager)`.
+#[tokio::test(flavor = "multi_thread")]
+async fn n12_a_networkmanager_that_drops_off_mid_read_is_not_its_answer() {
+    const TEST: &str = "n12_a_networkmanager_that_drops_off_mid_read_is_not_its_answer";
+    let Some(address) = in_child(TEST) else {
+        return run_in_child(TEST).await;
+    };
+    a_networkmanager_leaving_mid_read(&address, Leave::Disconnect, 2).await;
     println!("{CHILD_OK} {}", test_name(TEST));
 }

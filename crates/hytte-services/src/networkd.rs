@@ -149,7 +149,11 @@
 //! take its name. networkd coming back is the source again, as before; a
 //! `NetworkManager` that starts while networkd is still away is read then,
 //! and takes the list. A `NetworkManager` that is running but fails to
-//! answer is read again 10 s later.
+//! answer is read again 10 s later. One that leaves in the middle of the
+//! read, after answering `GetDevices`, fails the whole read the way
+//! networkd's own reader does (`ends_the_read`), so it counts as not
+//! running (or, gone with a call in flight, as failing to answer), never as
+//! one with no links (#1713 review).
 //!
 //! **What the switch publishes.** The same as the switch to networkd, in the
 //! other direction. networkd's `listen` loop is dropped first, mid-call or
@@ -794,8 +798,8 @@ fn backend_without_a_managing_networkd(
             // what latched #607: it leaves the link list permanently empty even
             // once the bus recovers. The NM watcher re-polls every 5s, so it
             // self-heals if NM does turn up; the cost if NM genuinely never
-            // appears is a periodic `GetDevices failed` warn, which beats an
-            // inert service.
+            // appears is a periodic "reading NetworkManager's links failed"
+            // warn, which beats an inert service.
             tracing::error!(
                 error = %e,
                 "networkd: NetworkManager probe was INCONCLUSIVE and networkd is unreachable \
@@ -1998,7 +2002,13 @@ async fn read_networkd_links() -> Result<Vec<NetworkdLink>> {
 /// whether networkd is gone. `hytte-bus`'s own deadline is
 /// [`hytte_bus::BusError::Timeout`], which this does not match: a link whose
 /// call ran out of time is still read as before.
-fn ends_the_read(e: &hytte_bus::BusError) -> bool {
+///
+/// `NetworkManager`'s reader follows the same rule for each device's reads
+/// after `GetDevices` (`networkd_nm::read_nm_links`, #1713 review, LOW-1):
+/// before it did, a `NetworkManager` that left mid-read was read as one with
+/// no links, which the switch from a stopped networkd published as its
+/// answer.
+pub(crate) fn ends_the_read(e: &hytte_bus::BusError) -> bool {
     e.is_no_owner()
         || matches!(
             e,

@@ -1857,7 +1857,9 @@ in
                         Which station's departures to show here, as an id in
                         the `[departures].endpoint` backend's own id space
                         (BVG/VBB share one, DB uses EVA ids). `null` (the
-                        default) shows the nearest station instead.
+                        default) shows no departures for this place; the
+                        plugin asks you to set `station`. A nearest-station
+                        fallback is tracked as #1712.
                       '';
                     };
 
@@ -1929,8 +1931,8 @@ in
               empty list is still a list: it renders `place = []`, locks it,
               and — because arrays replace whole — means *"no places at
               all"*. That is a usable configuration (the shell resolves to
-              "away", weather uses your raw location and departures shows
-              the nearest station), but it is a different thing from `null`,
+              "away" and weather uses your raw location; departures has no
+              station to show), but it is a different thing from `null`,
               which sets no key and leaves the list to your overlay or to
               the built-in default. The distinction only exists for a
               **base** layer: an empty `place = []` in your own overlay

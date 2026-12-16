@@ -4277,6 +4277,163 @@ mod tests {
         closing_count_while_a_global_count_is_pending(1);
     }
 
+    // ── Seeded adversarial schedules (#1702 review) ──────────────────────────
+
+    /// xorshift64*, so a failing schedule is reproducible from its seed.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    /// The global bucket's bound over every window of a run: for every pair of
+    /// drop-related lines `i <= j`, written at `times[i]` and `times[j]`,
+    /// `j - i + 1 <= AUDIT_DROP_GLOBAL_BURST + AUDIT_DROP_GLOBAL_PER_SEC *
+    /// (times[j] - times[i])`.
+    fn assert_global_drop_window_bound(times: &[Duration], seed: u64) {
+        let burst = f64::from(AUDIT_DROP_GLOBAL_BURST);
+        let rate = super::AUDIT_DROP_GLOBAL_PER_SEC;
+        for (i, &start) in times.iter().enumerate() {
+            // `lines` counts the window's lines, `start`'s and `end`'s included.
+            for (lines, &end) in (1u32..).zip(&times[i..]) {
+                let cap = burst + rate * end.saturating_sub(start).as_secs_f64() + 1e-6;
+                assert!(
+                    f64::from(lines) <= cap,
+                    "seed {seed}: {lines} drop-related lines in [{start:?}, {end:?}], cap {cap}",
+                );
+            }
+        }
+    }
+
+    /// **Random schedules keep the bound and the count.** Seeded interleavings
+    /// of drops (from a few ids, or from more ids than the 1024-entry table
+    /// holds), `allowed` records, connection ends and clock steps. After every
+    /// step, the drop records in written lines plus the pending counts equal
+    /// the drops so far. Over the whole run, no window holds more drop-related
+    /// lines than the global bucket pays for. And ten quiet seconds later, one
+    /// `allowed` record writes whatever global count is left.
+    ///
+    /// The accounting is what the hand-built tests above can miss: it catches
+    /// any path that takes a count and writes a different one.
+    ///
+    /// **Falsified** by `if owed == 0 || self.global_suppressed > 0 {` or
+    /// `if owed <= 1 {` in `DropBudgets::flush` (drops go missing from the
+    /// accounting), and by taking the count in `DropBudgets::flush_global`
+    /// without spending a token (the window bound breaks).
+    #[test]
+    fn random_drop_schedules_keep_the_global_bound_and_account_for_every_drop() {
+        const SEEDS: u64 = 40;
+        const STEPS: usize = 6000;
+        let effect = Effect::OpenPage(Page::PowerMenu);
+        for seed in 1..=SEEDS {
+            let t0 = Instant::now();
+            with_drop_budgets(|budgets| *budgets = super::DropBudgets::new_at(t0));
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            let mut t = Duration::ZERO;
+            let mut drops = 0u64;
+            let mut written = 0u64;
+            let mut drop_times = Vec::new();
+            // Odd seeds stay inside the per-id table, even ones overflow it.
+            let id_space = if seed % 2 == 0 { 1500 } else { 40 };
+            for _ in 0..STEPS {
+                let id = format!("schedule-{}", rng.below(id_space));
+                let at = t0 + t;
+                let ((), lines) = capture_audit(|| match rng.below(10) {
+                    0..=4 => {
+                        drops += 1;
+                        record_audit_at(&id, &effect, AuditDecision::DroppedUngranted, None, at);
+                    }
+                    5..=6 => record_audit_at(&id, &effect, AuditDecision::Allowed, None, at),
+                    7..=8 => flush_drop_audit_at(&id, at),
+                    _ => {
+                        // Mostly small steps, now and then a refill's worth.
+                        t += if rng.below(8) == 0 {
+                            Duration::from_millis(rng.below(12_000))
+                        } else {
+                            Duration::from_millis(rng.below(300))
+                        };
+                    }
+                });
+                for line in lines.iter().filter(|line| !line.ends_with(" decision=allowed")) {
+                    drop_times.push(t);
+                    written += records_in(line);
+                }
+                assert_eq!(
+                    written + pending_drop_records(),
+                    drops,
+                    "seed {seed}: every drop is in a written line or a pending count",
+                );
+            }
+            assert_global_drop_window_bound(&drop_times, seed);
+
+            t += Duration::from_secs(10);
+            let ((), lines) = capture_audit(|| {
+                record_audit_at("schedule-click", &effect, AuditDecision::Allowed, None, t0 + t);
+            });
+            written += lines
+                .iter()
+                .filter(|line| !line.ends_with(" decision=allowed"))
+                .map(|line| records_in(line))
+                .sum::<u64>();
+            assert_eq!(
+                with_drop_budgets(|budgets| budgets.global_suppressed),
+                0,
+                "seed {seed}: the next allowed record writes the global count",
+            );
+            assert_eq!(written + pending_drop_records(), drops, "seed {seed}");
+        }
+    }
+
+    /// **A reconnect flood keeps the bound.** The #1529 adversary with
+    /// connection ends: 1500 fresh ids (more than the 1024-entry table holds),
+    /// 50 ms apart, each dropping 20 effects (past its own burst) with an
+    /// `allowed` record after every drop, then ending its connection and one
+    /// that owes nothing. Over the 75 s run no
+    /// window holds more drop-related lines than the global bucket pays for,
+    /// so at most 64 + 0.2 × 75 = 79 in all, and every drop is accounted for.
+    ///
+    /// **Falsified** by taking the count in `DropBudgets::flush_global` without
+    /// spending a token: every `allowed` record after a refused drop writes a
+    /// count line.
+    #[test]
+    fn a_reconnect_flood_keeps_the_global_drop_window_bound() {
+        const IDS: u64 = 1500;
+        const PER_ID: u64 = 20;
+        let effect = Effect::OpenPage(Page::PowerMenu);
+        let t0 = Instant::now();
+        let mut drop_times = Vec::new();
+        let mut written = 0u64;
+        for n in 0..IDS {
+            let t = Duration::from_millis(50 * n);
+            let at = t0 + t;
+            let id = format!("reconnect-{n}");
+            let ((), lines) = capture_audit(|| {
+                for _ in 0..PER_ID {
+                    record_audit_at(&id, &effect, AuditDecision::DroppedUngranted, None, at);
+                    record_audit_at("reconnect-click", &effect, AuditDecision::Allowed, None, at);
+                }
+                flush_drop_audit_at(&id, at);
+                flush_drop_audit_at("reconnect-other", at);
+            });
+            for line in lines.iter().filter(|line| !line.ends_with(" decision=allowed")) {
+                drop_times.push(t);
+                written += records_in(line);
+            }
+        }
+        assert_global_drop_window_bound(&drop_times, 0);
+        assert!(drop_times.len() <= 79, "{} drop-related lines", drop_times.len());
+        assert_eq!(written + pending_drop_records(), IDS * PER_ID);
+    }
+
     /// **The bounded queue.** A line that meets a full queue is counted, not
     /// queued, and the writer reports the count in one `decision=lost` line
     /// right after the next line it drains, when there is room again. Before,

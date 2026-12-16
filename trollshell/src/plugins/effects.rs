@@ -3178,14 +3178,12 @@ fn now_rfc3339() -> String {
 }
 
 /// `t` as `YYYY-MM-DDTHH:MM:SSZ`: UTC, whole seconds (the fraction is dropped,
-/// floored as chrono's `Secs` format did) and a literal `Z`. Byte for byte what
+/// floored as chrono's `Secs` format did: jiff's own civil conversion floors a
+/// pre-1970 instant too) and a literal `Z`. Byte for byte what
 /// chrono's `to_rfc3339_opts(SecondsFormat::Secs, true)` wrote into the audit
 /// log before #1697.
 fn rfc3339_secs_z(t: jiff::Timestamp) -> String {
-    jiff::Timestamp::from_second(super::pump::floor_second(t))
-        .unwrap_or(t)
-        .strftime("%Y-%m-%dT%H:%M:%SZ")
-        .to_string()
+    t.strftime("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
 /// The producer end of the audit writer's queue.

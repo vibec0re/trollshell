@@ -1,4 +1,4 @@
-//! Safe wrappers around the minimal libecal / libedataserver / libical-glib
+//! Saf wrappers around the minimal libecal / libedataserver / libical-glib
 //! subset we need to drive Evolution Data Server task lists. Reads + writes
 //! work against ANY backend (local, CalDAV, Google, EWS, …) — libecal does
 //! the per-backend translation.
@@ -1977,9 +1977,11 @@ unsafe fn component_ical_string(comp: *mut sys::ICalComponent) -> String {
 ///   takes the post-gap offset in a gap, and in a fold the later instant in
 ///   most zones (the earlier one only where winter is flagged daylight, as in
 ///   `Europe/Dublin`). So it is used only if the rule finds no instant at
-///   all (a zone whose offsets chrono cannot hold).
+///   all (a zone with an offset a day or more off UTC, which only a malformed
+///   `VTIMEZONE` spells).
 /// - **Genuinely floating DATE-TIME:** interpret the wall-clock fields in the
-///   **local** system zone via chrono's `Local` (DST-correct), not UTC (#388).
+///   **local** system zone, jiff's `TimeZone::system()` (DST-correct), not
+///   UTC (#388).
 ///   A wall clock inside a DST fold or gap still names one instant, by RFC
 ///   5545 §3.3.5's rule (see [`WallClock::to_unix_in`]).
 ///   This also covers a `TZID`'d time whose `VTIMEZONE` libical could not
@@ -2066,9 +2068,9 @@ unsafe fn ical_time_to_unix(tt: *mut sys::ICalTime) -> Option<i64> {
         // SAFETY: `WallClock::from_ical` requires a non-null live `ICalTime*`;
         // `tt` is non-null (checked at the top) and live for this borrow.
         let wall = unsafe { WallClock::from_ical(tt) };
-        return wall.to_unix_in(&zone).or_else(|| {
-            // No instant by the rule: the zone has an offset chrono cannot
-            // hold (a `VTIMEZONE` past ±24 h), or the fields are out of range.
+        return wall.to_unix_in(|unix| zone.offset_at(unix)).or_else(|| {
+            // No instant by the rule: the zone has an offset a day or more off
+            // UTC (a malformed `VTIMEZONE`), or the fields are out of range.
             // libical's own answer is what this branch returned before #1590,
             // which beats dropping the event.
             //
@@ -2138,21 +2140,25 @@ impl WallClock {
         }
     }
 
-    /// Interpret these fields as a wall-clock time in the **local** system
-    /// zone and return POSIX UTC seconds — [`to_unix_in`](Self::to_unix_in)
-    /// with chrono's `Local`.
+    /// Interpret these fields as a wall-clock time in the viewer's zone and
+    /// return POSIX UTC seconds: [`to_unix_in`](Self::to_unix_in) over the
+    /// UTC → offset map ([`offset_map`]) of jiff's
+    /// [`TimeZone::system`](jiff::tz::TimeZone::system), which reads `TZ`,
+    /// else `/etc/localtime`.
     fn to_local_unix(self) -> Option<i64> {
-        self.to_unix_in(&chrono::Local)
+        self.to_unix_in(offset_map(&jiff::tz::TimeZone::system()))
     }
 
-    /// Interpret these fields as a wall-clock time in `tz` and return POSIX
-    /// UTC seconds. Parameterised over the zone so the DST edges below are
-    /// testable without touching the process's `TZ`; production only ever
-    /// passes `Local` ([`to_local_unix`](Self::to_local_unix)).
+    /// Interpret these fields as a wall-clock time in the zone whose UTC →
+    /// offset map is `offset_at`, and return POSIX UTC seconds, by
+    /// [`wall_clock_to_unix`]. Parameterised over the map so the DST edges
+    /// below are testable without touching the process's `TZ`; production
+    /// passes the viewer's ([`to_local_unix`](Self::to_local_unix)) and a
+    /// resolved `TZID`'s libical zone ([`IcalZone::offset_at`]).
     ///
     /// A wall clock that falls on a DST transition still names exactly one
     /// instant, by the rule RFC 5545 §3.3.5 gives for a `TZID` time (applied
-    /// here to a floating one, which is read in the viewer's zone, #388):
+    /// here to a floating one too, which is read in the viewer's zone, #388):
     ///
     /// - **Fall-back fold** (the local time occurs twice — 02:30 on
     ///   2026-10-25 in `Europe/Berlin`): the **first** occurrence, i.e. the
@@ -2161,42 +2167,53 @@ impl WallClock {
     ///   2026-03-29): read with **the UTC offset in effect before the gap**,
     ///   which lands it as far past the gap as it was into it (03:30 CEST).
     ///
-    /// Before this the conversion took chrono's `.single()`, which is `None`
+    /// Before #1490 the conversion took chrono's `.single()`, which is `None`
     /// on both edges, and `None` is fatal one level up: an undatable
     /// `DTSTART` drops the whole event, and an undatable occurrence reads as
     /// "series exhausted" in `expand_component`'s iterator loop, so a
     /// floating 02:30 daily series silently ended at the first transition.
     ///
-    /// `None` now means only that the fields do not name a calendar date and
-    /// time at all (a field out of range).
-    fn to_unix_in<Tz: chrono::TimeZone>(self, tz: &Tz) -> Option<i64> {
-        use chrono::{NaiveDate, NaiveTime};
-
-        let month = u32::try_from(self.month).ok()?;
-        let day = u32::try_from(self.day).ok()?;
-        let hour = u32::try_from(self.hour).ok()?;
-        let minute = u32::try_from(self.minute).ok()?;
-        let second = u32::try_from(self.second).ok()?;
-
-        let date = NaiveDate::from_ymd_opt(self.year, month, day)?;
-        let time = NaiveTime::from_hms_opt(hour, minute, second)?;
-        wall_clock_to_unix(tz, date.and_time(time))
+    /// `None` means that the fields do not name a calendar date and time at
+    /// all (a field out of range), or that the zone has no offset where the
+    /// rule looks ([`wall_clock_to_unix`]).
+    fn to_unix_in(self, offset_at: impl Fn(i64) -> Option<i32>) -> Option<i64> {
+        let wall = jiff::civil::DateTime::new(
+            i16::try_from(self.year).ok()?,
+            i8::try_from(self.month).ok()?,
+            i8::try_from(self.day).ok()?,
+            i8::try_from(self.hour).ok()?,
+            i8::try_from(self.minute).ok()?,
+            i8::try_from(self.second).ok()?,
+            0,
+        )
+        .ok()?;
+        wall_clock_to_unix(offset_at, wall)
     }
 }
 
-/// How far [`offset_before_gap`] searches back for the last local time that
-/// exists before a spring-forward gap, and in what steps. Real gaps are 30
-/// minutes (Lord Howe Island) to an hour; the outlier is a whole day (Samoa
-/// skipped 2011-12-30 crossing the date line), which 48 hours covers twice
-/// over. The first existing time the search finds lies less than one step
-/// before the gap, so it carries the gap's pre-transition offset unless a
-/// second transition falls inside that same half hour.
-const GAP_SEARCH_STEP_MINUTES: i64 = 30;
-const GAP_SEARCH_STEPS: i64 = 48 * 60 / GAP_SEARCH_STEP_MINUTES;
+/// `tz`'s UTC → offset map, in the shape [`wall_clock_to_unix`] takes: the
+/// offset `tz` has at a POSIX second, in seconds east of UTC, by jiff's
+/// [`TimeZone::to_offset`](jiff::tz::TimeZone::to_offset). `None` only for a
+/// second outside jiff's [`Timestamp`](jiff::Timestamp) range.
+///
+/// This is how a jiff zone reaches the rule: jiff's `TimeZone` cannot be
+/// implemented outside jiff, so a libical zone cannot become one, and the
+/// rule takes the one thing both kinds of zone have, the UTC → offset map.
+/// `hytte-services`' task list passes a `TZID`'s zone and the viewer's
+/// through it (#1694).
+pub fn offset_map(tz: &jiff::tz::TimeZone) -> impl Fn(i64) -> Option<i32> + '_ {
+    |unix| {
+        jiff::Timestamp::from_second(unix)
+            .ok()
+            .map(|at| tz.to_offset(at).seconds())
+    }
+}
 
-/// Map a wall-clock time in `tz` to POSIX UTC seconds by the rule RFC 5545
-/// §3.3.5 gives for a `TZID` time. A floating iCalendar time is read in the
-/// viewer's zone (#388), so this is the rule for it too:
+/// Map a wall-clock time to POSIX UTC seconds by the rule RFC 5545 §3.3.5
+/// gives for a `TZID` time, in the zone whose **UTC → offset map** is
+/// `offset_at` (the offset at a POSIX second, in seconds east of UTC; `None`
+/// where the zone has none to give). A floating iCalendar time is read in
+/// the viewer's zone (#388), so this is the rule for it too:
 ///
 /// - **Fall-back fold** (the local time occurs twice, e.g. 02:30 on
 ///   2026-10-25 in `Europe/Berlin`): the **first** occurrence, i.e. the
@@ -2205,104 +2222,70 @@ const GAP_SEARCH_STEPS: i64 = 48 * 60 / GAP_SEARCH_STEP_MINUTES;
 ///   2026-03-29): read with **the UTC offset in effect before the gap**,
 ///   which lands it as far past the gap as it was into it (03:30 CEST).
 ///
-/// Of a fold's two candidates, only the ones that read back as `naive`
-/// count. chrono 0.4.44's Unix `Local` counts a fold's **upper bound** as part
-/// of the fold (`offset/local/tz_info/timezone.rs:249-250`, `rule.rs:265-266`
-/// and `277-278`, and on the negative-DST branches `rule.rs:302-303` and
-/// `330-331`, which `Europe/Dublin`'s rule takes). At exactly 03:00 on Berlin's
-/// fall-back day it answers
-/// `Ambiguous(03:00 +01:00, 03:00 +02:00)`. The second of those is the
-/// transition instant, 01:00Z, which reads **02:00**, so taking the earlier
-/// instant put a floating 03:00 an hour early (#1579). If neither candidate
-/// reads back, the time is treated as a gap.
+/// The zone is read through its UTC → offset map alone, which is a function
+/// (every instant has one offset) and which both kinds of zone here have: a
+/// libical zone (`IcalZone::offset_at`) and a jiff one ([`offset_map`]).
+/// `local_offsets` derives from it which offsets the wall clock can be
+/// read with, so nothing asks a zone the local → UTC question, whose answers
+/// were where #1490 and #1579 lived: chrono's Unix `Local` handed a fold
+/// back in the wrong order, and counted a fold's upper bound as part of the
+/// fold, which put a floating 03:00 on Berlin's fall-back day an hour early;
+/// and libical's own local → UTC conversion does not follow the rule at all
+/// (see `ical_time_to_unix`). Here a fold's upper bound is one instant, the
+/// one that reads it back.
+///
+/// On real zones this agrees with jiff's `compatible` disambiguation, which
+/// is the same RFC 5545 rule: the #1685 spike measured no difference at 8.5
+/// million wall clocks, every zone around every transition from 1900 to 2100,
+/// and `tests::the_offset_map_rule_is_jiffs_compatible_around_every_transition`
+/// keeps that comparison as a test (the whole span in an optimised build).
 ///
 /// Public so `hytte-services`' task list reads a floating `DUE`, and a
 /// `TZID` one in its own zone (#1588), by the same rule the calendar reads a
 /// floating `DTSTART` by (#1554), not a copy of it. Since #1590 the calendar
 /// reads a resolved `TZID` `DTSTART` by it too, in that `TZID`'s libical zone.
 ///
-/// `None` only when no offset before a gap can be found within 48 hours, or
-/// the result does not fit chrono's range.
-pub fn wall_clock_to_unix<Tz: chrono::TimeZone>(
-    tz: &Tz,
-    naive: chrono::NaiveDateTime,
+/// The sub-second part of `wall` is dropped. `None` when the zone has no
+/// usable offset where the rule looks (within a day of `wall`), or in a gap
+/// when it has none a day before; or when the answer is outside jiff's range.
+pub fn wall_clock_to_unix(
+    offset_at: impl Fn(i64) -> Option<i32>,
+    wall: jiff::civil::DateTime,
 ) -> Option<i64> {
-    use chrono::{MappedLocalTime, Offset as _};
-
-    let reads_back = |dt: &chrono::DateTime<Tz>| dt.with_timezone(tz).naive_local() == naive;
-    let resolved = match tz.from_local_datetime(&naive) {
-        // Taken as is, even where it does not read back: `Local` answers
-        // `Single(pre-gap offset)` at a gap's first instant, and that instant
-        // is exactly what the gap rule below would return.
-        MappedLocalTime::Single(dt) => return Some(dt.timestamp()),
-        // The first occurrence is the earlier *instant*, picked by value and
-        // not by position. chrono documents the pair as `(earliest, latest)`
-        // (and `MappedLocalTime::earliest` just takes the first), but its
-        // Unix `Local` (0.4.44, `tz_info`'s `find_local_time_type_from_local`)
-        // orders it by ascending UTC offset, which for a fall-back fold is
-        // `(latest, earliest)`. Measured under `TZ=Europe/Berlin`:
-        // `.earliest()` reads 02:30 on 2026-10-25 as 01:30Z, the CET repeat.
-        MappedLocalTime::Ambiguous(a, b) => match (reads_back(&a), reads_back(&b)) {
-            (true, true) => Some(a.timestamp().min(b.timestamp())),
-            (true, false) => Some(a.timestamp()),
-            (false, true) => Some(b.timestamp()),
-            (false, false) => None,
-        },
-        MappedLocalTime::None => None,
+    // The wall clock as seconds since the epoch, read as if it were UTC.
+    let wall = jiff::tz::Offset::UTC.to_timestamp(wall).ok()?.as_second();
+    let offset = match local_offsets(wall, offset_at) {
+        LocalOffsets::Single(offset)
+        | LocalOffsets::Fold {
+            earlier: offset, ..
+        } => offset,
+        LocalOffsets::Gap { before } => before?,
     };
-    resolved.or_else(|| {
-        let before = offset_before_gap(tz, naive)?;
-        naive
-            .checked_sub_offset(before.fix())
-            .map(|utc| utc.and_utc().timestamp())
-    })
-}
-
-/// The UTC offset in effect just before the spring-forward gap `naive` falls
-/// in: the offset of the latest local time before it that exists, searched
-/// back in [`GAP_SEARCH_STEP_MINUTES`] steps. Should that time itself be
-/// ambiguous (a fold just before the gap), the offset of its *later* instant
-/// is the one the clock showed when the gap began — the smaller offset, since
-/// the instant is the wall clock minus the offset. Picked by value, for the
-/// reason [`wall_clock_to_unix`] gives.
-///
-/// Only an offset whose instant reads back as the probed time counts, as in
-/// [`wall_clock_to_unix`] (#1579). On chrono's own zones this filter changes
-/// no answer: at a fold's upper bound the candidate that does not read back
-/// is the larger, pre-transition offset, which the smaller-offset rule never
-/// picks. It is there so this search never trusts a candidate
-/// [`wall_clock_to_unix`] would reject.
-fn offset_before_gap<Tz: chrono::TimeZone>(
-    tz: &Tz,
-    naive: chrono::NaiveDateTime,
-) -> Option<Tz::Offset> {
-    use chrono::{MappedLocalTime, Offset as _};
-
-    (1..=GAP_SEARCH_STEPS).find_map(|step| {
-        let probe =
-            naive.checked_sub_signed(chrono::TimeDelta::minutes(step * GAP_SEARCH_STEP_MINUTES))?;
-        let reads_back = |offset: &Tz::Offset| {
-            probe.checked_sub_offset(offset.fix()).is_some_and(|utc| {
-                utc.checked_add_offset(tz.offset_from_utc_datetime(&utc).fix()) == Some(probe)
-            })
-        };
-        match tz.offset_from_local_datetime(&probe) {
-            MappedLocalTime::Single(offset) => Some(offset),
-            MappedLocalTime::Ambiguous(a, b) => match (reads_back(&a), reads_back(&b)) {
-                (true, true) if b.fix().local_minus_utc() < a.fix().local_minus_utc() => Some(b),
-                (true, _) => Some(a),
-                (false, true) => Some(b),
-                (false, false) => None,
-            },
-            MappedLocalTime::None => None,
-        }
-    })
+    wall.checked_sub(i64::from(offset))
 }
 
 /// How far either side of a wall clock [`local_offsets`] samples a zone's
 /// offset: one day. Every instant a wall clock can name lies within a real
-/// UTC offset of it (−12 h to +14 h), so between the two samples.
+/// UTC offset of it (−12 h to +14 h), so between the two samples. An offset
+/// of a day or more breaks that, so [`local_offsets`] takes none.
 const LOCAL_OFFSET_SAMPLE_SECS: i64 = 86_400;
+
+/// Which UTC offsets a wall clock can be read with in a zone, by
+/// [`local_offsets`]. Offsets are in seconds east of UTC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LocalOffsets {
+    /// The wall clock happens once, at this offset.
+    Single(i32),
+    /// A **fold**: the wall clock happens twice. `earlier` is the offset of
+    /// the earlier instant (the larger offset, still the pre-transition one),
+    /// `later` the offset of the later.
+    Fold { earlier: i32, later: i32 },
+    /// A **gap**: the wall clock never happens. `before` is the offset the
+    /// zone had a day earlier, which is the offset in effect just before the
+    /// gap (one transition in the two days at most); `None` when the zone
+    /// has no usable offset there.
+    Gap { before: Option<i32> },
+}
 
 /// The UTC offsets under which the wall clock `wall` names an instant in a
 /// zone known only by its UTC → offset map, `offset_at`. `wall` is the wall
@@ -2313,39 +2296,40 @@ const LOCAL_OFFSET_SAMPLE_SECS: i64 = 86_400;
 /// offset `o`. The candidates are the offsets a day before and a day after:
 /// with at most one transition in those two days, every instant `wall` can
 /// name has one of them. (#1585's sweep of every chrono-tz zone, 1970–2100,
-/// found no two transitions within 48 hours.) So:
+/// found no two transitions within 48 hours, and the #1685 spike's of every
+/// zone in the host tzdb, 1900–2100, found the rule built on this equal to
+/// jiff's own disambiguation everywhere.) So:
 ///
-/// - both valid is a **fold**: `Ambiguous`, earlier instant (larger offset)
-///   first, the order chrono documents;
-/// - one valid is `Single`;
-/// - neither is a **gap**: `None`.
+/// - both valid is a **fold**;
+/// - one valid is **single**;
+/// - neither is a **gap**.
 ///
-/// Unlike chrono 0.4.44's Unix `Local` (#1579), a fold's upper bound is not in
-/// the fold here: only the offset that reads back there is valid.
-fn local_offsets(
-    wall: i64,
-    offset_at: impl Fn(i64) -> Option<i32>,
-) -> chrono::MappedLocalTime<i32> {
-    use chrono::MappedLocalTime;
-
+/// A fold's upper bound is not in the fold: only the offset that reads back
+/// there is valid. A sample of a day or more off UTC is no sample at all
+/// ([`LOCAL_OFFSET_SAMPLE_SECS`]).
+fn local_offsets(wall: i64, offset_at: impl Fn(i64) -> Option<i32>) -> LocalOffsets {
+    let sample = |unix: Option<i64>| {
+        unix.and_then(&offset_at)
+            .filter(|off| i64::from(*off).abs() < LOCAL_OFFSET_SAMPLE_SECS)
+    };
     let valid = |off: &i32| wall.checked_sub(i64::from(*off)).and_then(&offset_at) == Some(*off);
-    let before = wall
-        .checked_sub(LOCAL_OFFSET_SAMPLE_SECS)
-        .and_then(&offset_at);
-    let after = wall
-        .checked_add(LOCAL_OFFSET_SAMPLE_SECS)
-        .and_then(&offset_at)
-        .filter(|off| Some(*off) != before);
+    let before = sample(wall.checked_sub(LOCAL_OFFSET_SAMPLE_SECS));
+    let after =
+        sample(wall.checked_add(LOCAL_OFFSET_SAMPLE_SECS)).filter(|off| Some(*off) != before);
     match (before.filter(valid), after.filter(valid)) {
-        (Some(a), Some(b)) => MappedLocalTime::Ambiguous(a.max(b), a.min(b)),
-        (Some(off), None) | (None, Some(off)) => MappedLocalTime::Single(off),
-        (None, None) => MappedLocalTime::None,
+        (Some(a), Some(b)) => LocalOffsets::Fold {
+            earlier: a.max(b),
+            later: a.min(b),
+        },
+        (Some(off), None) | (None, Some(off)) => LocalOffsets::Single(off),
+        (None, None) => LocalOffsets::Gap { before },
     }
 }
 
-/// A libical zone (the one a resolved `TZID` time carries) seen through
-/// chrono's [`TimeZone`](chrono::TimeZone), so [`wall_clock_to_unix`] can read
-/// a zoned wall clock by RFC 5545 §3.3.5 (#1590).
+/// A libical zone (the one a resolved `TZID` time carries), read by
+/// [`wall_clock_to_unix`] through its UTC → offset map,
+/// [`IcalZone::offset_at`], so a zoned wall clock follows RFC 5545 §3.3.5
+/// (#1590).
 ///
 /// Only libical's **UTC → offset** map is used
 /// ([`sys::i_cal_timezone_get_utc_offset_of_utc_time`]). It is a function:
@@ -2358,7 +2342,7 @@ fn local_offsets(
 ///
 /// Holds raw pointers, so it is constructed only by [`IcalZone::new`], whose
 /// contract is that `raw` stays live for `'a`. The lifetime keeps the value
-/// (and every [`IcalZoneOffset`] chrono derives from it) inside that borrow.
+/// inside that borrow.
 #[derive(Clone, Copy, Debug)]
 struct IcalZone<'a> {
     /// The zone. Borrowed from libical, never unref'd.
@@ -2369,22 +2353,7 @@ struct IcalZone<'a> {
     _zone: PhantomData<&'a sys::ICalTimezone>,
 }
 
-/// The offset an [`IcalZone`] hands chrono. It carries its zone because
-/// chrono rebuilds a `TimeZone` from an offset alone
-/// (`TimeZone::from_offset`).
-#[derive(Clone, Copy, Debug)]
-struct IcalZoneOffset<'a> {
-    zone: IcalZone<'a>,
-    fix: chrono::FixedOffset,
-}
-
-impl chrono::Offset for IcalZoneOffset<'_> {
-    fn fix(&self) -> chrono::FixedOffset {
-        self.fix
-    }
-}
-
-impl<'a> IcalZone<'a> {
+impl IcalZone<'_> {
     /// Wrap the libical zone `raw`.
     ///
     /// # Safety
@@ -2402,9 +2371,9 @@ impl<'a> IcalZone<'a> {
     }
 
     /// The offset this zone has at the instant `unix`, in seconds east of
-    /// UTC. `None` if libical cannot build that instant, or if the offset is
-    /// one chrono cannot hold (±24 h or more, which only a malformed
-    /// `VTIMEZONE` can spell).
+    /// UTC. `None` if libical cannot build that instant. An offset a day or
+    /// more off UTC, which only a malformed `VTIMEZONE` can spell, is handed
+    /// back as is; [`local_offsets`] declines it.
     fn offset_at(self, unix: i64) -> Option<i32> {
         // SAFETY: `self.utc` is libical's UTC singleton (`new`); the
         // constructor takes a plain `time_t`, a DATE flag (0: an instant) and
@@ -2429,52 +2398,7 @@ impl<'a> IcalZone<'a> {
         // SAFETY: the new ref taken above, released exactly once and never
         // read after.
         unsafe { sys::g_object_unref(tt) }
-        secs.filter(|secs| chrono::FixedOffset::east_opt(*secs).is_some())
-    }
-
-    /// The chrono offset for `secs` seconds east of UTC. An offset chrono
-    /// cannot hold reads as UTC. [`IcalZone::offset_at`] never hands one out,
-    /// so this can only see one through `offset_from_utc_datetime`'s fallback
-    /// for an instant libical cannot build, and an instant read with it then
-    /// fails to read back.
-    fn offset(self, secs: i32) -> IcalZoneOffset<'a> {
-        IcalZoneOffset {
-            zone: self,
-            fix: chrono::FixedOffset::east_opt(secs)
-                .unwrap_or_else(|| chrono::Offset::fix(&chrono::Utc)),
-        }
-    }
-}
-
-impl<'a> chrono::TimeZone for IcalZone<'a> {
-    type Offset = IcalZoneOffset<'a>;
-
-    fn from_offset(offset: &IcalZoneOffset<'a>) -> Self {
-        offset.zone
-    }
-
-    fn offset_from_local_date(
-        &self,
-        local: &chrono::NaiveDate,
-    ) -> chrono::MappedLocalTime<IcalZoneOffset<'a>> {
-        self.offset_from_local_datetime(&local.and_time(chrono::NaiveTime::MIN))
-    }
-
-    fn offset_from_local_datetime(
-        &self,
-        local: &chrono::NaiveDateTime,
-    ) -> chrono::MappedLocalTime<IcalZoneOffset<'a>> {
-        let zone = *self;
-        local_offsets(local.and_utc().timestamp(), |unix| zone.offset_at(unix))
-            .map(|secs| zone.offset(secs))
-    }
-
-    fn offset_from_utc_date(&self, utc: &chrono::NaiveDate) -> IcalZoneOffset<'a> {
-        self.offset_from_utc_datetime(&utc.and_time(chrono::NaiveTime::MIN))
-    }
-
-    fn offset_from_utc_datetime(&self, utc: &chrono::NaiveDateTime) -> IcalZoneOffset<'a> {
-        self.offset(self.offset_at(utc.and_utc().timestamp()).unwrap_or(0))
+        secs
     }
 }
 
@@ -3170,7 +3094,7 @@ mod tests {
     // hermetic sandbox with no zoneinfo installed (the crane/nix test bucket).
     // A fixture relying on libical's *builtin* `Europe/Berlin` lookup would
     // instead be read as floating there (no zoneinfo to resolve), falling back
-    // to `Local` — which is UTC in a sandbox with no `/etc/localtime` — and so
+    // to the system zone — which is UTC in a sandbox with no `/etc/localtime` — and so
     // would spuriously reproduce the very +2h it means to guard against.
 
     /// The whole of 2026 as a UTC-seconds window — brackets any 2026 event in
@@ -3190,10 +3114,7 @@ mod tests {
 
     /// 2026-07-24 12:30 in `Europe/Berlin` (CEST, UTC+2) is 10:30 UTC.
     fn expected_1030_utc() -> i64 {
-        use chrono::{TimeZone as _, Utc};
-        Utc.with_ymd_and_hms(2026, 7, 24, 10, 30, 0)
-            .unwrap()
-            .timestamp()
+        utc(2026, 7, 24, 10, 30)
     }
 
     /// Wrap `vevent_body` in a VCALENDAR that carries the inline Berlin
@@ -3209,8 +3130,6 @@ mod tests {
     /// This is the core regression guard.
     #[test]
     fn tzid_datetime_resolves_to_own_zone_instant() {
-        use chrono::{TimeZone as _, Utc};
-
         let ical = berlin_calendar(
             "UID:tzid-1\r\nDTSTAMP:20260724T090000Z\r\n\
              DTSTART;TZID=Europe/Berlin:20260724T123000\r\n\
@@ -3225,10 +3144,7 @@ mod tests {
             "TZID=Europe/Berlin 12:30 must resolve to 10:30 UTC (its own zone), not 12:30 UTC",
         );
         // Guard the exact +2h signature the bug produced (wall-clock read as UTC).
-        let bug_utc = Utc
-            .with_ymd_and_hms(2026, 7, 24, 12, 30, 0)
-            .unwrap()
-            .timestamp();
+        let bug_utc = utc(2026, 7, 24, 12, 30);
         assert_ne!(
             inst[0].start_unix, bug_utc,
             "must not read the Berlin wall-clock as UTC (the #522 +2h shift)",
@@ -3274,13 +3190,11 @@ mod tests {
     // UTC, or every timed event shows shifted by the viewer's offset.
 
     /// Pure-logic guard: a floating wall clock resolves to the same wall clock
-    /// when rendered back in `Local` — i.e. the fields were interpreted as
-    /// local, never as UTC. Deterministic in any real system zone (11:30 is
-    /// not a DST-gap time).
+    /// when rendered back in the system zone — i.e. the fields were
+    /// interpreted as local, never as UTC. Deterministic in any real system
+    /// zone (11:30 is not a DST-gap time).
     #[test]
     fn wallclock_resolves_in_local_zone_not_utc() {
-        use chrono::{Datelike as _, Local, TimeZone as _, Timelike as _};
-
         let wall = super::WallClock {
             year: 2026,
             month: 7,
@@ -3290,7 +3204,9 @@ mod tests {
             second: 0,
         };
         let unix = wall.to_local_unix().expect("valid local instant");
-        let back = Local.timestamp_opt(unix, 0).single().unwrap();
+        let back = jiff::Timestamp::from_second(unix)
+            .unwrap()
+            .to_zoned_datetime(jiff::tz::TimeZone::system());
         assert_eq!(
             (back.year(), back.month(), back.day()),
             (2026, 7, 22),
@@ -3306,46 +3222,24 @@ mod tests {
     // ── Floating times on a DST transition ────────────────────────────────
     //
     // `WallClock::to_unix_in` is the zone-parameterised half of
-    // `to_local_unix`, so these drive it with a hermetic zone instead of
-    // `Local`: the process's `TZ` is shared by every test thread, so pinning
-    // `Europe/Berlin` there would race the rest of the suite (the reason
-    // #1472's calendar tests do not do it either). The zone below implements
-    // chrono's `TimeZone` contract the way `Local` does for a host in that
-    // zone, so `to_unix_in` sees the same `Single`/`Ambiguous`/`None`.
-
-    /// The offset a [`TwoOffsetZone`] hands chrono. It carries its zone
-    /// because chrono rebuilds a `TimeZone` from an offset alone
-    /// (`TimeZone::from_offset`).
-    #[derive(Clone, Copy, Debug)]
-    struct TwoOffsetZoneOffset {
-        zone: TwoOffsetZone,
-        fix: chrono::FixedOffset,
-    }
-
-    impl chrono::Offset for TwoOffsetZoneOffset {
-        fn fix(&self) -> chrono::FixedOffset {
-            self.fix
-        }
-    }
+    // `to_local_unix`, so these drive it with a hermetic zone instead of the
+    // system zone: the process's `TZ` is shared by every test thread, so
+    // pinning `Europe/Berlin` there would race the rest of the suite (the
+    // reason #1472's calendar tests do not do it either). Since #1694 a zone
+    // reaches the rule as its UTC → offset map and nothing else, so the model
+    // below is exactly that map; there is no local → UTC lookup left for a
+    // model to get wrong the way chrono's Unix `Local` did (#1490, #1579).
 
     /// A hermetic zone with one shifted stretch: `base` seconds east of UTC
     /// everywhere except the UTC instants `[from, until)`, where it is
     /// `shifted`. Enough to model a year of `Europe/Berlin`, or Samoa's 2011
     /// date-line jump.
-    ///
-    /// `closed_folds` makes the local lookup count a fold's upper bound as
-    /// part of the fold, as chrono 0.4.44's Unix `Local` does
-    /// (`tz_info/timezone.rs:249-250`): the wall clock the old offset reads at
-    /// the transition instant answers `Ambiguous`, although only the
-    /// new-offset candidate reads back there. Without it the zone excludes
-    /// that bound, as chrono-tz does.
     #[derive(Clone, Copy, Debug)]
     struct TwoOffsetZone {
         base: i32,
         shifted: i32,
         from: i64,
         until: i64,
-        closed_folds: bool,
     }
 
     impl TwoOffsetZone {
@@ -3359,7 +3253,6 @@ mod tests {
                 shifted: 7_200,
                 from: utc(2026, 3, 29, 1, 0),
                 until: utc(2026, 10, 25, 1, 0),
-                closed_folds: false,
             }
         }
 
@@ -3372,7 +3265,6 @@ mod tests {
                 shifted: 50_400,
                 from: utc(2011, 12, 30, 10, 0),
                 until: i64::MAX,
-                closed_folds: false,
             }
         }
 
@@ -3387,7 +3279,6 @@ mod tests {
                 shifted: 10_800,
                 from: utc(2026, 4, 23, 22, 0),
                 until: utc(2026, 10, 29, 21, 0),
-                closed_folds: false,
             }
         }
 
@@ -3402,7 +3293,6 @@ mod tests {
                 shifted: -14_400,
                 from: utc(2026, 4, 5, 3, 0),
                 until: utc(2026, 9, 6, 4, 0),
-                closed_folds: false,
             }
         }
 
@@ -3416,16 +3306,6 @@ mod tests {
                 shifted: -14_400,
                 from: utc(2026, 3, 8, 7, 0),
                 until: utc(2026, 11, 1, 6, 0),
-                closed_folds: false,
-            }
-        }
-
-        /// This zone with a fold's upper bound counted as part of the fold,
-        /// the way chrono's Unix `Local` counts it.
-        fn with_closed_folds(self) -> Self {
-            Self {
-                closed_folds: true,
-                ..self
             }
         }
 
@@ -3437,90 +3317,29 @@ mod tests {
             }
         }
 
-        fn offset(self, secs_east: i32) -> TwoOffsetZoneOffset {
-            TwoOffsetZoneOffset {
-                zone: self,
-                fix: chrono::FixedOffset::east_opt(secs_east).unwrap(),
-            }
-        }
-    }
-
-    impl chrono::TimeZone for TwoOffsetZone {
-        type Offset = TwoOffsetZoneOffset;
-
-        fn from_offset(offset: &TwoOffsetZoneOffset) -> Self {
-            offset.zone
-        }
-
-        fn offset_from_local_date(
-            &self,
-            local: &chrono::NaiveDate,
-        ) -> chrono::MappedLocalTime<TwoOffsetZoneOffset> {
-            self.offset_from_local_datetime(&local.and_hms_opt(0, 0, 0).unwrap())
-        }
-
-        /// A wall clock is valid under an offset iff the instant it names
-        /// under that offset is one where the zone really has that offset —
-        /// none valid is a gap, both valid is a fold.
-        ///
-        /// A fold's pair is ordered by **ascending offset**, as chrono
-        /// 0.4.44's Unix `Local` orders it — which for a fall-back fold puts
-        /// the *later* instant first, not the `(earliest, latest)` chrono
-        /// documents. So the fold test below pins that `to_unix_in` picks the
-        /// earlier instant by value rather than trusting the pair's order.
-        ///
-        /// With `closed_folds`, a fold's upper bound answers `Ambiguous` as
-        /// well, although only its smaller-offset candidate reads back there.
-        fn offset_from_local_datetime(
-            &self,
-            local: &chrono::NaiveDateTime,
-        ) -> chrono::MappedLocalTime<TwoOffsetZoneOffset> {
-            let wall = local.and_utc().timestamp();
-            let valid = |off: i32| self.offset_at(wall - i64::from(off)) == off;
-            let (smaller, larger) = if self.shifted < self.base {
-                (self.shifted, self.base)
-            } else {
-                (self.base, self.shifted)
-            };
-            // A fold's upper bound: what the old, larger offset reads at the
-            // transition instant into the smaller one.
-            let at_fold_top = self.closed_folds
-                && [
-                    (self.from, self.base, self.shifted),
-                    (self.until, self.shifted, self.base),
-                ]
-                .into_iter()
-                .any(|(at, before, after)| {
-                    before > after && at.checked_add(i64::from(before)) == Some(wall)
-                });
-            match (valid(smaller), valid(larger)) {
-                (true, true) => {
-                    chrono::MappedLocalTime::Ambiguous(self.offset(smaller), self.offset(larger))
-                }
-                _ if at_fold_top => {
-                    chrono::MappedLocalTime::Ambiguous(self.offset(smaller), self.offset(larger))
-                }
-                (true, false) => chrono::MappedLocalTime::Single(self.offset(smaller)),
-                (false, true) => chrono::MappedLocalTime::Single(self.offset(larger)),
-                (false, false) => chrono::MappedLocalTime::None,
-            }
-        }
-
-        fn offset_from_utc_date(&self, utc: &chrono::NaiveDate) -> TwoOffsetZoneOffset {
-            self.offset_from_utc_datetime(&utc.and_hms_opt(0, 0, 0).unwrap())
-        }
-
-        fn offset_from_utc_datetime(&self, utc: &chrono::NaiveDateTime) -> TwoOffsetZoneOffset {
-            self.offset(self.offset_at(utc.and_utc().timestamp()))
+        /// The zone as the UTC → offset map `to_unix_in` and
+        /// `wall_clock_to_unix` take.
+        fn map(self) -> impl Fn(i64) -> Option<i32> {
+            move |unix| Some(self.offset_at(unix))
         }
     }
 
     /// POSIX seconds of a UTC wall clock.
     fn utc(year: i32, month: u32, day: u32, hour: u32, minute: u32) -> i64 {
-        use chrono::{TimeZone as _, Utc};
-        Utc.with_ymd_and_hms(year, month, day, hour, minute, 0)
+        let wall = jiff::civil::DateTime::new(
+            i16::try_from(year).unwrap(),
+            i8::try_from(month).unwrap(),
+            i8::try_from(day).unwrap(),
+            i8::try_from(hour).unwrap(),
+            i8::try_from(minute).unwrap(),
+            0,
+            0,
+        )
+        .unwrap();
+        jiff::tz::Offset::UTC
+            .to_timestamp(wall)
             .unwrap()
-            .timestamp()
+            .as_second()
     }
 
     /// A floating wall clock at `year-month-day hour:minute:00`.
@@ -3535,47 +3354,50 @@ mod tests {
         }
     }
 
-    /// The wall clock a [`super::WallClock`] fixture names.
-    fn naive_of(w: super::WallClock) -> chrono::NaiveDateTime {
-        chrono::NaiveDate::from_ymd_opt(
+    /// The wall clock a [`super::WallClock`] fixture names, as seconds since
+    /// the epoch read as if it were UTC: the shape `local_offsets` takes.
+    fn wall_secs(w: super::WallClock) -> i64 {
+        utc(
             w.year,
             u32::try_from(w.month).unwrap(),
             u32::try_from(w.day).unwrap(),
-        )
-        .unwrap()
-        .and_hms_opt(
             u32::try_from(w.hour).unwrap(),
             u32::try_from(w.minute).unwrap(),
-            u32::try_from(w.second).unwrap(),
-        )
-        .unwrap()
+        ) + i64::from(w.second)
     }
 
-    /// Fixture sanity for the two edge tests: chrono reports exactly the case
-    /// each one is about, so a test zone that drifted into "always `Single`"
-    /// could not make them pass vacuously.
+    /// Fixture sanity for the edge tests: which case the model zone says `w`
+    /// is, worked out from its two offsets directly and not by
+    /// `local_offsets`' samples, so a fixture that drifted into "always
+    /// single" could not make them pass vacuously. A wall clock is valid
+    /// under an offset iff the instant it names under that offset is one
+    /// where the zone really has that offset: none valid is a gap, both a
+    /// fold.
     fn mapping(zone: TwoOffsetZone, w: super::WallClock) -> &'static str {
-        use chrono::{MappedLocalTime, TimeZone as _};
-        match zone.offset_from_local_datetime(&naive_of(w)) {
-            MappedLocalTime::Single(_) => "single",
-            MappedLocalTime::Ambiguous(..) => "fold",
-            MappedLocalTime::None => "gap",
+        let wall = wall_secs(w);
+        let valid = |off: i32| zone.offset_at(wall - i64::from(off)) == off;
+        match (
+            valid(zone.base),
+            zone.shifted != zone.base && valid(zone.shifted),
+        ) {
+            (true, true) => "fold",
+            (false, false) => "gap",
+            _ => "single",
         }
     }
 
     /// Today's case (2026-10-25, the EU fall-back day): 02:30 happens twice in
     /// Berlin, and RFC 5545 §3.3.5 says the value is the **first** one — 02:30
     /// CEST, 00:30 UTC. The old `.single()` answered `None` here, which drops
-    /// the event (or ends a floating series at this occurrence); chrono's own
-    /// `.earliest()` would answer 01:30Z, the CET repeat, because the test
-    /// zone orders the pair the way Unix `Local` does.
+    /// the event (or ends a floating series at this occurrence); the second
+    /// occurrence would be 01:30Z, the CET repeat.
     #[test]
     fn a_floating_time_in_the_fall_back_fold_is_its_first_occurrence() {
         let zone = TwoOffsetZone::berlin_2026();
         let w = wall(2026, 10, 25, 2, 30);
         assert_eq!(mapping(zone, w), "fold", "fixture: 02:30 must be ambiguous");
         assert_eq!(
-            w.to_unix_in(&zone),
+            w.to_unix_in(zone.map()),
             Some(utc(2026, 10, 25, 0, 30)),
             "02:30 on the fall-back day is 02:30 CEST (00:30Z), not the CET \
              repeat (01:30Z) and not dropped",
@@ -3591,18 +3413,18 @@ mod tests {
         let w = wall(2026, 3, 29, 2, 30);
         assert_eq!(mapping(zone, w), "gap", "fixture: 02:30 must not exist");
         assert_eq!(
-            w.to_unix_in(&zone),
+            w.to_unix_in(zone.map()),
             Some(utc(2026, 3, 29, 1, 30)),
             "02:30 in the gap is read at +01:00 (01:30Z = 03:30 CEST), not dropped",
         );
         // The gap's first minute is the transition instant itself.
         assert_eq!(
-            wall(2026, 3, 29, 2, 0).to_unix_in(&zone),
+            wall(2026, 3, 29, 2, 0).to_unix_in(zone.map()),
             Some(utc(2026, 3, 29, 1, 0))
         );
     }
 
-    /// The gap search reaches back far enough for the one gap that is a whole
+    /// The gap rule reaches back far enough for the one gap that is a whole
     /// day: Samoa's 2011-12-30. Noon that day is read at −10:00, the offset the
     /// clock showed before it jumped (22:00 UTC).
     #[test]
@@ -3610,7 +3432,7 @@ mod tests {
         let zone = TwoOffsetZone::samoa_2011();
         let w = wall(2011, 12, 30, 12, 0);
         assert_eq!(mapping(zone, w), "gap", "fixture: the day must not exist");
-        assert_eq!(w.to_unix_in(&zone), Some(utc(2011, 12, 30, 22, 0)));
+        assert_eq!(w.to_unix_in(zone.map()), Some(utc(2011, 12, 30, 22, 0)));
     }
 
     /// Everything around the two edges is unchanged: a wall clock that names
@@ -3629,27 +3451,25 @@ mod tests {
             (wall(2026, 10, 25, 3, 0), utc(2026, 10, 25, 2, 0)),   // after it
         ] {
             assert_eq!(mapping(zone, w), "single", "fixture: {w:?}");
-            assert_eq!(w.to_unix_in(&zone), Some(expected), "{w:?}");
+            assert_eq!(w.to_unix_in(zone.map()), Some(expected), "{w:?}");
         }
-        assert_eq!(wall(2026, 13, 1, 0, 0).to_unix_in(&zone), None);
-        assert_eq!(wall(2026, 2, 30, 0, 0).to_unix_in(&zone), None);
-        assert_eq!(wall(2026, 1, 1, 24, 0).to_unix_in(&zone), None);
+        assert_eq!(wall(2026, 13, 1, 0, 0).to_unix_in(zone.map()), None);
+        assert_eq!(wall(2026, 2, 30, 0, 0).to_unix_in(zone.map()), None);
+        assert_eq!(wall(2026, 1, 1, 24, 0).to_unix_in(zone.map()), None);
     }
 
     /// The wall clock `instant` reads in `zone`, through the zone's own
-    /// UTC-to-local map.
-    fn reads(zone: TwoOffsetZone, instant: i64) -> chrono::NaiveDateTime {
-        chrono::DateTime::from_timestamp(instant, 0)
-            .unwrap()
-            .with_timezone(&zone)
-            .naive_local()
+    /// UTC-to-local map, as seconds read as if they were UTC.
+    fn reads(zone: TwoOffsetZone, instant: i64) -> i64 {
+        instant + i64::from(zone.offset_at(instant))
     }
 
-    /// #1579: a fold's upper bound, on a zone that counts it as part of the
-    /// fold the way chrono 0.4.44's Unix `Local` does. There the pair holds
-    /// the transition instant, which reads an hour earlier, and taking the
-    /// earlier instant put the time there. The wall clock happens once, and
-    /// the answer is the instant that reads it.
+    /// #1579: a fold's upper bound. chrono 0.4.44's Unix `Local` counted it
+    /// as part of the fold, so the pair it answered there held the transition
+    /// instant, which reads an hour earlier, and taking the earlier instant
+    /// put the time there. The rule now derives the candidates from the UTC
+    /// → offset map, where only the instant that reads the wall clock back
+    /// counts: the wall clock happens once, and that instant is the answer.
     ///
     /// - Berlin, 03:00 on 2026-10-25 (the issue's case): 02:00Z, not 01:00Z.
     /// - Cairo, 00:00 on 2026-10-30, after a fall-back at 24:00: 22:00Z the
@@ -3678,53 +3498,92 @@ mod tests {
                 utc(2026, 4, 5, 3, 0),
             ),
         ] {
-            let zone = zone.with_closed_folds();
             assert_eq!(
                 mapping(zone, w),
-                "fold",
-                "fixture: {w:?} must answer the fold `Local` reports there"
+                "single",
+                "fixture: {w:?} happens once, at the fold's upper bound"
             );
             assert_eq!(
-                reads(zone, transition) + chrono::TimeDelta::hours(1),
+                reads(zone, transition) + 3_600,
                 reads(zone, want),
                 "fixture: the transition instant for {w:?} reads an hour earlier"
             );
-            assert_eq!(reads(zone, want), naive_of(w), "fixture: {w:?}");
-            assert_eq!(w.to_unix_in(&zone), Some(want), "{w:?}");
+            assert_eq!(
+                reads(zone, transition - 1),
+                reads(zone, want) - 1,
+                "fixture: {w:?} is a fold's upper bound, so the old offset reads it a \
+                 second after the transition"
+            );
+            assert_eq!(reads(zone, want), wall_secs(w), "fixture: {w:?}");
+            assert_eq!(w.to_unix_in(zone.map()), Some(want), "{w:?}");
         }
     }
 
-    /// The fold's inside and lower bound, and the gap, on the same
-    /// closed-bound zones: still the first occurrence and the offset before
-    /// the gap, as in the open-bound tests above.
+    /// The fold's inside and lower bound, and the gap, in the same zones:
+    /// still the first occurrence and the offset before the gap, next to an
+    /// upper bound the rule reads as one instant (#1579). Until #1694 these
+    /// ran on a model that also counted that bound as part of the fold, the
+    /// way chrono's Unix `Local` did; the rule no longer asks a zone the local
+    /// → UTC question that model answered.
     #[test]
-    fn closed_fold_bounds_leave_the_rest_of_a_transition_alone() {
-        let berlin = TwoOffsetZone::berlin_2026().with_closed_folds();
-        let cairo = TwoOffsetZone::cairo_2026().with_closed_folds();
-        let santiago = TwoOffsetZone::santiago_2026().with_closed_folds();
-        for (zone, w, want) in [
-            (berlin, wall(2026, 10, 25, 2, 0), utc(2026, 10, 25, 0, 0)),
-            (berlin, wall(2026, 10, 25, 2, 30), utc(2026, 10, 25, 0, 30)),
-            (berlin, wall(2026, 3, 29, 2, 30), utc(2026, 3, 29, 1, 30)),
-            (cairo, wall(2026, 10, 29, 23, 30), utc(2026, 10, 29, 20, 30)),
-            (santiago, wall(2026, 4, 4, 23, 30), utc(2026, 4, 5, 2, 30)),
-            (santiago, wall(2026, 9, 6, 0, 30), utc(2026, 9, 6, 4, 30)),
+    fn a_folds_upper_bound_leaves_the_rest_of_the_transition_alone() {
+        let berlin = TwoOffsetZone::berlin_2026();
+        let cairo = TwoOffsetZone::cairo_2026();
+        let santiago = TwoOffsetZone::santiago_2026();
+        for (zone, w, kind, want) in [
+            (
+                berlin,
+                wall(2026, 10, 25, 2, 0),
+                "fold",
+                utc(2026, 10, 25, 0, 0),
+            ),
+            (
+                berlin,
+                wall(2026, 10, 25, 2, 30),
+                "fold",
+                utc(2026, 10, 25, 0, 30),
+            ),
+            (
+                berlin,
+                wall(2026, 3, 29, 2, 30),
+                "gap",
+                utc(2026, 3, 29, 1, 30),
+            ),
+            (
+                cairo,
+                wall(2026, 10, 29, 23, 30),
+                "fold",
+                utc(2026, 10, 29, 20, 30),
+            ),
+            (
+                santiago,
+                wall(2026, 4, 4, 23, 30),
+                "fold",
+                utc(2026, 4, 5, 2, 30),
+            ),
+            (
+                santiago,
+                wall(2026, 9, 6, 0, 30),
+                "gap",
+                utc(2026, 9, 6, 4, 30),
+            ),
         ] {
-            assert_eq!(w.to_unix_in(&zone), Some(want), "{w:?}");
+            assert_eq!(mapping(zone, w), kind, "fixture: {w:?}");
+            assert_eq!(w.to_unix_in(zone.map()), Some(want), "{w:?}");
         }
     }
 
     const LOCAL_CHILD: &str = "HYTTE_1579_WALL_CLOCK_LOCAL_CHILD";
     const LOCAL_CHILD_OK: &str = "hytte-1579-wall-clock-local-child-reached-the-end";
 
-    /// #1579 against the real `Local`, the zone production passes. This
-    /// re-execs the test binary with a POSIX `TZ` string, which chrono parses
-    /// itself, so no tzdata file is needed and the parallel suite's `TZ` is
-    /// never touched (the pattern of `hytte-services`' calendar
-    /// `local_midnight_local_tests`, #1577). Each row is a floating wall clock
-    /// and the UTC instant it must resolve to; a row marked `once` names a
-    /// time that exists, so the child also checks that the instant reads it
-    /// back.
+    /// #1579 against the real system zone, the one production passes. This
+    /// re-execs the test binary with a POSIX `TZ` string, which jiff's
+    /// `TimeZone::system()` parses itself, so no tzdata file is needed and
+    /// the parallel suite's `TZ` is never touched (the pattern of
+    /// `hytte-services`' calendar `local_midnight_local_tests`, #1577). Each
+    /// row is a floating wall clock and the UTC instant it must resolve to; a
+    /// row marked `once` names a time that exists, so the child also checks
+    /// that the instant reads it back.
     #[test]
     fn a_floating_time_at_a_folds_upper_bound_resolves_in_local() {
         const BERLIN: &str = "CET-1CEST,M3.5.0,M10.5.0/3";
@@ -3736,28 +3595,23 @@ mod tests {
             (
                 BERLIN,
                 "2026-10-25T03:00:00",
-                "2026-10-25T02:00:00+00:00",
+                "2026-10-25T02:00:00Z",
                 "once",
             ),
             // Inside the fold: the first occurrence, 02:30 CEST.
             (
                 BERLIN,
                 "2026-10-25T02:30:00",
-                "2026-10-25T00:30:00+00:00",
+                "2026-10-25T00:30:00Z",
                 "once",
             ),
             // In the spring gap: the offset before it, i.e. 03:30 CEST.
-            (
-                BERLIN,
-                "2026-03-29T02:30:00",
-                "2026-03-29T01:30:00+00:00",
-                "gap",
-            ),
+            (BERLIN, "2026-03-29T02:30:00", "2026-03-29T01:30:00Z", "gap"),
             // The US falls back at 02:00: 02:00 EST, not 06:00Z (01:00 EST).
             (
                 NEW_YORK,
                 "2026-11-01T02:00:00",
-                "2026-11-01T07:00:00+00:00",
+                "2026-11-01T07:00:00Z",
                 "once",
             ),
             // Santiago falls back at Saturday 24:00 −03: Sunday 00:00 −04,
@@ -3765,24 +3619,19 @@ mod tests {
             (
                 SANTIAGO,
                 "2026-04-05T00:00:00",
-                "2026-04-05T04:00:00+00:00",
+                "2026-04-05T04:00:00Z",
                 "once",
             ),
-            // Its September gap at 00:00, which this `Local` answers `None`.
+            // Its September gap at 00:00.
             (
                 SANTIAGO,
                 "2026-09-06T00:30:00",
-                "2026-09-06T04:30:00+00:00",
+                "2026-09-06T04:30:00Z",
                 "gap",
             ),
             // Cairo falls back at Thursday 24:00 +03: Friday 00:00 +02, not
             // 21:00Z (23:00 on Thursday).
-            (
-                CAIRO,
-                "2026-10-30T00:00:00",
-                "2026-10-29T22:00:00+00:00",
-                "once",
-            ),
+            (CAIRO, "2026-10-30T00:00:00", "2026-10-29T22:00:00Z", "once"),
         ] {
             let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
                 .args([
@@ -3807,8 +3656,6 @@ mod tests {
     /// The child half of the test above; a no-op outside its child.
     #[test]
     fn wall_clock_local_child() {
-        use chrono::{Datelike as _, Timelike as _};
-
         let Ok(arg) = std::env::var(LOCAL_CHILD) else {
             return;
         };
@@ -3816,24 +3663,25 @@ mod tests {
         let (Some(naive), Some(want), Some(kind)) = (args.next(), args.next(), args.next()) else {
             panic!("`<naive> <want> <once|gap>`: {arg}");
         };
-        let naive: chrono::NaiveDateTime = naive.parse().expect("a wall clock");
+        let naive: jiff::civil::DateTime = naive.parse().expect("a wall clock");
         let w = super::WallClock {
-            year: naive.year(),
-            month: i32::try_from(naive.month()).unwrap(),
-            day: i32::try_from(naive.day()).unwrap(),
-            hour: i32::try_from(naive.hour()).unwrap(),
-            minute: i32::try_from(naive.minute()).unwrap(),
-            second: i32::try_from(naive.second()).unwrap(),
+            year: i32::from(naive.year()),
+            month: i32::from(naive.month()),
+            day: i32::from(naive.day()),
+            hour: i32::from(naive.hour()),
+            minute: i32::from(naive.minute()),
+            second: i32::from(naive.second()),
         };
         let got = w
             .to_local_unix()
-            .and_then(|unix| chrono::DateTime::from_timestamp(unix, 0))
+            .and_then(|unix| jiff::Timestamp::from_second(unix).ok())
             .expect("a floating time always resolves");
-        assert_eq!(got.to_rfc3339(), want, "{naive}");
+        assert_eq!(got.to_string(), want, "{naive}");
         if kind == "once" {
             // Read back through the zone's own UTC-to-local map.
             assert_eq!(
-                got.with_timezone(&chrono::Local).naive_local(),
+                got.to_zoned_datetime(jiff::tz::TimeZone::system())
+                    .datetime(),
                 naive,
                 "{naive}: the instant reads another wall clock"
             );
@@ -3846,8 +3694,6 @@ mod tests {
     /// local zone. Deterministic regardless of the test host's `TZ`.
     #[test]
     fn floating_datetime_expands_in_local_zone() {
-        use chrono::{Datelike as _, Local, TimeZone as _, Timelike as _};
-
         let ical = "BEGIN:VEVENT\r\nUID:float\r\nDTSTAMP:20260722T090000Z\r\n\
                      DTSTART:20260722T113000\r\nDTEND:20260722T120000\r\n\
                      SUMMARY:Lunch\r\nEND:VEVENT\r\n";
@@ -3855,7 +3701,9 @@ mod tests {
         let inst = super::expand_ical_for_test(ical, 1_767_225_600, 1_798_761_600).unwrap();
         assert_eq!(inst.len(), 1);
         assert!(!inst[0].all_day);
-        let start = Local.timestamp_opt(inst[0].start_unix, 0).single().unwrap();
+        let start = jiff::Timestamp::from_second(inst[0].start_unix)
+            .unwrap()
+            .to_zoned_datetime(jiff::tz::TimeZone::system());
         assert_eq!((start.year(), start.month(), start.day()), (2026, 7, 22));
         assert_eq!(
             (start.hour(), start.minute()),
@@ -4095,24 +3943,32 @@ mod tests {
         inst[0].start_unix
     }
 
+    /// A test that needs the host's zoneinfo did not find it: `what` says
+    /// which lookup failed. A skip line, since a skip reads as a pass only
+    /// where nothing promised the data; the checks that export `TZDIR` (#1595)
+    /// also set `TROLLSHELL_REQUIRE_TZDATA=1`, and then this fails instead,
+    /// naming `TZDIR`, on the `TROLLSHELL_REQUIRE_GL` precedent. Unset, it
+    /// skips, so a bare `cargo test` on a host without zoneinfo still passes.
+    fn skip_without_tzdata(what: &str) {
+        let required =
+            std::env::var_os("TROLLSHELL_REQUIRE_TZDATA").is_some_and(|want| want == "1");
+        assert!(
+            !required,
+            "TROLLSHELL_REQUIRE_TZDATA=1, but {what}: no zoneinfo under TZDIR={:?} or the \
+             system zoneinfo paths",
+            std::env::var_os("TZDIR")
+        );
+        eprintln!("skipped: {what} here");
+    }
+
     /// [`libical_own_instant`] for a builtin-`TZID` event, or `None` with a
     /// skip line where libical finds no zoneinfo (no `TZDIR`, no system
-    /// zoneinfo). A skip reads as a pass, so the checks that export `TZDIR`
-    /// (#1595) also set `TROLLSHELL_REQUIRE_TZDATA=1`, and then this fails
-    /// instead, on the `TROLLSHELL_REQUIRE_GL` precedent. Unset, it skips as
-    /// before, so a bare `cargo test` on a host without zoneinfo still passes.
+    /// zoneinfo), or a failure under `TROLLSHELL_REQUIRE_TZDATA=1`
+    /// ([`skip_without_tzdata`]).
     fn builtin_instant_or_skip(ical: &str, tzid: &str) -> Option<i64> {
         let got = libical_own_instant(ical);
         if got.is_none() {
-            let required =
-                std::env::var_os("TROLLSHELL_REQUIRE_TZDATA").is_some_and(|want| want == "1");
-            assert!(
-                !required,
-                "TROLLSHELL_REQUIRE_TZDATA=1, but libical cannot resolve the builtin \
-                 {tzid}: no zone.tab under TZDIR={:?} or the system zoneinfo paths",
-                std::env::var_os("TZDIR")
-            );
-            eprintln!("skipped: libical cannot resolve the builtin {tzid} here");
+            skip_without_tzdata(&format!("libical cannot resolve the builtin {tzid}"));
         }
         got
     }
@@ -4123,7 +3979,7 @@ mod tests {
     fn check_edge_fixture(e: TzidEdge) {
         assert_eq!(mapping(e.model, e.wall), e.kind, "fixture: {:?}", e.wall);
         assert_eq!(
-            e.wall.to_unix_in(&e.model),
+            e.wall.to_unix_in(e.model.map()),
             Some(e.rfc),
             "fixture: {:?}",
             e.wall
@@ -4225,49 +4081,93 @@ mod tests {
     }
 
     /// `local_offsets` against the hermetic models' own UTC → offset maps: a
-    /// fold answers both offsets (larger, i.e. earlier instant, first), a gap
-    /// none, everything else one. A fold's upper bound answers one: unlike
-    /// chrono's `Local` (`TwoOffsetZone::with_closed_folds`), only the offset
-    /// that reads back counts. Samoa's skipped day is a 24-hour gap, the
-    /// widest the one-day samples have to straddle.
+    /// fold answers both offsets (the earlier instant's, the larger, as
+    /// `earlier`), a gap none (with the offset a day before it), everything
+    /// else one. A fold's upper bound answers one: only the offset that reads
+    /// back counts, where chrono's Unix `Local` counted the old offset too
+    /// (#1579). Samoa's skipped day is a 24-hour gap, the widest the one-day
+    /// samples have to straddle.
     #[test]
     fn local_offsets_reads_a_zone_from_its_utc_offsets_alone() {
-        // `MappedLocalTime` is an alias of this enum, and an alias cannot
-        // import variants.
-        use chrono::LocalResult::{Ambiguous, None as Gap, Single};
+        use super::LocalOffsets::{Fold, Gap, Single};
 
         let berlin = TwoOffsetZone::berlin_2026();
         let new_york = TwoOffsetZone::new_york_2026();
         let samoa = TwoOffsetZone::samoa_2011();
         for (zone, w, want) in [
             (berlin, wall(2026, 10, 25, 1, 59), Single(7_200)),
-            (berlin, wall(2026, 10, 25, 2, 0), Ambiguous(7_200, 3_600)),
-            (berlin, wall(2026, 10, 25, 2, 30), Ambiguous(7_200, 3_600)),
+            (
+                berlin,
+                wall(2026, 10, 25, 2, 0),
+                Fold {
+                    earlier: 7_200,
+                    later: 3_600,
+                },
+            ),
+            (
+                berlin,
+                wall(2026, 10, 25, 2, 30),
+                Fold {
+                    earlier: 7_200,
+                    later: 3_600,
+                },
+            ),
             (berlin, wall(2026, 10, 25, 3, 0), Single(3_600)),
             (berlin, wall(2026, 3, 29, 1, 59), Single(3_600)),
-            (berlin, wall(2026, 3, 29, 2, 0), Gap),
-            (berlin, wall(2026, 3, 29, 2, 30), Gap),
+            (
+                berlin,
+                wall(2026, 3, 29, 2, 0),
+                Gap {
+                    before: Some(3_600),
+                },
+            ),
+            (
+                berlin,
+                wall(2026, 3, 29, 2, 30),
+                Gap {
+                    before: Some(3_600),
+                },
+            ),
             (berlin, wall(2026, 3, 29, 3, 0), Single(7_200)),
             (berlin, wall(2026, 7, 1, 12, 0), Single(7_200)),
             (
                 new_york,
                 wall(2026, 11, 1, 1, 30),
-                Ambiguous(-14_400, -18_000),
+                Fold {
+                    earlier: -14_400,
+                    later: -18_000,
+                },
             ),
             (new_york, wall(2026, 11, 1, 2, 0), Single(-18_000)),
-            (new_york, wall(2026, 3, 8, 2, 30), Gap),
+            (
+                new_york,
+                wall(2026, 3, 8, 2, 30),
+                Gap {
+                    before: Some(-18_000),
+                },
+            ),
             (samoa, wall(2011, 12, 29, 23, 30), Single(-36_000)),
-            (samoa, wall(2011, 12, 30, 0, 0), Gap),
-            (samoa, wall(2011, 12, 30, 23, 59), Gap),
+            (
+                samoa,
+                wall(2011, 12, 30, 0, 0),
+                Gap {
+                    before: Some(-36_000),
+                },
+            ),
+            (
+                samoa,
+                wall(2011, 12, 30, 23, 59),
+                Gap {
+                    before: Some(-36_000),
+                },
+            ),
             (samoa, wall(2011, 12, 31, 0, 0), Single(50_400)),
         ] {
-            let got = super::local_offsets(naive_of(w).and_utc().timestamp(), |unix| {
-                Some(zone.offset_at(unix))
-            });
+            let got = super::local_offsets(wall_secs(w), zone.map());
             assert_eq!(got, want, "{w:?}");
         }
         // A zone libical cannot sample at all has no instant for anything.
-        assert_eq!(super::local_offsets(0, |_| None), Gap);
+        assert_eq!(super::local_offsets(0, |_| None), Gap { before: None });
     }
 
     /// `local_offsets` has to sample far enough out to straddle every instant
@@ -4278,7 +4178,7 @@ mod tests {
     /// both leaving every other test here green).
     #[test]
     fn local_offsets_sees_both_offsets_of_a_far_east_fold() {
-        use chrono::LocalResult::{Ambiguous, None as Gap, Single};
+        use super::LocalOffsets::{Fold, Gap, Single};
 
         // `Pacific/Auckland` in 2026: NZDT (+13:00), except NZST (+12:00)
         // from 2026-04-04T14:00Z to 2026-09-26T14:00Z. So local 2026-04-05
@@ -4288,38 +4188,247 @@ mod tests {
             shifted: 43_200,
             from: utc(2026, 4, 4, 14, 0),
             until: utc(2026, 9, 26, 14, 0),
-            closed_folds: false,
         };
         for (w, want) in [
-            (wall(2026, 4, 5, 2, 30), Ambiguous(46_800, 43_200)),
+            (
+                wall(2026, 4, 5, 2, 30),
+                Fold {
+                    earlier: 46_800,
+                    later: 43_200,
+                },
+            ),
             (wall(2026, 4, 5, 3, 0), Single(43_200)),
-            (wall(2026, 9, 27, 2, 30), Gap),
+            (
+                wall(2026, 9, 27, 2, 30),
+                Gap {
+                    before: Some(43_200),
+                },
+            ),
         ] {
-            let got = super::local_offsets(naive_of(w).and_utc().timestamp(), |unix| {
-                Some(auckland.offset_at(unix))
-            });
+            let got = super::local_offsets(wall_secs(w), auckland.map());
             assert_eq!(got, want, "{w:?}");
         }
     }
 
-    /// A `VTIMEZONE` whose offset chrono cannot hold (+25:00, which only a
-    /// malformed one can spell) leaves the rule no instant. The event then
-    /// keeps libical's own answer, as before #1590, rather than being dropped
-    /// as undatable, and the out-of-range offset is never handed to chrono as
-    /// some other offset.
+    /// A `VTIMEZONE` whose offset is a day or more off UTC (+25:00, which only
+    /// a malformed one can spell) leaves the rule no instant: its one-day
+    /// samples cannot straddle an instant that far from the wall clock, so
+    /// `local_offsets` takes no such offset. The event then keeps libical's
+    /// own answer, as before #1590, rather than being dropped as undatable.
+    /// (chrono could not hold such an offset at all; jiff's `Offset` can, to
+    /// ±25:59:59, so the bound is the rule's own now.)
     #[test]
-    fn a_zone_chrono_cannot_hold_falls_back_to_libicals_answer() {
+    fn a_zone_a_day_or_more_off_utc_falls_back_to_libicals_answer() {
         const PLUS_25H: &str = "BEGIN:VTIMEZONE\r\nTZID:Test/Plus25\r\n\
              BEGIN:STANDARD\r\nTZOFFSETFROM:+2500\r\nTZOFFSETTO:+2500\r\nTZNAME:P25\r\n\
              DTSTART:19700101T000000\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\n";
-        let ical = tzid_event(PLUS_25H, "Test/Plus25", wall(2026, 7, 1, 12, 0));
+        let w = wall(2026, 7, 1, 12, 0);
+        let ical = tzid_event(PLUS_25H, "Test/Plus25", w);
         let libical = libical_own_instant(&ical).expect("libical resolves the inline zone");
         assert_eq!(
             libical,
             utc(2026, 7, 1, 12, 0) - 25 * 3_600,
             "fixture: libical reads the zone as +25:00"
         );
+        assert_eq!(
+            w.to_unix_in(|_| Some(25 * 3_600)),
+            None,
+            "the rule declines an offset of a day or more"
+        );
+        assert_eq!(
+            w.to_unix_in(|_| Some(86_399)),
+            Some(utc(2026, 7, 1, 12, 0) - 86_399),
+            "and takes one a second short of a day"
+        );
         assert_eq!(expanded_start(&ical), libical);
+    }
+
+    // ── The rule against jiff's own disambiguation (#1685, #1694) ─────────
+    //
+    // `wall_clock_to_unix` runs RFC 5545 §3.3.5 over a UTC → offset map,
+    // because a libical zone has nothing else to offer. jiff's `compatible`
+    // disambiguation is the same RFC rule over jiff's own transition tables.
+    // The #1685 spike compared the two at 8.5 million wall clocks and found no
+    // difference; this keeps that comparison, bounded, as a test: any edit to
+    // `local_offsets` or the gap/fold choice that changes an answer on a real
+    // zone shows up here as a row naming the zone and the wall clock.
+
+    /// The POSIX `TZ` rules the sweep runs without any tzdata: the strings
+    /// this crate's and `hytte-services`' re-exec tests use, plus a
+    /// negative-DST rule (Dublin), a half-hour one (Lord Howe) and a far-east
+    /// one (Auckland).
+    const SWEEP_POSIX_TZS: [&str; 10] = [
+        "CET-1CEST,M3.5.0,M10.5.0/3",
+        "EST5EDT,M3.2.0,M11.1.0",
+        "CST5CDT,M3.2.0/0,M11.1.0/1",
+        "CLT4CLST,M9.1.6/24,M4.1.6/24",
+        "EET-2EEST,M4.5.5/0,M10.5.4/24",
+        "EET-2EEST,M3.5.0/0,M10.5.0/0",
+        "UTC0",
+        "IST-1GMT0,M10.5.0,M3.5.0/1",
+        "<+1030>-10:30<+11>-11,M10.1.0,M4.1.0",
+        "NZST-12NZDT,M9.5.0,M4.1.0/3",
+    ];
+
+    /// What [`sweep_zone`] saw in one zone.
+    #[derive(Default)]
+    struct SweepTally {
+        walls: usize,
+        folds: usize,
+        gaps: usize,
+        /// `(wall clock, rule, jiff)` where the two differ.
+        differ: Vec<(jiff::civil::DateTime, Option<i64>, Option<i64>)>,
+    }
+
+    /// `wall_clock_to_unix` over `tz`'s offset map against jiff's
+    /// `compatible`, at every wall clock within two hours of every transition
+    /// in `[from, to)` (15-minute steps, read on the offsets either side of
+    /// it), plus noon on the 1st and 02:30 on the 15th of every month in that
+    /// span.
+    fn sweep_zone(tz: &jiff::tz::TimeZone, from: i64, to: i64) -> SweepTally {
+        use jiff::tz::{AmbiguousOffset, Offset};
+
+        let offset = |unix: i64| tz.to_offset(jiff::Timestamp::from_second(unix).unwrap());
+        let mut walls = std::collections::BTreeSet::new();
+        for transition in tz.following(jiff::Timestamp::from_second(from).unwrap()) {
+            let at = transition.timestamp().as_second();
+            if at >= to {
+                break;
+            }
+            for side in [offset(at - 1), offset(at)] {
+                let base = at + i64::from(side.seconds());
+                walls.extend((-8..=8).map(|k| base + k * 900));
+            }
+        }
+        let first = Offset::UTC.to_datetime(jiff::Timestamp::from_second(from).unwrap());
+        let last = Offset::UTC.to_datetime(jiff::Timestamp::from_second(to).unwrap());
+        for year in first.year()..last.year() {
+            for month in 1..=12 {
+                walls.insert(utc(i32::from(year), month, 1, 12, 0));
+                walls.insert(utc(i32::from(year), month, 15, 2, 30));
+            }
+        }
+        let mut tally = SweepTally::default();
+        for unix in walls {
+            let wall = Offset::UTC.to_datetime(jiff::Timestamp::from_second(unix).unwrap());
+            let ambiguous = tz.to_ambiguous_timestamp(wall);
+            match ambiguous.offset() {
+                AmbiguousOffset::Fold { .. } => tally.folds += 1,
+                AmbiguousOffset::Gap { .. } => tally.gaps += 1,
+                AmbiguousOffset::Unambiguous { .. } => {}
+            }
+            let jiff = ambiguous.compatible().ok().map(jiff::Timestamp::as_second);
+            let rule = super::wall_clock_to_unix(super::offset_map(tz), wall);
+            tally.walls += 1;
+            if rule != jiff {
+                tally.differ.push((wall, rule, jiff));
+            }
+        }
+        tally
+    }
+
+    /// Sweep every `(name, zone)` in `zones` over `[from, to)` on all cores,
+    /// and assert the rule and jiff agree everywhere. Returns the totals of
+    /// walls, folds and gaps seen, so the caller can check the sweep reached
+    /// both kinds of transition.
+    fn sweep_zones(zones: Vec<(String, jiff::tz::TimeZone)>, from: i64, to: i64) -> SweepTally {
+        use std::fmt::Write as _;
+
+        let work = std::sync::Mutex::new(zones);
+        let results = std::sync::Mutex::new(Vec::new());
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(16));
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(|| {
+                    loop {
+                        let next = work.lock().unwrap().pop();
+                        let Some((name, tz)) = next else {
+                            return;
+                        };
+                        let tally = sweep_zone(&tz, from, to);
+                        results.lock().unwrap().push((name, tally));
+                    }
+                });
+            }
+        });
+        let mut total = SweepTally::default();
+        let mut report = String::new();
+        for (name, tally) in results.into_inner().unwrap() {
+            total.walls += tally.walls;
+            total.folds += tally.folds;
+            total.gaps += tally.gaps;
+            for (wall, rule, jiff) in tally.differ.iter().take(3) {
+                writeln!(report, "  {name} {wall}: rule {rule:?}, jiff {jiff:?}").unwrap();
+            }
+            total.differ.extend(tally.differ);
+        }
+        assert!(
+            total.differ.is_empty(),
+            "the offset-map rule and jiff's `compatible` differ at {} wall clocks, e.g.:\n{report}",
+            total.differ.len()
+        );
+        total
+    }
+
+    /// The POSIX rules, which need no tzdata, from 1971 to 2100.
+    #[test]
+    fn the_offset_map_rule_is_jiffs_compatible_on_posix_rules() {
+        let zones = SWEEP_POSIX_TZS
+            .iter()
+            .map(|rule| {
+                let tz = jiff::tz::TimeZone::posix(rule).expect("a POSIX TZ string");
+                ((*rule).to_string(), tz)
+            })
+            .collect();
+        let total = sweep_zones(zones, utc(1971, 1, 1, 0, 0), utc(2100, 1, 1, 0, 0));
+        eprintln!(
+            "POSIX rules: {} wall clocks, {} in a fold, {} in a gap",
+            total.walls, total.folds, total.gaps
+        );
+        assert!(
+            total.folds > 1_000 && total.gaps > 1_000,
+            "the sweep must reach folds and gaps: {} and {}",
+            total.folds,
+            total.gaps
+        );
+    }
+
+    /// Every zone in the host tzdb (`TZDIR`), around every transition from
+    /// 1900 to 2100: the #1685 spike's sweep, minus chrono. Skipped where
+    /// there is no zoneinfo, or failed under `TROLLSHELL_REQUIRE_TZDATA=1`.
+    /// About 4.2 million wall clocks, spread over the cores: well under a
+    /// second on 16, and a few seconds on 4 in an unoptimised build (the
+    /// `system-tests` check), as measured for #1694.
+    #[test]
+    fn the_offset_map_rule_is_jiffs_compatible_around_every_transition() {
+        let names: Vec<String> = jiff::tz::db()
+            .available()
+            .map(|name| name.as_str().to_string())
+            .collect();
+        if names.is_empty() {
+            skip_without_tzdata("jiff lists no zones");
+            return;
+        }
+        let zones: Vec<(String, jiff::tz::TimeZone)> = names
+            .into_iter()
+            .filter_map(|name| {
+                let tz = jiff::tz::TimeZone::get(&name).ok()?;
+                Some((name, tz))
+            })
+            .collect();
+        let count = zones.len();
+        let total = sweep_zones(zones, utc(1900, 1, 1, 0, 0), utc(2100, 1, 1, 0, 0));
+        eprintln!(
+            "{count} tzdb zones: {} wall clocks, {} in a fold, {} in a gap",
+            total.walls, total.folds, total.gaps
+        );
+        assert!(count > 300, "the host tzdb lists only {count} zones");
+        assert!(
+            total.folds > 10_000 && total.gaps > 10_000,
+            "the sweep must reach folds and gaps: {} and {}",
+            total.folds,
+            total.gaps
+        );
     }
 
     /// An event from 02:30 to 03:30 on Berlin's fall-back day starts at the
@@ -5472,10 +5581,7 @@ mod tests {
 
     /// 2014-01-01T09:00:00Z, the `DTSTART` the fixtures below share.
     fn dtstart_2014() -> i64 {
-        use chrono::{TimeZone as _, Utc};
-        Utc.with_ymd_and_hms(2014, 1, 1, 9, 0, 0)
-            .unwrap()
-            .timestamp()
+        utc(2014, 1, 1, 9, 0)
     }
 
     /// 2026-01-01T09:00:00Z — the `DTSTART` the sub-day multi-`INTERVAL`
@@ -5486,10 +5592,7 @@ mod tests {
     /// instead — this fix's fallback — stays comfortably under
     /// [`super::MAX_RECUR_ITERATIONS`].
     fn dtstart_2026_0900() -> i64 {
-        use chrono::{TimeZone as _, Utc};
-        Utc.with_ymd_and_hms(2026, 1, 1, 9, 0, 0)
-            .unwrap()
-            .timestamp()
+        utc(2026, 1, 1, 9, 0)
     }
 
     /// The widest window `hytte-services`' `calendar.rs` composes: 43 days
@@ -5693,8 +5796,6 @@ mod tests {
     /// grid, not just a spot-checked few.
     #[test]
     fn a_minutely_rule_with_interval_7_stays_on_the_dtstart_grid() {
-        use chrono::{TimeZone as _, Utc};
-
         let ical = "BEGIN:VEVENT\r\nUID:minutely-i7\r\nDTSTAMP:20260101T090300Z\r\n\
                      DTSTART:20260101T090300Z\r\nDTEND:20260101T090800Z\r\n\
                      SUMMARY:Every 7 minutes\r\nRRULE:FREQ=MINUTELY;INTERVAL=7\r\n\
@@ -5705,10 +5806,7 @@ mod tests {
             !inst.is_empty(),
             "fixture must contribute occurrences to the window",
         );
-        let dtstart_unix = Utc
-            .with_ymd_and_hms(2026, 1, 1, 9, 3, 0)
-            .unwrap()
-            .timestamp();
+        let dtstart_unix = utc(2026, 1, 1, 9, 3);
         for e in &inst {
             assert_eq!(
                 (e.start_unix - dtstart_unix).rem_euclid(7 * 60),

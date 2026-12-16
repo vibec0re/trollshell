@@ -74,12 +74,19 @@ pub struct Sink {
     /// `true` if this sink matches the current `default.audio.sink`
     /// metadata.
     pub is_default: bool,
-    /// Whether the sink has reported its own volume and mute yet: its first
-    /// `Props` from `PipeWire`. The registry announces a node before the node
-    /// reports, so a new sink is listed with this `false` and `volume` and
-    /// `muted` at the placeholders `0.0` and `false`, which are not a reading.
-    /// It turns `true` on that first report and never goes back; a node
-    /// re-created under a new id is a new sink and starts at `false` again.
+    /// Whether the sink has reported its volume yet: a `Props` from `PipeWire`
+    /// carrying its channel layout (a non-empty `channelVolumes`). The
+    /// registry announces a node before the node reports, so a new sink is
+    /// listed with this `false` and `volume` at the placeholder `0.0`, which
+    /// is not a reading.
+    ///
+    /// A mute alone does not make it `true`, so `muted` can already be real
+    /// while this is `false`. Neither does the empty layout an adapter node
+    /// posts before the session manager configures it (a Bluetooth sink
+    /// does); the backend drops a volume step to such a sink too, for want
+    /// of a layout. It is `true` from the first layout on, and `false` again
+    /// only if the node ever posts an empty one. A node re-created under a
+    /// new id is a new sink and starts at `false`.
     ///
     /// Only a consumer that diffs readings needs it. The shell's volume OSD
     /// reads a default sink with this `false` as no reading, so a hot-plugged

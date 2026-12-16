@@ -2290,7 +2290,13 @@ pub fn offset_map(tz: &jiff::tz::TimeZone) -> impl Fn(i64) -> Option<i32> + '_ {
 ///
 /// The sub-second part of `wall` is dropped. `None` when the zone has no
 /// usable offset where the rule looks (within a day of `wall`), or in a gap
-/// when it has none a day before; or when the answer is outside jiff's range.
+/// when it has none a day before; or when the answer is outside jiff's
+/// [`Timestamp`](jiff::Timestamp) range, which is checked here rather than
+/// left to the map: at the far end of the range the map has no offset a day
+/// past `wall` and none at the instant `wall` names, so the rule sees a gap
+/// even in a fixed-offset zone and reads `wall` with the offset a day
+/// earlier, past the range's end (−05:00 at 9999-12-30T21:00 named
+/// 9999-12-31T02:00Z, four hours past `Timestamp::MAX`; #1703 review).
 pub fn wall_clock_to_unix(
     offset_at: impl Fn(i64) -> Option<i32>,
     wall: jiff::civil::DateTime,
@@ -2304,7 +2310,9 @@ pub fn wall_clock_to_unix(
         } => offset,
         LocalOffsets::Gap { before } => before?,
     };
-    wall.checked_sub(i64::from(offset))
+    let unix = wall.checked_sub(i64::from(offset))?;
+    jiff::Timestamp::from_second(unix).ok()?;
+    Some(unix)
 }
 
 /// How far either side of a wall clock [`local_offsets`] samples a zone's
@@ -4325,6 +4333,53 @@ mod tests {
             "and takes one a second short of a day"
         );
         assert_eq!(expanded_start(&ical), libical);
+    }
+
+    /// An answer past either end of jiff's range is `None`, as the doc says
+    /// (#1703 review). At the far end the map has no offset a day past the
+    /// wall clock and none at the instant it names, so the rule saw a gap even
+    /// in a fixed −05:00 zone, and read 9999-12-30T21:00 with the offset a day
+    /// earlier: 9999-12-31T02:00Z, four hours past `Timestamp::MAX`. The wall
+    /// clock that names the last (or first) second jiff has is still
+    /// answered. A fixed offset and the same zone as a POSIX rule, so no
+    /// tzdata is needed.
+    #[test]
+    fn a_wall_clock_past_the_end_of_jiffs_range_has_no_instant() {
+        let minus_5 = jiff::tz::Offset::from_seconds(-5 * 3_600).unwrap();
+        let plus_5 = jiff::tz::Offset::from_seconds(5 * 3_600).unwrap();
+        let second = jiff::SignedDuration::from_secs(1);
+        let last = jiff::Timestamp::MAX.as_second();
+        let first = jiff::Timestamp::MIN.as_second();
+        let last_wall = minus_5.to_datetime(jiff::Timestamp::from_second(last).unwrap());
+        let first_wall = plus_5.to_datetime(jiff::Timestamp::from_second(first).unwrap());
+        for (west, east) in [
+            (minus_5.to_time_zone(), plus_5.to_time_zone()),
+            (
+                jiff::tz::TimeZone::posix("<-05>5").unwrap(),
+                jiff::tz::TimeZone::posix("<+05>-5").unwrap(),
+            ),
+        ] {
+            let read = |tz: &jiff::tz::TimeZone, wall: jiff::civil::DateTime| {
+                super::wall_clock_to_unix(super::offset_map(tz), wall)
+            };
+            assert_eq!(
+                read(&west, jiff::civil::date(9999, 12, 30).at(21, 0, 0, 0)),
+                None,
+                "{west:?}: the review's case"
+            );
+            assert_eq!(
+                read(&west, last_wall.checked_add(second).unwrap()),
+                None,
+                "{west:?}: a second past the last instant"
+            );
+            assert_eq!(read(&west, last_wall), Some(last), "{west:?}: the last");
+            assert_eq!(
+                read(&east, first_wall.checked_sub(second).unwrap()),
+                None,
+                "{east:?}: a second before the first instant"
+            );
+            assert_eq!(read(&east, first_wall), Some(first), "{east:?}: the first");
+        }
     }
 
     // ── The rule against jiff's own disambiguation (#1685, #1694) ─────────

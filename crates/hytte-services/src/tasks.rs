@@ -928,7 +928,11 @@ fn dpt_to_local(
 /// zone, including the ones whose rules changed after chrono-tz's copy. And
 /// the name is matched without regard to case, as jiff matches it.
 ///
-/// `None` only when the instant is outside jiff's range.
+/// `None` only when the instant is outside jiff's range. A date-only `DUE`
+/// whose day starts past that range's end (9999-12-31 in any zone west of
+/// +02:00) is the last instant jiff has, by
+/// [`local_midnight`](crate::calendar::local_midnight)'s saturation, which
+/// reads 9999-12-30 in those zones (#1703 review).
 fn dpt_to_zone(dpt: DatePerhapsTime, tz: &jiff::tz::TimeZone) -> Option<(jiff::Timestamp, bool)> {
     match dpt {
         DatePerhapsTime::Date(d) => Some((

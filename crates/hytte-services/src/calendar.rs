@@ -759,7 +759,11 @@ fn next_day_start(start: &jiff::ZonedDateTime) -> jiff::ZonedDateTime {
 /// real DST rule without touching the process-wide `TZ`, and so a pass reads
 /// every instance in one zone. Until the #1703 review each instance read
 /// jiff's system zone itself (`unix_to_local`). `None` only for a timestamp
-/// outside jiff's range. The all-day arm was
+/// outside jiff's range, which ends at 9999-12-30T22:00Z so that every
+/// instant has a civil reading in every offset: an all-day instance on
+/// 9999-12-31, which libecal hands back as that day's midnight UTC, is past
+/// it and dropped (chrono's `DateTime` held it until #1694; #1703 review).
+/// The all-day arm was
 /// `.single()`, which is `None` when the date's midnight happens twice
 /// (Havana's November fall-back), and that dropped the event (#1554).
 fn unix_to_zone(unix: i64, all_day: bool, tz: &jiff::tz::TimeZone) -> Option<jiff::ZonedDateTime> {

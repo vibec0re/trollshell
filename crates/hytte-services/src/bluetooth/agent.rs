@@ -2890,7 +2890,11 @@ mod registration_tests {
             tx.unbounded_send(noc_item("org.bluez", ":1.6", ""))
                 .expect("loop is listening");
             tokio::time::sleep(RULE_RECHECK.then * 10).await;
-            assert_eq!(made.get(), 1, "in flight: a registration with bluetoothd gone");
+            assert_eq!(
+                made.get(),
+                1,
+                "in flight: a registration with bluetoothd gone"
+            );
         };
         tokio::select! {
             () = looping => panic!("the loop never ends while its stream is open"),

@@ -673,9 +673,10 @@ async fn on_a_bus_that_refuses_the_owner_rule_a_bluetoothd_that_starts_later_is_
     // bluetoothd starts half a second after the shell.
     tokio::time::sleep_until(started + Duration::from_millis(500)).await;
     let fake = fake_bluez_without_rules(&address).await;
-    until("the agent registered with the bluetoothd that started", || {
-        !fake.registered_from().is_empty()
-    })
+    until(
+        "the agent registered with the bluetoothd that started",
+        || !fake.registered_from().is_empty(),
+    )
     .await;
     let took = started.elapsed();
     assert!(
@@ -702,8 +703,7 @@ async fn on_a_bus_that_refuses_the_owner_rule_a_bluetoothd_that_starts_later_is_
 /// rule and only the first unique name ever registers.
 #[tokio::test(flavor = "multi_thread")]
 async fn on_a_bus_that_refuses_the_owner_rule_a_reconnect_registers_the_agent_again() {
-    const TEST: &str =
-        "on_a_bus_that_refuses_the_owner_rule_a_reconnect_registers_the_agent_again";
+    const TEST: &str = "on_a_bus_that_refuses_the_owner_rule_a_reconnect_registers_the_agent_again";
     let Some(address) = in_child(TEST) else {
         return run_in_child(TEST, Some(0)).await;
     };

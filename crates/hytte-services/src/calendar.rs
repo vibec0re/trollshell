@@ -734,13 +734,20 @@ fn instance_to_calendar_event(
 ///
 /// Total: it never panics, for any date and zone. Where the day's start is
 /// not an instant jiff can represent, at the far ends of its range, this
-/// answers the nearest one it can. jiff has one other error here, which is
-/// not a range error and which a well-formed zone never gives: its search for
+/// answers the nearest one it can: jiff's first instant for a day that starts
+/// at or before it, its last for one that starts after it.
+///
+/// jiff has one other error here, which is not a range error: its search for
 /// the transition a skipped midnight falls in can come back empty
-/// (`StartOfDayInGap`). Saturating that would start a 2026 day in 9999, so
-/// midnight's `compatible` reading comes first there (the offset before the
-/// gap, an instant on that day), and only a reading that is itself out of
-/// range saturates.
+/// (`StartOfDayInGap`). POSIX rules build it at both ends of the range (the
+/// #1703 re-review), where that transition is itself past the end, and there
+/// the day's start is out of range too, so the same nearest instant answers
+/// (pinned by `a_skipped_midnight_at_either_end_of_the_range_starts_at_the_nearest_instant`).
+/// Inside the range no zone a test can build gives it (the #1703 review saw
+/// none in about 2.9 million tzdb days, and the tzdb midnight sweep below
+/// would fail on one); were one to, saturating would start a 2026 day in
+/// 9999, so midnight's `compatible` reading answers instead (the offset
+/// before the gap, an instant on that day).
 ///
 /// The sites it replaced each lost a day on one of these (#1554): `.single()`
 /// is `None` on a fold, which dropped a task's due date or an all-day event;
@@ -752,30 +759,34 @@ fn instance_to_calendar_event(
 /// jiff's `start_of_day` reads the zone's own transitions instead.
 #[must_use]
 pub fn local_midnight(date: jiff::civil::Date, tz: &jiff::tz::TimeZone) -> jiff::ZonedDateTime {
-    date.to_zoned_datetime(tz.clone())
-        // jiff's `start_of_day` fails on range at the ends of the calendar, and
-        // with `StartOfDayInGap` where its walk back from a skipped midnight
-        // finds no transition into the post-gap offset. A well-formed zone
-        // never gives the second (the #1703 review saw none in about 2.9
-        // million tzdb days, and the tzdb midnight sweep below would fail on
-        // one), and no test here can build a zone that does, so this arm is
-        // argued rather than pinned (#1703 review): in a gap, the `compatible`
-        // reading is midnight read with the offset before the gap, a later
-        // time on that day (the next day's start for a whole skipped day);
-        // and where `start_of_day` failed on range, it is the same instant or
-        // past the same end, so it fails too and the day saturates as before.
-        .or_else(|_| {
-            tz.to_ambiguous_zoned_datetime(date.to_datetime(jiff::civil::Time::midnight()))
-                .compatible()
-        })
-        .unwrap_or_else(|_| {
-            let nearest = if date.year() < 0 {
-                jiff::Timestamp::MIN
-            } else {
-                jiff::Timestamp::MAX
-            };
-            nearest.to_zoned_datetime(tz.clone())
-        })
+    date.to_zoned_datetime(tz.clone()).unwrap_or_else(|_| {
+        // jiff's `start_of_day` fails on range where the day starts past an
+        // end of the range, and with `StartOfDayInGap` where its walk back
+        // from a skipped midnight finds no transition into the post-gap
+        // offset. Where the first instant jiff has already reads the day (or
+        // a later one), the day started at or before it; where the last one
+        // still reads an earlier day, the day starts after it. Either way the
+        // nearest instant is that end, for both errors (#1703 re-review: the
+        // `compatible` reading came first, and at the start of the range it
+        // answered midnight read with the pre-gap offset, up to the gap's
+        // length after the first instant jiff has, which reads the day).
+        let first = jiff::Timestamp::MIN.to_zoned_datetime(tz.clone());
+        if first.date() >= date {
+            return first;
+        }
+        let last = jiff::Timestamp::MAX.to_zoned_datetime(tz.clone());
+        if last.date() < date {
+            return last;
+        }
+        // Inside the range only `StartOfDayInGap`, which no zone a test can
+        // build gives there, so this arm is argued rather than pinned (#1703
+        // review): the `compatible` reading is midnight read with the offset
+        // before the gap, a later time on that day (the next day's start for
+        // a whole skipped day).
+        tz.to_ambiguous_zoned_datetime(date.to_datetime(jiff::civil::Time::midnight()))
+            .compatible()
+            .unwrap_or_else(|_| if date.year() < 0 { first } else { last })
+    })
 }
 
 /// The first instant of the calendar day after `start`'s, by
@@ -808,14 +819,18 @@ fn next_day_start(start: &jiff::ZonedDateTime) -> jiff::ZonedDateTime {
 /// The zone is a parameter, so the all-day anchor can be tested against a
 /// real DST rule without touching the process-wide `TZ`, and so a pass reads
 /// every instance in one zone. Until the #1703 review each instance read
-/// jiff's system zone itself (`unix_to_local`). `None` only for a timestamp
-/// outside jiff's range, which ends at 9999-12-30T22:00Z so that every
-/// instant has a civil reading in every offset: an all-day instance on
-/// 9999-12-31, which libecal hands back as that day's midnight UTC, is past
-/// it and dropped (chrono's `DateTime` held it until #1694; #1703 review).
-/// The all-day arm was
+/// jiff's system zone itself (`unix_to_local`). The all-day arm was
 /// `.single()`, which is `None` when the date's midnight happens twice
 /// (Havana's November fall-back), and that dropped the event (#1554).
+///
+/// `None` only for a timestamp outside jiff's range, which ends at
+/// 9999-12-30T22:00Z so that every instant has a civil reading in every
+/// offset. libecal hands a DATE back as that day's midnight UTC, so the last
+/// two days lose their all-day events (chrono's `DateTime` held both until
+/// #1694; #1703 review and re-review): one on 9999-12-31 starts past the end,
+/// and one on 9999-12-30 starts inside it but ends at 9999-12-31's midnight
+/// UTC, past it, and [`instance_to_calendar_event`] reads the end here too.
+/// Pinned by `an_all_day_event_on_either_of_the_last_two_days_is_dropped`.
 fn unix_to_zone(unix: i64, all_day: bool, tz: &jiff::tz::TimeZone) -> Option<jiff::ZonedDateTime> {
     let at = jiff::Timestamp::from_second(unix).ok()?;
     if all_day {
@@ -1399,6 +1414,43 @@ mod tests {
         assert!(ev.all_day);
         assert_eq!(ev.start.time(), Time::midnight());
         assert_eq!(ev.start.date(), date);
+    }
+
+    /// libecal hands a DATE back as that day's midnight UTC, and jiff's range
+    /// ends at 9999-12-30T22:00Z (#1703 re-review): an all-day event on
+    /// 9999-12-31 starts past the end, and one on 9999-12-30 ends past it, so
+    /// both are dropped, while one on 9999-12-29 is kept. chrono's range held
+    /// all three until #1694; the doc at [`unix_to_zone`] says so.
+    #[test]
+    fn an_all_day_event_on_either_of_the_last_two_days_is_dropped() {
+        // Midnight UTC of a December 9999 day, counted without a `Timestamp`,
+        // which cannot hold the last one.
+        let midnight = |day: i8| date(9999, 12, day).duration_since(date(1970, 1, 1)).as_secs();
+        let all_day = |day: i8| EventInstance {
+            ical: format!("BEGIN:VEVENT\r\nUID:end-{day}\r\nSUMMARY:End\r\nEND:VEVENT\r\n").into(),
+            start_unix: midnight(day),
+            end_unix: midnight(day) + 86_400,
+            all_day: true,
+        };
+        let kept: Vec<Date> = [29, 30, 31]
+            .into_iter()
+            .filter_map(|day| {
+                instance_to_calendar_event(
+                    &all_day(day),
+                    "cal",
+                    None,
+                    Timestamp::MIN,
+                    0,
+                    &TimeZone::UTC,
+                )
+            })
+            .map(|ev| ev.start.date())
+            .collect();
+        assert_eq!(kept, [date(9999, 12, 29)]);
+        assert!(
+            Timestamp::from_second(midnight(30)).is_ok(),
+            "fixture: the 30th's start is inside the range, only its end is past it"
+        );
     }
 
     #[test]
@@ -2096,6 +2148,46 @@ pub(crate) mod local_midnight_tests {
             local_midnight(Date::MAX, &TimeZone::UTC).timestamp(),
             Timestamp::MAX
         );
+    }
+
+    /// jiff's `StartOfDayInGap`, which POSIX rules build at both ends of its
+    /// range (#1703 re-review), answers the nearest instant jiff has, as a
+    /// day starting past either end does. At the start, a −02:00 zone that
+    /// springs forward at 23:59 on 1 January skips −9999-01-02's midnight, and
+    /// the transition (01:59Z) is a second before `Timestamp::MIN`: the day's
+    /// first instant jiff has is `MIN` itself, which reads 00:59:59 that day.
+    /// The `compatible` reading this used to answer is 02:00Z, which reads
+    /// 01:00, a second later. At the end, a −10:00 zone skipping
+    /// 9999-12-31's midnight has its transition at 10:00Z, past
+    /// `Timestamp::MAX`, and so does that midnight's every reading: `MAX`.
+    #[test]
+    fn a_skipped_midnight_at_either_end_of_the_range_starts_at_the_nearest_instant() {
+        let start = TimeZone::posix("<-02>2<-01>,J1/23:59,J300/0").unwrap();
+        let day = ymd(-9999, 1, 2);
+        assert!(
+            matches!(
+                start
+                    .to_ambiguous_timestamp(day.to_datetime(jiff::civil::Time::midnight()))
+                    .offset(),
+                AmbiguousOffset::Gap { .. }
+            ),
+            "fixture: the day's midnight is skipped"
+        );
+        assert!(
+            day.to_zoned_datetime(start.clone()).is_err(),
+            "fixture: jiff finds no start of that day"
+        );
+        let first = local_midnight(day, &start);
+        assert_eq!(first.timestamp(), Timestamp::MIN);
+        assert_eq!(first.date(), day, "the first instant jiff has reads the day");
+
+        let end = TimeZone::posix("<-10>10<-09>,J365/0,J1/0").unwrap();
+        let day = ymd(9999, 12, 31);
+        assert!(
+            day.to_zoned_datetime(end.clone()).is_err(),
+            "fixture: jiff finds no start of that day"
+        );
+        assert_eq!(local_midnight(day, &end).timestamp(), Timestamp::MAX);
     }
 
     #[test]

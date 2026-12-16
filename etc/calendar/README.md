@@ -152,6 +152,7 @@ evolution-calendar-factory.service` for sync errors, and confirm the
   as a static reference; days with events aren't visually highlighted.
   v2 task once the bind path is wired.
 - **No timezone re-display.** Times are converted to local time at parse
-  time. Events authored in another timezone show the local equivalent
-  (via `chrono-tz`). Floating (no-TZ) DTSTARTs are interpreted as local
+  time. Events authored in another timezone show the local equivalent:
+  libical resolves an event's `TZID`, and jiff a task due's, both against
+  the host's tzdata. Floating (no-TZ) DTSTARTs are interpreted as local
   time, per the spec's "follows current timezone of the attendee" note.

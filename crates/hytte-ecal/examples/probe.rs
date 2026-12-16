@@ -285,7 +285,9 @@ fn probe_calendar_recurrence(registry: &Registry) -> anyhow::Result<()> {
     // inside it.
     let start_unix = 1_780_272_000; // 2026-06-01T00:00:00Z
     let end_unix = 1_782_864_000; // 2026-07-01T00:00:00Z
-    let instances = client.generate_instances(start_unix, end_unix)?;
+    // Floating times would read in the system zone, read once for the call.
+    let viewer = jiff::tz::TimeZone::system();
+    let instances = client.generate_instances(start_unix, end_unix, &viewer)?;
     let recurring: Vec<_> = instances
         .iter()
         .filter(|i| i.ical.contains("hytte-ecal-rrule-1"))
@@ -376,7 +378,7 @@ fn probe_calendar_zoned_time(client: &CalClient) -> anyhow::Result<()> {
     // A window bracketing 2026-07-24.
     let jul_start = 1_782_864_000; // 2026-07-01T00:00:00Z
     let jul_end = 1_785_542_400; // 2026-08-01T00:00:00Z
-    let instances = client.generate_instances(jul_start, jul_end)?;
+    let instances = client.generate_instances(jul_start, jul_end, &jiff::tz::TimeZone::system())?;
     let tzid: Vec<_> = instances
         .iter()
         .filter(|i| i.ical.contains("hytte-ecal-tzid-1"))

@@ -15,9 +15,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
-use chrono::{
-    DateTime, Datelike, Duration as ChronoDuration, Local, NaiveDate, TimeZone, Timelike,
-};
+use chrono::{DateTime, Datelike, Duration as ChronoDuration, Local, NaiveDate, Timelike};
 use hytte::adw::{self, prelude::*};
 use hytte::futures_signals::signal::Signal;
 use hytte::gtk::{self, gio, glib};
@@ -799,7 +797,14 @@ fn bucket_events_from_anchor<'a>(
     anchor: NaiveDate,
     now: DateTime<Local>,
 ) -> BTreeMap<NaiveDate, Vec<&'a CalendarEvent>> {
-    let threshold = browse_threshold(anchor, now);
+    // The cutoff is worked out in jiff, in the viewer's zone (#1694), and
+    // comes back as the chrono `DateTime<Local>` a `CalendarEvent` still holds
+    // until #1696. Only a day or an instant outside jiff's range, which no
+    // calendar shows, keeps the live clock.
+    let threshold = civil_date(anchor)
+        .zip(zoned_now(now))
+        .and_then(|(anchor, now)| local_of(browse_threshold(anchor, &now).timestamp()))
+        .unwrap_or(now);
 
     let mut by_day: BTreeMap<NaiveDate, Vec<&'a CalendarEvent>> = BTreeMap::new();
     for ev in events {
@@ -827,14 +832,52 @@ fn bucket_events_from_anchor<'a>(
 /// reads a gap strictly answers with `None`, where `now` stood in and hid
 /// the whole browsed day (#1554).
 ///
-/// Generic over the zone so the DST cases can be tested against a real
-/// zone without touching the process-wide `TZ`.
-fn browse_threshold<Tz: TimeZone>(anchor: NaiveDate, now: DateTime<Tz>) -> DateTime<Tz> {
-    if anchor == now.date_naive() {
-        now
+/// In `now`'s zone, so the DST cases can be tested against a real zone
+/// without touching the process-wide `TZ`.
+fn browse_threshold(anchor: jiff::civil::Date, now: &jiff::ZonedDateTime) -> jiff::ZonedDateTime {
+    if anchor == now.date() {
+        now.clone()
     } else {
-        calendar::local_midnight(anchor, &now.timezone())
+        calendar::local_midnight(anchor, now.time_zone())
     }
+}
+
+// ── chrono ↔ jiff, until #1696 ───────────────────────────────────────────────
+//
+// The day-start rule is jiff's since #1694, while `CalendarEvent`, `Task` and
+// these widgets' own dates are still chrono's; #1696 moves them. These carry
+// a value across exactly: a date is the same proleptic Gregorian date, and an
+// instant the same instant, so no wall clock (and no DST choice) is involved.
+
+/// `date` as a jiff date. `None` outside jiff's range (years −9999 to 9999).
+pub(super) fn civil_date(date: NaiveDate) -> Option<jiff::civil::Date> {
+    jiff::civil::Date::new(
+        i16::try_from(date.year()).ok()?,
+        i8::try_from(date.month()).ok()?,
+        i8::try_from(date.day()).ok()?,
+    )
+    .ok()
+}
+
+/// The instant `now` names, in the viewer's zone as jiff reads it
+/// ([`TimeZone::system`](jiff::tz::TimeZone::system), the zone chrono's
+/// `Local` reads too). `None` outside jiff's range.
+pub(super) fn zoned_now(now: DateTime<Local>) -> Option<jiff::ZonedDateTime> {
+    let nanos = i32::try_from(now.timestamp_subsec_nanos().min(999_999_999)).ok()?;
+    let at = jiff::Timestamp::new(now.timestamp(), nanos).ok()?;
+    Some(at.to_zoned_datetime(jiff::tz::TimeZone::system()))
+}
+
+/// `at` as chrono's `DateTime<Local>`: a plain UTC → local reading. `None`
+/// outside chrono's range.
+pub(super) fn local_of(at: jiff::Timestamp) -> Option<DateTime<Local>> {
+    // jiff gives a negative instant's fraction the instant's sign; chrono
+    // wants it non-negative, with the second below.
+    let (secs, nanos) = match at.subsec_nanosecond() {
+        nanos if nanos < 0 => (at.as_second().checked_sub(1)?, nanos + 1_000_000_000),
+        nanos => (at.as_second(), nanos),
+    };
+    DateTime::from_timestamp(secs, u32::try_from(nanos).ok()?).map(|utc| utc.with_timezone(&Local))
 }
 
 // ── Calendar-source color hashing ────────────────────────────────────────────
@@ -1136,6 +1179,87 @@ fn flash_row_highlight_for(row: &gtk::Widget, duration: std::time::Duration) {
     });
 }
 
+/// Zones for the DST tests here and in `widgets::tasks` (#1554, #1694): the
+/// host tzdb's as jiff reads it (`TZDIR`, else the standard zoneinfo
+/// directories), and Havana's 2026 rules as a POSIX string. Plus a
+/// fixed-offset `TZif` file, for a test that changes the system zone under a
+/// running process (#1703).
+#[cfg(test)]
+pub(super) mod tz_fixtures {
+    use jiff::tz::TimeZone;
+
+    /// America/Havana under the rules it kept until tzdb 2026: CST (−05:00)
+    /// and CDT (−04:00), springing forward at 00:00 on the second Sunday of
+    /// March and falling back at 01:00 CDT on the first Sunday of November.
+    /// So 2026-03-08 skips 00:00 and 2026-11-01 has it twice. tzdb 2026
+    /// dropped Havana's 2026 fall-back, so the IANA zone no longer has that
+    /// doubled midnight (#1685); as a POSIX rule the fixture is the rule the
+    /// tests are about, whatever tzdb the host has.
+    pub(in crate::widgets) fn havana() -> TimeZone {
+        TimeZone::posix("CST5CDT,M3.2.0/0,M11.1.0/1").expect("a POSIX TZ string")
+    }
+
+    /// The host tzdb's zone `name`, or `None` with a skip line where jiff
+    /// finds no zoneinfo. Under `TROLLSHELL_REQUIRE_TZDATA=1` (the test
+    /// checks, #1595) that is a failure naming `TZDIR` instead, on the
+    /// `TROLLSHELL_REQUIRE_GL` precedent: a skip reads as a pass.
+    pub(in crate::widgets) fn tzdb_zone_or_skip(name: &str) -> Option<TimeZone> {
+        match TimeZone::get(name) {
+            Ok(tz) => Some(tz),
+            Err(e) => {
+                let required =
+                    std::env::var_os("TROLLSHELL_REQUIRE_TZDATA").is_some_and(|want| want == "1");
+                assert!(
+                    !required,
+                    "TROLLSHELL_REQUIRE_TZDATA=1, but jiff cannot read the zone {name} ({e}): \
+                     no zoneinfo under TZDIR={:?} or the system zoneinfo paths",
+                    std::env::var_os("TZDIR")
+                );
+                eprintln!("skipped: jiff cannot read the zone {name} here ({e})");
+                None
+            }
+        }
+    }
+
+    /// A `TZif` file (RFC 8536, version 1) for a zone `utoff` seconds east of
+    /// UTC all year: no transitions, one local time type. What a re-exec'd
+    /// child's `TZ` names, so the system zone can change under a running
+    /// process without any tzdata.
+    pub(in crate::widgets) fn fixed_offset_tzif(utoff: i32) -> Vec<u8> {
+        let mut tzif = b"TZif".to_vec();
+        tzif.push(0); // version 1
+        tzif.extend_from_slice(&[0; 15]);
+        // isutcnt, isstdcnt, leapcnt, timecnt, typecnt, charcnt
+        for count in [0_u32, 0, 0, 0, 1, 4] {
+            tzif.extend_from_slice(&count.to_be_bytes());
+        }
+        tzif.extend_from_slice(&utoff.to_be_bytes());
+        tzif.extend_from_slice(&[0, 0]); // isdst, designation index
+        tzif.extend_from_slice(b"TST\0");
+        tzif
+    }
+
+    /// The instant `y-m-d h:00` UTC.
+    pub(in crate::widgets) fn utc(y: i16, m: i8, d: i8, h: i8) -> jiff::Timestamp {
+        jiff::tz::Offset::UTC
+            .to_timestamp(jiff::civil::date(y, m, d).at(h, 0, 0, 0))
+            .unwrap()
+    }
+
+    /// `y-m-d h:00` on `tz`'s clocks, an hour that happens once.
+    pub(in crate::widgets) fn zoned(
+        tz: &TimeZone,
+        y: i16,
+        m: i8,
+        d: i8,
+        h: i8,
+    ) -> jiff::ZonedDateTime {
+        tz.to_ambiguous_zoned_datetime(jiff::civil::date(y, m, d).at(h, 0, 0, 0))
+            .unambiguous()
+            .unwrap()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1251,9 +1375,14 @@ mod tests {
     /// Build a 1-day all-day event for `day`. The iCalendar convention for
     /// all-day events is `DTEND = day + 1` at 00:00 (exclusive upper bound).
     fn make_allday_event(day: NaiveDate) -> CalendarEvent {
-        let start_dt = calendar::local_midnight(day, &Local);
+        let system = jiff::tz::TimeZone::system();
+        let day_start = |day: NaiveDate| {
+            local_of(calendar::local_midnight(civil_date(day).unwrap(), &system).timestamp())
+                .unwrap()
+        };
+        let start_dt = day_start(day);
         // iCal DTEND for a 1-day all-day event is the *next* day at 00:00.
-        let end_dt = calendar::local_midnight(day + chrono::Duration::days(1), &Local);
+        let end_dt = day_start(day + chrono::Duration::days(1));
         CalendarEvent {
             uid: format!("allday-{day}"),
             summary: "all-day".into(),
@@ -1485,43 +1614,93 @@ mod tests {
 
     // ── browse_threshold in a real zone (#1554) ───────────────────────────────
     //
-    // `bucket_events_from_anchor` runs on `Local`, which is UTC on a CI host,
-    // so its cutoff is driven here through `browse_threshold` with explicit
-    // IANA zones instead.
+    // `bucket_events_from_anchor` runs in the system zone, which is UTC on a
+    // CI host, so its cutoff is driven here through `browse_threshold` with
+    // explicit zones instead: IANA ones from the host tzdb, and Havana's 2026
+    // rules as a POSIX string (`tz_fixtures`).
 
-    fn utc(y: i32, m: u32, d: u32, h: u32) -> DateTime<chrono::Utc> {
-        chrono::Utc.with_ymd_and_hms(y, m, d, h, 0, 0).unwrap()
-    }
+    use super::tz_fixtures::{havana, tzdb_zone_or_skip, utc, zoned};
 
     #[test]
     fn browsing_a_day_whose_midnight_is_skipped_cuts_off_at_its_first_instant() {
         // Santiago skips 00:00 on Sunday 2026-09-06 (00:00 -04 -> 01:00 -03).
         // Browsing it from a week later must cut off where that day starts,
         // not at the live clock, which would hide the whole day.
-        let tz = chrono_tz::America::Santiago;
-        let anchor = NaiveDate::from_ymd_opt(2026, 9, 6).unwrap();
-        let now = tz.with_ymd_and_hms(2026, 9, 13, 14, 0, 0).unwrap();
-        assert_eq!(browse_threshold(anchor, now), utc(2026, 9, 6, 4));
+        let Some(tz) = tzdb_zone_or_skip("America/Santiago") else {
+            return;
+        };
+        let anchor = jiff::civil::date(2026, 9, 6);
+        let now = zoned(&tz, 2026, 9, 13, 14);
+        assert_eq!(
+            browse_threshold(anchor, &now).timestamp(),
+            utc(2026, 9, 6, 4)
+        );
     }
 
     #[test]
     fn browsing_a_day_whose_midnight_is_doubled_cuts_off_at_the_earlier_one() {
         // Havana's 00:00 happens twice on 2026-11-01 (04:00Z CDT, 05:00Z CST).
-        let tz = chrono_tz::America::Havana;
-        let anchor = NaiveDate::from_ymd_opt(2026, 11, 1).unwrap();
-        let now = tz.with_ymd_and_hms(2026, 11, 8, 14, 0, 0).unwrap();
-        assert_eq!(browse_threshold(anchor, now), utc(2026, 11, 1, 4));
+        let tz = havana();
+        let anchor = jiff::civil::date(2026, 11, 1);
+        let now = zoned(&tz, 2026, 11, 8, 14);
+        assert_eq!(
+            browse_threshold(anchor, &now).timestamp(),
+            utc(2026, 11, 1, 4)
+        );
     }
 
     #[test]
     fn browse_threshold_is_midnight_on_an_ordinary_day_and_now_on_today() {
-        let tz = chrono_tz::America::Santiago;
-        let anchor = NaiveDate::from_ymd_opt(2026, 6, 10).unwrap();
-        let now = tz.with_ymd_and_hms(2026, 6, 15, 14, 0, 0).unwrap();
-        assert_eq!(browse_threshold(anchor, now), utc(2026, 6, 10, 4));
+        let Some(tz) = tzdb_zone_or_skip("America/Santiago") else {
+            return;
+        };
+        let anchor = jiff::civil::date(2026, 6, 10);
+        let now = zoned(&tz, 2026, 6, 15, 14);
+        assert_eq!(
+            browse_threshold(anchor, &now).timestamp(),
+            utc(2026, 6, 10, 4)
+        );
         // On the gap day itself the cutoff is the live clock, as for any today.
-        let gap_now = tz.with_ymd_and_hms(2026, 9, 6, 14, 0, 0).unwrap();
-        assert_eq!(browse_threshold(gap_now.date_naive(), gap_now), gap_now);
+        let gap_now = zoned(&tz, 2026, 9, 6, 14);
+        assert_eq!(browse_threshold(gap_now.date(), &gap_now), gap_now);
+    }
+
+    /// The chrono ↔ jiff carry is exact both ways, to the nanosecond, and a
+    /// browsed day's cutoff reaches `bucket_events_from_anchor` as the
+    /// instant `browse_threshold` named.
+    #[test]
+    fn the_cutoff_crosses_from_jiff_to_chrono_unchanged() {
+        let now = Local
+            .timestamp_opt(1_794_000_000, 123_456_789)
+            .single()
+            .unwrap();
+        let zoned_now = zoned_now(now).unwrap();
+        assert_eq!(zoned_now.timestamp().as_second(), 1_794_000_000);
+        assert_eq!(zoned_now.timestamp().subsec_nanosecond(), 123_456_789);
+        assert_eq!(local_of(zoned_now.timestamp()), Some(now));
+        assert_eq!(
+            local_of(jiff::Timestamp::new(-1, 999_999_999).unwrap()),
+            Some(
+                chrono::DateTime::from_timestamp(-1, 999_999_999)
+                    .unwrap()
+                    .with_timezone(&Local)
+            )
+        );
+        let day = NaiveDate::from_ymd_opt(2026, 11, 1).unwrap();
+        assert_eq!(civil_date(day), Some(jiff::civil::date(2026, 11, 1)));
+        // Browsing a past day keeps an event that ended a second into it and
+        // drops one that ended exactly at its start, whatever the zone.
+        let start =
+            local_of(browse_threshold(civil_date(day).unwrap(), &zoned_now).timestamp()).unwrap();
+        let ending = |end: DateTime<Local>| CalendarEvent {
+            end,
+            start: end - chrono::Duration::hours(1),
+            ..make_event(day)
+        };
+        let evs = [ending(start), ending(start + chrono::Duration::seconds(1))];
+        let by_day = bucket_events_from_anchor(&evs, day, now);
+        let kept: Vec<_> = by_day.values().flatten().map(|e| e.end).collect();
+        assert_eq!(kept, vec![start + chrono::Duration::seconds(1)]);
     }
 
     const LOOKUP_CHILD: &str = "TROLLSHELL_CALENDAR_1441_LOOKUP_CHILD";

@@ -134,17 +134,13 @@ chrono = { version = "0.4.44", default-features = false, features = [
   "clock",
   "std",
 ] }
-# A normal dependency of `hytte-services` since #1588, which resolves a task
-# due's `TZID` with it, and a dev-dependency of `trollshell` (#1554): the IANA
-# zones the local-midnight tests pin a real DST gap and fold against
-# (America/Santiago, America/Havana), so they bite on a UTC CI host without
-# touching the process-wide `TZ`. Already in `Cargo.lock` through
-# `icalendar`'s `chrono-tz` feature, with the same default features, so it
-# adds no resolved package.
-chrono-tz = "0.10.4"
 # jiff (epic #1685): the time library the chrono port moves onto, phase by
 # phase. No bundled tzdb and no serde: named zones read the host tzdb
-# (`TZDIR`, else the standard zoneinfo dirs).
+# (`TZDIR`, else the standard zoneinfo dirs). Since #1694 it carries the
+# calendar/tasks time-zone core (`hytte_ecal::wall_clock_to_unix`,
+# `calendar::local_midnight`, a task due's `TZID`) in place of `chrono-tz`,
+# whose bundled tzdb lagged the host's, so a `TZID` resolves against the same
+# tzdata libical reads for an event's.
 jiff = { version = "1.1.1", default-features = false, features = [
   "std",
   "tz-system",

@@ -2703,7 +2703,9 @@ fn format_lost_line(ts: &str, count: u64) -> String {
 /// global budget refused it, the next `plugin=*` count line carries it. An
 /// `allowed` record is never budgeted, and it may use the queue slots no drop
 /// line can (`AUDIT_ALLOWED_RESERVE`). It is already behind the effect rate
-/// cap, and it is the record the log exists for.
+/// cap, and it is the record the log exists for. It does offer a pending
+/// global count to the global budget first ([`DropBudgets::flush_global`]),
+/// so that count does not wait for another drop.
 ///
 /// `unit` is the transient unit a detached [`Effect::RunCommand`] is about to
 /// start (#953 M1) — `None` for every other effect, and for the drop sites,
@@ -2727,7 +2729,18 @@ fn record_audit_at(
     now: Instant,
 ) {
     let (suppressed, priority) = match decision {
-        AuditDecision::Allowed => (0, AuditPriority::Allowed),
+        AuditDecision::Allowed => {
+            // #1555: a count the global bucket refused is otherwise written
+            // only by a later drop line or connection end. Written first, as
+            // the drops it counts came before this record.
+            if let Some(suppressed) = with_drop_budgets(|budgets| budgets.flush_global(now)) {
+                emit_audit_line(
+                    format_drop_summary(&now_rfc3339(), None, suppressed),
+                    AuditPriority::Drop,
+                );
+            }
+            (0, AuditPriority::Allowed)
+        }
         AuditDecision::DroppedUngranted | AuditDecision::DroppedRateCap => {
             let mut own = None;
             for line in with_drop_budgets(|budgets| budgets.admit(plugin_id, now)) {
@@ -2837,7 +2850,9 @@ struct DropBudgets {
     /// Drop records with no line yet, counted here because the global bucket
     /// refused the line that would have carried them, or because the per-id
     /// table was full. The next line the global bucket admits is a `plugin=*`
-    /// count carrying them (and the records that line was for).
+    /// count carrying them (and the records that line was for). With no drop
+    /// to write, an `allowed` record or a connection end writes them on their
+    /// own ([`flush_global`](Self::flush_global)).
     global_suppressed: u64,
     /// The per-id budgets.
     per_id: std::collections::BTreeMap<String, DropAudit>,
@@ -2906,17 +2921,44 @@ impl DropBudgets {
 
     /// `plugin_id`'s closing count, if it owes one, through the global bucket.
     /// The per-id budget itself is kept, so a reconnect gets no fresh burst.
+    ///
+    /// An id that owes nothing offers the global count instead
+    /// ([`flush_global`](Self::flush_global)), so a closing count the bucket
+    /// refused at one connection's end is written at a later one (#1555).
     fn flush(&mut self, plugin_id: &str, now: Instant) -> Option<DropLine> {
         let owed = self
             .per_id
             .get_mut(plugin_id)
-            .map(|audit| std::mem::take(&mut audit.suppressed))
-            .filter(|&owed| owed > 0)?;
+            .map_or(0, |audit| std::mem::take(&mut audit.suppressed));
+        if owed == 0 {
+            return self
+                .flush_global(now)
+                .map(|suppressed| DropLine::Count {
+                    plugin: None,
+                    suppressed,
+                });
+        }
         let count = DropLine::Count {
             plugin: Some(plugin_id.to_owned()),
             suppressed: owed,
         };
         self.through_global(count, owed, now)
+    }
+
+    /// The global count on its own, for a `plugin=*` line, if one is owed and
+    /// the global bucket admits the line.
+    ///
+    /// This is how the count reaches the file when no drop follows the
+    /// refusal: an `allowed` record ([`record_audit`]) and a connection end
+    /// that owes nothing ([`flush`](Self::flush)) each offer it (#1555). It
+    /// spends a global token like every other drop-related line, so the bound
+    /// is unchanged, and it checks the count first, so neither of those (which
+    /// a plugin can cause at will) spends a token while nothing is owed.
+    fn flush_global(&mut self, now: Instant) -> Option<u64> {
+        if self.global_suppressed == 0 || !self.global.allow(now) {
+            return None;
+        }
+        Some(std::mem::take(&mut self.global_suppressed))
     }
 
     /// Spend one global token on `line`, which stands for `records` drop
@@ -2997,8 +3039,17 @@ fn sweep_drop_audits(
 /// one and the global budget has room (else the count joins the global one).
 /// Called when a connection goes away, from a drop guard in `session`, so a
 /// flood that ends with its connection still leaves its size in the file.
+///
+/// A connection whose id owes nothing writes the pending global count
+/// instead, if there is one and the budget has room, so a closing count
+/// refused at one connection's end reaches the file at a later one (#1555).
 pub(super) fn flush_drop_audit(plugin_id: &str) {
-    let now = Instant::now();
+    flush_drop_audit_at(plugin_id, Instant::now());
+}
+
+/// [`flush_drop_audit`] with the drop budgets' clock injected, so a test can
+/// step past a refill without sleeping.
+fn flush_drop_audit_at(plugin_id: &str, now: Instant) {
     if let Some(DropLine::Count { plugin, suppressed }) =
         with_drop_budgets(|budgets| budgets.flush(plugin_id, now))
     {
@@ -3261,7 +3312,8 @@ mod tests {
     use super::DatasourceRouter;
     use super::{
         AUDIT_DROP_BURST, AUDIT_DROP_GLOBAL_BURST, AuditPriority, AuditSink, DropAudit,
-        flush_drop_audit, record_audit_at, run_audit_writer, sweep_drop_audits, with_drop_budgets,
+        flush_drop_audit, flush_drop_audit_at, record_audit_at, run_audit_writer,
+        sweep_drop_audits, with_drop_budgets,
     };
     use super::{
         AuditDecision, AuditLog, CLICK_ORIGIN_WINDOW, EffectOutcome, FORWARDED_ENV, LaunchReport,
@@ -3917,6 +3969,247 @@ mod tests {
             "only the partly-spent entry is kept",
         );
         assert_eq!(owed, [("idle-owing".to_owned(), 7)]);
+    }
+
+    // ── #1555 item 4: a refused count still reaches the file ─────────────────
+
+    /// Every drop record on this thread that is not in a written line yet: the
+    /// global count plus every per-id one.
+    fn pending_drop_records() -> u64 {
+        with_drop_budgets(|budgets| {
+            budgets.global_suppressed
+                + budgets
+                    .per_id
+                    .values()
+                    .map(|audit| audit.suppressed)
+                    .sum::<u64>()
+        })
+    }
+
+    /// How many records the connection in [`refused_closing_count`] ends
+    /// owing.
+    const REFUSED_OWED: u64 = 4;
+
+    /// Leave this thread's budgets where #1555 item 4 starts. `id` drops
+    /// [`REFUSED_OWED`] records past its own burst, other ids spend the rest of
+    /// the global bucket, and `id`'s connection then ends with the global
+    /// bucket empty. So its closing count is refused, joins the global count,
+    /// and nothing is written for it.
+    ///
+    /// Returns the instant all of that happened at, and how many drop records
+    /// the lines written so far stand for.
+    fn refused_closing_count(id: &str) -> (Instant, u64) {
+        let effect = Effect::OpenPage(Page::PowerMenu);
+        let t0 = Instant::now();
+        let ((), lines) = capture_audit(|| {
+            for _ in 0..u64::from(AUDIT_DROP_BURST) + REFUSED_OWED {
+                record_audit_at(id, &effect, AuditDecision::DroppedUngranted, None, t0);
+            }
+            for n in 0..AUDIT_DROP_GLOBAL_BURST - AUDIT_DROP_BURST {
+                let filler = format!("{id}-filler-{n}");
+                record_audit_at(&filler, &effect, AuditDecision::DroppedUngranted, None, t0);
+            }
+        });
+        assert_eq!(
+            lines.len(),
+            AUDIT_DROP_GLOBAL_BURST as usize,
+            "the global bucket is spent",
+        );
+        let ((), closing) = capture_audit(|| flush_drop_audit_at(id, t0));
+        assert!(
+            closing.is_empty(),
+            "the closing count is refused: {closing:?}"
+        );
+        assert_eq!(
+            with_drop_budgets(|budgets| budgets.global_suppressed),
+            REFUSED_OWED,
+            "and joins the global count",
+        );
+        (t0, lines.iter().map(|line| records_in(line)).sum())
+    }
+
+    /// **The next record.** A closing count the global bucket refused joined
+    /// the global count, and only a later *drop* line could carry it out. So a
+    /// flood whose connections all ended with the bucket empty left its last
+    /// count out of the file for good. Now an `allowed` record offers the
+    /// global count to the global bucket first. While the bucket is empty the
+    /// count keeps waiting. Once a token has come back it is written, as the
+    /// `plugin=*` count, once.
+    ///
+    /// **Falsified** by removing the `flush_global` call from
+    /// `record_audit_at`'s `Allowed` arm: the count is never written. Or by
+    /// taking the count in `DropBudgets::flush_global` without spending a
+    /// token: it is written one second on, with the bucket still empty.
+    #[test]
+    fn a_refused_closing_count_is_written_by_the_next_allowed_record() {
+        const ID: &str = "audit-refused-then-allowed";
+        let (t0, _) = refused_closing_count(ID);
+        let effect = Effect::OpenPage(Page::PowerMenu);
+        let allowed = |at| {
+            capture_audit(|| {
+                record_audit_at("audit-clicked", &effect, AuditDecision::Allowed, None, at);
+            })
+            .1
+        };
+
+        // One second on, a fifth of a token: the record, and no count yet.
+        let lines = allowed(t0 + Duration::from_secs(1));
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].ends_with(" plugin=audit-clicked effect=OpenPage decision=allowed"),
+            "{}",
+            lines[0],
+        );
+        assert_eq!(
+            with_drop_budgets(|budgets| budgets.global_suppressed),
+            REFUSED_OWED,
+            "the count waits for a token",
+        );
+
+        // Ten seconds on, two tokens: the count, then the record.
+        let lines = allowed(t0 + Duration::from_secs(10));
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(
+            lines[0].ends_with(&format!(
+                " plugin=* effect=* decision=dropped suppressed={REFUSED_OWED}"
+            )),
+            "the refused closing count reaches the file: {}",
+            lines[0],
+        );
+        assert!(lines[1].ends_with(" decision=allowed"), "{}", lines[1]);
+        assert_eq!(pending_drop_records(), 0, "every drop is in the file");
+
+        let lines = allowed(t0 + Duration::from_secs(20));
+        assert_eq!(lines.len(), 1, "the count is written once: {lines:?}");
+    }
+
+    /// **The next connection end.** The same refused count, with no effect
+    /// brokered or dropped afterwards: the next connection to end writes it,
+    /// although it owes nothing of its own. Before, a connection end wrote
+    /// only its own id's count, so one that owed nothing wrote nothing.
+    ///
+    /// **Falsified** by returning `None` from `DropBudgets::flush` when the id
+    /// owes nothing, as before: the count is never written.
+    #[test]
+    fn a_refused_closing_count_is_written_at_the_next_connection_end() {
+        const ID: &str = "audit-refused-then-teardown";
+        let (t0, _) = refused_closing_count(ID);
+        let end = |at| capture_audit(|| flush_drop_audit_at("audit-owes-nothing", at)).1;
+
+        let lines = end(t0 + Duration::from_secs(1));
+        assert!(lines.is_empty(), "no token yet: {lines:?}");
+        assert_eq!(
+            with_drop_budgets(|budgets| budgets.global_suppressed),
+            REFUSED_OWED,
+        );
+
+        let lines = end(t0 + Duration::from_secs(10));
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].ends_with(&format!(
+                " plugin=* effect=* decision=dropped suppressed={REFUSED_OWED}"
+            )),
+            "the refused closing count reaches the file: {}",
+            lines[0],
+        );
+        assert_eq!(pending_drop_records(), 0, "every drop is in the file");
+
+        let lines = end(t0 + Duration::from_secs(20));
+        assert!(lines.is_empty(), "the count is written once: {lines:?}");
+    }
+
+    /// While nothing is owed, an `allowed` record and a connection end spend
+    /// no global token. A plugin can cause either at will, so if they spent
+    /// one on an empty count, a plugin could drain the global bucket and the
+    /// next drop records of a real mistake would go into a count instead of
+    /// their own lines.
+    ///
+    /// **Falsified** by spending the token before checking the count in
+    /// `DropBudgets::flush_global`: the thousand records and ends drain the
+    /// bucket, and none of the drops after them gets a line.
+    #[test]
+    fn nothing_owed_spends_no_global_drop_token() {
+        let effect = Effect::OpenPage(Page::PowerMenu);
+        let t0 = Instant::now();
+        let ((), lines) = capture_audit(|| {
+            for n in 0..1000 {
+                record_audit_at("audit-busy", &effect, AuditDecision::Allowed, None, t0);
+                flush_drop_audit_at(&format!("audit-gone-{n}"), t0);
+            }
+        });
+        assert_eq!(lines.len(), 1000, "only the allowed records are written");
+
+        let ((), lines) = capture_audit(|| {
+            for n in 0..AUDIT_DROP_GLOBAL_BURST {
+                let id = format!("audit-drop-{n}");
+                record_audit_at(&id, &effect, AuditDecision::DroppedUngranted, None, t0);
+            }
+        });
+        assert_eq!(
+            lines.len(),
+            AUDIT_DROP_GLOBAL_BURST as usize,
+            "the whole global burst is still there: {:?}",
+            lines.last(),
+        );
+    }
+
+    /// **The bound holds.** The two new flush points go through the global
+    /// bucket like every drop line, so a plugin that interleaves refused drops,
+    /// `allowed` records and connection ends gets no more drop-related lines
+    /// than the bucket has tokens. Here a thousand of each, ten seconds after a
+    /// refused closing count, write exactly the two lines the two refilled
+    /// tokens pay for. Nothing goes uncounted, and once tokens have come back
+    /// the next record writes the rest, so every drop record reaches the file.
+    ///
+    /// **Falsified** by taking the count in `DropBudgets::flush_global`
+    /// without spending a token: each `allowed` record after a refused drop
+    /// writes a count line of its own.
+    #[test]
+    fn the_new_flush_points_cannot_write_past_the_global_drop_budget() {
+        const ID: &str = "audit-refused-then-interleaved";
+        const ROUNDS: u64 = 1000;
+        let effect = Effect::OpenPage(Page::PowerMenu);
+        let (t0, mut written) = refused_closing_count(ID);
+        let total = written + REFUSED_OWED + ROUNDS;
+
+        let t1 = t0 + Duration::from_secs(10);
+        let ((), lines) = capture_audit(|| {
+            for n in 0..ROUNDS {
+                let id = format!("{ID}-{n}");
+                record_audit_at(&id, &effect, AuditDecision::DroppedUngranted, None, t1);
+                record_audit_at(&id, &effect, AuditDecision::Allowed, None, t1);
+                flush_drop_audit_at(&id, t1);
+            }
+        });
+        let (allowed, dropped): (Vec<&String>, Vec<&String>) = lines
+            .iter()
+            .partition(|line| line.ends_with(" decision=allowed"));
+        assert_eq!(allowed.len(), 1000, "every allowed record is written");
+        assert_eq!(
+            dropped.len(),
+            2,
+            "two tokens, two drop-related lines: {dropped:?}"
+        );
+        written += dropped.iter().map(|line| records_in(line)).sum::<u64>();
+        assert_eq!(
+            written + pending_drop_records(),
+            total,
+            "every drop is in a line or a pending count",
+        );
+
+        let ((), lines) = capture_audit(|| {
+            record_audit_at(
+                ID,
+                &effect,
+                AuditDecision::Allowed,
+                None,
+                t1 + Duration::from_secs(10),
+            );
+        });
+        assert_eq!(lines.len(), 2, "the count, then the record: {lines:?}");
+        written += records_in(&lines[0]);
+        assert_eq!(written, total, "every drop record has reached the file");
+        assert_eq!(pending_drop_records(), 0);
     }
 
     /// **The bounded queue.** A line that meets a full queue is counted, not

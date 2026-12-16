@@ -368,7 +368,7 @@ impl Plugin for Caw {
                         let Some(at_mins) = cfg.time else { continue };
                         let now = jiff::ZonedDateTime::now();
                         if !briefing::should_brief(
-                            briefing::minutes_of_day(&now.time()),
+                            briefing::minutes_of_day(now.time()),
                             now.date(),
                             at_mins,
                             stamp.last(),

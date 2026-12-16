@@ -185,7 +185,7 @@ fn resolve_provider(
 // ── The trigger ──────────────────────────────────────────────────────────────
 
 /// `t`'s minutes since local midnight (`0..=1439`).
-pub(crate) fn minutes_of_day(t: &Time) -> u16 {
+pub(crate) fn minutes_of_day(t: Time) -> u16 {
     u16::try_from(i32::from(t.hour()) * 60 + i32::from(t.minute())).unwrap_or(0)
 }
 
@@ -607,9 +607,9 @@ mod tests {
     #[test]
     fn minutes_of_day_counts_from_midnight() {
         let t = Time::new(7, 30, 15, 0).expect("valid");
-        assert_eq!(minutes_of_day(&t), 7 * 60 + 30);
+        assert_eq!(minutes_of_day(t), 7 * 60 + 30);
         let mid = Time::midnight();
-        assert_eq!(minutes_of_day(&mid), 0);
+        assert_eq!(minutes_of_day(mid), 0);
     }
 
     // ── Stamp persistence ────────────────────────────────────────────────────

@@ -19,7 +19,10 @@
 //! and stays networkd's through a restart within the grace period (N10).
 //! Since #1713's review, a `NetworkManager` that leaves between answering
 //! `GetDevices` and the read of its device is not taken for one with no
-//! links (N11 gives its name up, N12 drops off with the read in flight).
+//! links (N11 gives its name up, N12 drops off with the read in flight),
+//! and a networkd that stops between the start-up probe and the seed is
+//! replaced by `NetworkManager` rather than seeded for the rest of the
+//! session (N13).
 //!
 //! Each test re-execs this test binary with `DBUS_SYSTEM_BUS_ADDRESS` set to
 //! a fresh broker, for the reason and in the shape `bluetooth::devices`'
@@ -1841,5 +1844,77 @@ async fn n12_a_networkmanager_that_drops_off_mid_read_is_not_its_answer() {
         return run_in_child(TEST).await;
     };
     a_networkmanager_leaving_mid_read(&address, Leave::Disconnect, 2).await;
+    println!("{CHILD_OK} {}", test_name(TEST));
+}
+
+// ── #1713 review: a networkd that stops before the seed ────────────────────
+
+/// The start-up probe finds networkd managing its links, with
+/// `NetworkManager` running too, and networkd gives its name up as the seed
+/// reads it (its second `ListLinks`, the probe's being the first), so the
+/// seed's read fails and `seed_links` retries it, without end
+/// (`STARTUP_REFRESH_RETRY`). The seed runs beside the watch for networkd
+/// stopping (#1713 review, LOW-2), which sees networkd gone and moves the
+/// list to `NetworkManager` after the grace period, dropping the seed with
+/// it: its retries stop. Until #1688 the seed ran before anything watched,
+/// and retried for the rest of the session.
+///
+/// **Falsification:** await the seed before `until_networkd_stops` (outside
+/// the race) and the list never moves to `NetworkManager`.
+#[tokio::test(flavor = "multi_thread")]
+async fn n13_a_networkd_that_stops_before_the_seed_falls_back() {
+    const TEST: &str = "n13_a_networkd_that_stops_before_the_seed_falls_back";
+    let Some(address) = in_child(TEST) else {
+        return run_in_child(TEST).await;
+    };
+    let seen = monitor(&address).await;
+    let (_nm, _) = fake_networkmanager(&address).await;
+    let _networkd = scripted_networkd(
+        &address,
+        TWO_LINKS,
+        Some(("ListLinks", 2, Leave::Release)),
+    )
+    .await;
+    let service = spawn_service();
+    let published = record(&service);
+    let started = tokio::time::Instant::now();
+
+    wait_published(&service, LinkSource::NetworkManager, &["nm0"]).await;
+    assert!(
+        started.elapsed() >= NETWORKD_STOP_GRACE,
+        "the list moved {:?} after the seed started, inside the grace period",
+        started.elapsed()
+    );
+    assert!(
+        count(&seen, LIST_LINKS) >= 3,
+        "the seed was not retried, so it never failed and this test shows nothing: {:?}",
+        seen.lock().expect("seen")
+    );
+    let to_networkmanager = published.lock().expect("published").clone();
+    assert!(
+        to_networkmanager
+            .iter()
+            .all(|(_, source)| *source != LinkSource::Networkd),
+        "a seed was published, so networkd was not gone by then: {to_networkmanager:?}"
+    );
+
+    // The seed went with the switch: no `ListLinks` of its own follows. The
+    // takeover watch's first read is the one `ListLinks` after the switch,
+    // and it is in by the time a second has passed.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let after_switch = count(&seen, LIST_LINKS);
+    // Longer than the seed's longest retry interval (8 s).
+    tokio::time::sleep(Duration::from_secs(9)).await;
+    assert_eq!(
+        count(&seen, LIST_LINKS),
+        after_switch,
+        "networkd was read again after the switch: the seed is still retrying"
+    );
+    assert_eq!(
+        (link_names(&service.links), service.source.get()),
+        (vec!["nm0".to_owned()], LinkSource::NetworkManager)
+    );
+    assert_eq!(activations(), 0, "networkd was started on the way");
+    service.task.abort();
     println!("{CHILD_OK} {}", test_name(TEST));
 }

@@ -360,12 +360,10 @@ fn install_subscriptions() {
     // (`default_volume`), so a hot-plugged default seeds on its real volume.
     {
         let mut gate = VolumeGate::default();
-        let volume = pipewire::sinks().map(|sinks| default_volume(&sinks));
-
-        glib::MainContext::default().spawn_local(volume.for_each(
-            move |reading: Option<(u32, Volume)>| {
-                if let Some(v) = gate.admit(reading) {
-                    route_show(&render_volume(v));
+        glib::MainContext::default().spawn_local(pipewire::sinks().for_each(
+            move |sinks: Vec<Sink>| {
+                if let Some(state) = volume_osd_step(&mut gate, &sinks) {
+                    route_show(&state);
                 }
                 std::future::ready(())
             },
@@ -385,12 +383,10 @@ fn install_subscriptions() {
     // mic seeds on its first real level, not on its 0 % placeholder (#1700).
     {
         let mut gate = VolumeGate::default();
-        let mic = pipewire::sources().map(|sources| default_source_volume(&sources));
-
-        glib::MainContext::default().spawn_local(mic.for_each(
-            move |reading: Option<(u32, Volume)>| {
-                if let Some(v) = gate.admit(reading) {
-                    route_show(&render_mic(v));
+        glib::MainContext::default().spawn_local(pipewire::sources().for_each(
+            move |sources: Vec<Source>| {
+                if let Some(state) = mic_osd_step(&mut gate, &sources) {
+                    route_show(&state);
                 }
                 std::future::ready(())
             },
@@ -729,6 +725,19 @@ fn default_source_volume(sources: &[Source]) -> Option<(u32, Volume)> {
                 },
             )
         })
+}
+
+/// One emission of the volume subscription: the default sink's reading
+/// through `gate`, rendered as the volume OSD when the gate admits it. Pure,
+/// so the tests drive the very step the subscription takes.
+fn volume_osd_step(gate: &mut VolumeGate, sinks: &[Sink]) -> Option<State> {
+    gate.admit(default_volume(sinks)).map(render_volume)
+}
+
+/// One emission of the microphone subscription: the volume step's twin on
+/// the source list, rendered as the microphone OSD.
+fn mic_osd_step(gate: &mut VolumeGate, sources: &[Source]) -> Option<State> {
+    gate.admit(default_source_volume(sources)).map(render_mic)
 }
 
 fn render_volume(v: Volume) -> State {
@@ -1288,11 +1297,7 @@ mod tests {
                 at(42, "usb", 0.65, true, true),
             ],
         ];
-        let mut gate = VolumeGate::default();
-        let shown: Vec<Option<Volume>> = steps
-            .iter()
-            .map(|sinks| gate.admit(default_volume(sinks)))
-            .collect();
+        let shown = volume_osd(&steps);
         assert_eq!(
             shown,
             vec![None, None, None, None, Some(vol(0.65, false))],
@@ -1323,8 +1328,92 @@ mod tests {
         let mut gate = VolumeGate::default();
         steps
             .iter()
-            .map(|sources| gate.admit(default_source_volume(sources)))
+            .map(|sources| {
+                mic_osd_step(&mut gate, sources).map(|state| {
+                    assert!(matches!(state.kind, Kind::Mic), "a mic OSD, not another");
+                    assert_eq!(state.label, "Microphone");
+                    Volume {
+                        linear: state.fraction,
+                        muted: state.muted,
+                    }
+                })
+            })
             .collect()
+    }
+
+    /// The same for the volume subscription's step.
+    fn volume_osd(steps: &[Vec<Sink>]) -> Vec<Option<Volume>> {
+        let mut gate = VolumeGate::default();
+        steps
+            .iter()
+            .map(|sinks| {
+                volume_osd_step(&mut gate, sinks).map(|state| {
+                    assert!(
+                        matches!(state.kind, Kind::Volume),
+                        "a volume OSD, not another"
+                    );
+                    assert_eq!(state.label, "Volume");
+                    Volume {
+                        linear: state.fraction,
+                        muted: state.muted,
+                    }
+                })
+            })
+            .collect()
+    }
+
+    /// The mic subscription's step, end to end: a change on the same default
+    /// shows, labelled as the microphone; an empty list clears the gate, so
+    /// the same id coming back unreported and then known at another level is
+    /// a re-seed, silent, not a key press. Pins the call site: the render
+    /// function and the `None` path into the gate.
+    ///
+    /// **Falsification:** `render_volume` for `render_mic` in `mic_osd_step`
+    /// reds on the label; never passing `None` to the gate reds the last
+    /// step.
+    #[test]
+    fn the_mic_step_shows_a_change_and_a_recycled_id_seeds_silently() {
+        let mut gate = VolumeGate::default();
+        let at = |volume, known| vec![mic(51, "bt", volume, true, known)];
+        assert!(mic_osd_step(&mut gate, &at(0.5, true)).is_none(), "seeds");
+        let shown = mic_osd_step(&mut gate, &at(0.6, true)).expect("a change shows");
+        assert!(matches!(shown.kind, Kind::Mic));
+        assert_eq!(shown.label, "Microphone");
+        assert!(mic_osd_step(&mut gate, &[]).is_none(), "gone");
+        assert!(
+            mic_osd_step(&mut gate, &at(0.0, false)).is_none(),
+            "back, unreported"
+        );
+        assert!(
+            mic_osd_step(&mut gate, &at(0.3, true)).is_none(),
+            "a reconnect under the recycled id is no key press"
+        );
+    }
+
+    /// The volume step's twin of the test above, on a sink list.
+    ///
+    /// **Falsification:** `render_mic` for `render_volume` in
+    /// `volume_osd_step`, or never passing `None` to the gate.
+    #[test]
+    fn the_volume_step_shows_a_change_and_a_recycled_id_seeds_silently() {
+        let mut gate = VolumeGate::default();
+        let at = |volume, known| {
+            vec![Sink {
+                id: 41,
+                volume_known: known,
+                ..sink("bt", volume, false, true)
+            }]
+        };
+        assert!(volume_osd_step(&mut gate, &at(0.5, true)).is_none());
+        let shown = volume_osd_step(&mut gate, &at(0.6, true)).expect("a change shows");
+        assert!(matches!(shown.kind, Kind::Volume));
+        assert_eq!(shown.label, "Volume");
+        assert!(volume_osd_step(&mut gate, &[]).is_none());
+        assert!(volume_osd_step(&mut gate, &at(0.0, false)).is_none());
+        assert!(
+            volume_osd_step(&mut gate, &at(0.3, true)).is_none(),
+            "a reconnect under the recycled id is no key press"
+        );
     }
 
     /// The reading the mic OSD takes is the default source's own: its id,

@@ -1440,7 +1440,6 @@ mod tests {
         Some(parse_one(&vtodo_with(line), "l", "L", &cet).expect("a live task"))
     }
 
-
     /// The eight "today"s [`DUE_LABELS`] are read on: on, before, after, a
     /// few days on, far on, far before, and the EU fall-back day and the day
     /// after it.
@@ -1458,98 +1457,98 @@ mod tests {
     /// Each [`DUE_SHAPES`] task's label on each of [`LABEL_TODAYS`], as the
     /// chrono version wrote it on `main` before #1696.
     const DUE_LABELS: [(&str, [&str; 8]); 8] = [
-            (
-                DUE_SHAPES[0],
-                [
-                    "Today",
-                    "Tomorrow",
-                    "Overdue \u{b7} Yesterday",
-                    "Overdue \u{b7} 3 days ago",
-                    "Overdue \u{b7} Wed 22 Jul",
-                    "Wed 22 Jul",
-                    "Overdue \u{b7} Wed 22 Jul",
-                    "Overdue \u{b7} Wed 22 Jul",
-                ],
-            ),
-            (
-                DUE_SHAPES[1],
-                [
-                    "Today, 09:00",
-                    "Tomorrow, 09:00",
-                    "Overdue \u{b7} Yesterday",
-                    "Overdue \u{b7} 3 days ago",
-                    "Overdue \u{b7} Wed 22 Jul",
-                    "Wed 22 Jul, 09:00",
-                    "Overdue \u{b7} Wed 22 Jul",
-                    "Overdue \u{b7} Wed 22 Jul",
-                ],
-            ),
-            (
-                DUE_SHAPES[2],
-                [
-                    "Today, 11:00",
-                    "Tomorrow, 11:00",
-                    "Overdue \u{b7} Yesterday",
-                    "Overdue \u{b7} 3 days ago",
-                    "Overdue \u{b7} Wed 22 Jul",
-                    "Wed 22 Jul, 11:00",
-                    "Overdue \u{b7} Wed 22 Jul",
-                    "Overdue \u{b7} Wed 22 Jul",
-                ],
-            ),
-            (
-                DUE_SHAPES[3],
-                [
-                    "Today, 15:00",
-                    "Tomorrow, 15:00",
-                    "Overdue \u{b7} Yesterday",
-                    "Overdue \u{b7} 3 days ago",
-                    "Overdue \u{b7} Wed 22 Jul",
-                    "Wed 22 Jul, 15:00",
-                    "Overdue \u{b7} Wed 22 Jul",
-                    "Overdue \u{b7} Wed 22 Jul",
-                ],
-            ),
-            (
-                DUE_SHAPES[4],
-                [
-                    "Sun 25 Oct, 02:30",
-                    "Sun 25 Oct, 02:30",
-                    "Sun 25 Oct, 02:30",
-                    "Sun 25 Oct, 02:30",
-                    "Sun 25 Oct, 02:30",
-                    "Sun 25 Oct, 02:30",
-                    "Today, 02:30",
-                    "Overdue \u{b7} Yesterday",
-                ],
-            ),
-            (
-                DUE_SHAPES[5],
-                [
-                    "Sun 25 Oct",
-                    "Sun 25 Oct",
-                    "Sun 25 Oct",
-                    "Sun 25 Oct",
-                    "Sun 25 Oct",
-                    "Sun 25 Oct",
-                    "Today",
-                    "Overdue \u{b7} Yesterday",
-                ],
-            ),
-            (
-                DUE_SHAPES[6],
-                [
-                    "Sun 25 Oct, 02:30",
-                    "Sun 25 Oct, 02:30",
-                    "Sun 25 Oct, 02:30",
-                    "Sun 25 Oct, 02:30",
-                    "Sun 25 Oct, 02:30",
-                    "Sun 25 Oct, 02:30",
-                    "Today, 02:30",
-                    "Overdue \u{b7} Yesterday",
-                ],
-            ),
-            (DUE_SHAPES[7], ["Overdue \u{b7} Sun 29 Mar"; 8]),
+        (
+            DUE_SHAPES[0],
+            [
+                "Today",
+                "Tomorrow",
+                "Overdue \u{b7} Yesterday",
+                "Overdue \u{b7} 3 days ago",
+                "Overdue \u{b7} Wed 22 Jul",
+                "Wed 22 Jul",
+                "Overdue \u{b7} Wed 22 Jul",
+                "Overdue \u{b7} Wed 22 Jul",
+            ],
+        ),
+        (
+            DUE_SHAPES[1],
+            [
+                "Today, 09:00",
+                "Tomorrow, 09:00",
+                "Overdue \u{b7} Yesterday",
+                "Overdue \u{b7} 3 days ago",
+                "Overdue \u{b7} Wed 22 Jul",
+                "Wed 22 Jul, 09:00",
+                "Overdue \u{b7} Wed 22 Jul",
+                "Overdue \u{b7} Wed 22 Jul",
+            ],
+        ),
+        (
+            DUE_SHAPES[2],
+            [
+                "Today, 11:00",
+                "Tomorrow, 11:00",
+                "Overdue \u{b7} Yesterday",
+                "Overdue \u{b7} 3 days ago",
+                "Overdue \u{b7} Wed 22 Jul",
+                "Wed 22 Jul, 11:00",
+                "Overdue \u{b7} Wed 22 Jul",
+                "Overdue \u{b7} Wed 22 Jul",
+            ],
+        ),
+        (
+            DUE_SHAPES[3],
+            [
+                "Today, 15:00",
+                "Tomorrow, 15:00",
+                "Overdue \u{b7} Yesterday",
+                "Overdue \u{b7} 3 days ago",
+                "Overdue \u{b7} Wed 22 Jul",
+                "Wed 22 Jul, 15:00",
+                "Overdue \u{b7} Wed 22 Jul",
+                "Overdue \u{b7} Wed 22 Jul",
+            ],
+        ),
+        (
+            DUE_SHAPES[4],
+            [
+                "Sun 25 Oct, 02:30",
+                "Sun 25 Oct, 02:30",
+                "Sun 25 Oct, 02:30",
+                "Sun 25 Oct, 02:30",
+                "Sun 25 Oct, 02:30",
+                "Sun 25 Oct, 02:30",
+                "Today, 02:30",
+                "Overdue \u{b7} Yesterday",
+            ],
+        ),
+        (
+            DUE_SHAPES[5],
+            [
+                "Sun 25 Oct",
+                "Sun 25 Oct",
+                "Sun 25 Oct",
+                "Sun 25 Oct",
+                "Sun 25 Oct",
+                "Sun 25 Oct",
+                "Today",
+                "Overdue \u{b7} Yesterday",
+            ],
+        ),
+        (
+            DUE_SHAPES[6],
+            [
+                "Sun 25 Oct, 02:30",
+                "Sun 25 Oct, 02:30",
+                "Sun 25 Oct, 02:30",
+                "Sun 25 Oct, 02:30",
+                "Sun 25 Oct, 02:30",
+                "Sun 25 Oct, 02:30",
+                "Today, 02:30",
+                "Overdue \u{b7} Yesterday",
+            ],
+        ),
+        (DUE_SHAPES[7], ["Overdue \u{b7} Sun 29 Mar"; 8]),
     ];
 
     /// **The byte-identity pin for the due labels (#1696).** Every
@@ -1615,9 +1614,17 @@ mod tests {
                 })
                 .expect("a VTODO");
             edit_todo(&mut edited, "Task", Some(&due));
-            assert_eq!(line_of(&edited, "DUE").as_deref(), Some(want), "{line}, edited");
+            assert_eq!(
+                line_of(&edited, "DUE").as_deref(),
+                Some(want),
+                "{line}, edited"
+            );
             let created = new_todo("u", "s", Some(&due), jiff::Timestamp::UNIX_EPOCH);
-            assert_eq!(line_of(&created, "DUE").as_deref(), Some(want), "{line}, created");
+            assert_eq!(
+                line_of(&created, "DUE").as_deref(),
+                Some(want),
+                "{line}, created"
+            );
             edit_todo(&mut edited, "Task", None);
             assert_eq!(line_of(&edited, "DUE"), None, "{line}: no date removes it");
         }
@@ -1629,7 +1636,10 @@ mod tests {
             line_of(&todo, "COMPLETED").as_deref(),
             Some("COMPLETED:20261216T213000Z")
         );
-        assert_eq!(line_of(&todo, "STATUS").as_deref(), Some("STATUS:COMPLETED"));
+        assert_eq!(
+            line_of(&todo, "STATUS").as_deref(),
+            Some("STATUS:COMPLETED")
+        );
         assert_eq!(
             line_of(&todo, "PERCENT-COMPLETE").as_deref(),
             Some("PERCENT-COMPLETE:100")
@@ -2003,7 +2013,11 @@ mod tests {
             assert_eq!(due.date(), shown.date(), "{kind} {at}: shows another day");
             assert_eq!(reads.date(), at.date(), "{kind} {at}: reads another day");
         } else {
-            assert_eq!(due.datetime(), shown, "{kind} {at}: shows another wall clock");
+            assert_eq!(
+                due.datetime(),
+                shown,
+                "{kind} {at}: shows another wall clock"
+            );
             assert_eq!(reads, at, "{kind} {at}: reads another wall clock");
         }
         println!("{LOCAL_CHILD_OK}");
@@ -2775,10 +2789,7 @@ mod tests {
                 },
                 "{at}"
             );
-            assert_eq!(
-                ical_utc(got),
-                Some(at),
-            );
+            assert_eq!(ical_utc(got), Some(at),);
         }
     }
 }

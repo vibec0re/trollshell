@@ -4468,7 +4468,10 @@ mod tests {
         }
         let utc = jiff::tz::TimeZone::UTC;
         for (wall, want) in [
-            (jiff::civil::date(1969, 12, 31).at(23, 59, 59, 500_000_000), -1),
+            (
+                jiff::civil::date(1969, 12, 31).at(23, 59, 59, 500_000_000),
+                -1,
+            ),
             (jiff::civil::date(1970, 1, 1).at(0, 0, 0, 999_999_999), 0),
             (jiff::civil::date(2026, 7, 22).at(9, 0, 0, 1), 1_784_710_800),
         ] {

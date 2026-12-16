@@ -14,12 +14,12 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use jiff::civil::{Date, Weekday};
 use hytte::adw::{self, prelude::*};
 use hytte::gtk::{self, glib};
 use hytte::prelude::*;
 use hytte::services::calendar::local_midnight;
 use hytte::services::tasks::{self, Task, TaskList};
+use jiff::civil::{Date, Weekday};
 
 use super::calendar::zoned_now;
 

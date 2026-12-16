@@ -103,7 +103,10 @@ mod tests {
         assert_eq!(short_date(date(2026, 3, 20), today), "Fri 20 Mar");
         // The day after tomorrow, and a single-digit day across a year end.
         assert_eq!(short_date(date(2026, 4, 3), today), "Fri 3 Apr");
-        assert_eq!(short_date(date(2027, 1, 4), date(2026, 12, 31)), "Mon 4 Jan");
+        assert_eq!(
+            short_date(date(2027, 1, 4), date(2026, 12, 31)),
+            "Mon 4 Jan"
+        );
         assert_eq!(short_date(date(2027, 1, 1), date(2026, 12, 31)), "Tomorrow");
     }
 

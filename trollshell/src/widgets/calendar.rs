@@ -15,13 +15,13 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
-use jiff::ToSpan as _;
-use jiff::civil::Date;
 use hytte::adw::{self, prelude::*};
 use hytte::futures_signals::signal::Signal;
 use hytte::gtk::{self, gio, glib};
 use hytte::prelude::*;
 use hytte::services::calendar::{self, CalendarEvent};
+use jiff::ToSpan as _;
+use jiff::civil::Date;
 
 /// Stable palette of dot colors. Each calendar source name hashes into one
 /// of these indices via [`color_class_for_calendar`]; the CSS rules for
@@ -1524,9 +1524,10 @@ mod tests {
         for minute in 0..24 * 60 {
             let (h, m) = (minute / 60, minute % 60);
             // 3 hours ahead of UTC: the subtitle reads the event's zone.
-            let at = jiff::Timestamp::from_second(1_784_678_400 + i64::from(minute) * 60 - 3 * 3600)
-                .unwrap()
-                .to_zoned_datetime(plus_3.clone());
+            let at =
+                jiff::Timestamp::from_second(1_784_678_400 + i64::from(minute) * 60 - 3 * 3600)
+                    .unwrap()
+                    .to_zoned_datetime(plus_3.clone());
             let event = CalendarEvent {
                 start: at.clone(),
                 end: at,
@@ -1916,7 +1917,10 @@ mod tests {
         let evs = [in_progress, over];
 
         let plan = upcoming_plan(&evs, None, &now);
-        assert_eq!((plan.today, plan.anchor), (date(2026, 7, 23), date(2026, 7, 23)));
+        assert_eq!(
+            (plan.today, plan.anchor),
+            (date(2026, 7, 23), date(2026, 7, 23))
+        );
         let shown: Vec<(Date, Vec<&str>)> = plan
             .by_day
             .iter()
@@ -1926,7 +1930,10 @@ mod tests {
 
         // A day the user picked is the anchor; today stays the clock's.
         let plan = upcoming_plan(&evs, Some(date(2026, 7, 22)), &now);
-        assert_eq!((plan.today, plan.anchor), (date(2026, 7, 23), date(2026, 7, 22)));
+        assert_eq!(
+            (plan.today, plan.anchor),
+            (date(2026, 7, 23), date(2026, 7, 22))
+        );
         assert_eq!(
             plan.by_day.keys().copied().collect::<Vec<_>>(),
             [date(2026, 7, 22)],
@@ -1985,7 +1992,11 @@ mod tests {
             offset(3_600),
             "fixture: jiff still holds the zone the last read took"
         );
-        assert_eq!(zoned_now().offset(), offset(-5 * 3_600), "the next read, in -05:00");
+        assert_eq!(
+            zoned_now().offset(),
+            offset(-5 * 3_600),
+            "the next read, in -05:00"
+        );
         println!("{CLOCK_CHILD_OK}");
     }
 
@@ -2459,8 +2470,7 @@ mod lifetime_tests {
         let weak_group = group.downgrade();
         column.append(&group);
 
-        let rows_track: Rc<RefCell<Vec<(Date, gtk::Widget)>>> =
-            Rc::new(RefCell::new(Vec::new()));
+        let rows_track: Rc<RefCell<Vec<(Date, gtk::Widget)>>> = Rc::new(RefCell::new(Vec::new()));
         let placeholder_track: Rc<RefCell<Option<adw::ActionRow>>> = Rc::new(RefCell::new(None));
 
         wire_day_clicks(&state, &group, &rows_track, &placeholder_track);

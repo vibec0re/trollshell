@@ -449,12 +449,7 @@ struct PassSource {
 fn scan_pass(
     viewed: Option<(i32, u32)>,
     sources: &[PassSource],
-    mut instances: impl FnMut(
-        &str,
-        i64,
-        i64,
-        &jiff::tz::TimeZone,
-    ) -> anyhow::Result<Vec<EventInstance>>,
+    mut instances: impl FnMut(&str, i64, i64, &jiff::tz::TimeZone) -> anyhow::Result<Vec<EventInstance>>,
 ) -> (Vec<CalendarEvent>, usize) {
     let (zone, scan_start, scan_end) = begin_pass(viewed);
     let start_unix = scan_start.as_second();
@@ -1239,7 +1234,12 @@ mod tests {
         );
         let got: Vec<(i64, i64)> = events
             .iter()
-            .map(|e| (e.start.timestamp().as_second(), e.end.timestamp().as_second()))
+            .map(|e| {
+                (
+                    e.start.timestamp().as_second(),
+                    e.end.timestamp().as_second(),
+                )
+            })
             .collect();
         assert_eq!(
             got,
@@ -1251,7 +1251,10 @@ mod tests {
         for e in &events {
             assert_eq!(
                 (e.start.offset(), e.end.offset()),
-                (handed.to_offset(Timestamp::UNIX_EPOCH), handed.to_offset(Timestamp::UNIX_EPOCH)),
+                (
+                    handed.to_offset(Timestamp::UNIX_EPOCH),
+                    handed.to_offset(Timestamp::UNIX_EPOCH)
+                ),
                 "an event shows in the zone it was read in"
             );
             assert_eq!(e.start.time(), Time::midnight());
@@ -1425,7 +1428,11 @@ mod tests {
     fn an_all_day_event_on_either_of_the_last_two_days_is_dropped() {
         // Midnight UTC of a December 9999 day, counted without a `Timestamp`,
         // which cannot hold the last one.
-        let midnight = |day: i8| date(9999, 12, day).duration_since(date(1970, 1, 1)).as_secs();
+        let midnight = |day: i8| {
+            date(9999, 12, day)
+                .duration_since(date(1970, 1, 1))
+                .as_secs()
+        };
         let all_day = |day: i8| EventInstance {
             ical: format!("BEGIN:VEVENT\r\nUID:end-{day}\r\nSUMMARY:End\r\nEND:VEVENT\r\n").into(),
             start_unix: midnight(day),
@@ -1499,7 +1506,8 @@ mod tests {
 
     /// `date` plus `days` calendar days.
     fn days_after(date: Date, days: i64) -> Date {
-        date.checked_add(SignedDuration::from_hours(24 * days)).unwrap()
+        date.checked_add(SignedDuration::from_hours(24 * days))
+            .unwrap()
     }
 
     /// The 2026 EU transitions, plus an ordinary day for contrast. On the
@@ -1716,8 +1724,9 @@ mod tests {
                 all_day: true,
             };
             let before = plus(local_at(day, 0).timestamp(), -24);
-            let ev = instance_to_calendar_event(&instance, "c", None, before, 0, &TimeZone::system())
-                .expect("event kept");
+            let ev =
+                instance_to_calendar_event(&instance, "c", None, before, 0, &TimeZone::system())
+                    .expect("event kept");
             assert_eq!(ev.end.date(), day.tomorrow().unwrap());
         }
     }
@@ -2179,7 +2188,11 @@ pub(crate) mod local_midnight_tests {
         );
         let first = local_midnight(day, &start);
         assert_eq!(first.timestamp(), Timestamp::MIN);
-        assert_eq!(first.date(), day, "the first instant jiff has reads the day");
+        assert_eq!(
+            first.date(),
+            day,
+            "the first instant jiff has reads the day"
+        );
 
         let end = TimeZone::posix("<-10>10<-09>,J365/0,J1/0").unwrap();
         let day = ymd(9999, 12, 31);
@@ -2557,7 +2570,10 @@ mod local_midnight_local_tests {
         });
         let mut asked = Vec::new();
         let (events, failed) = scan_pass(Some((2000, 1)), &sources, |uid, _, _, handed| {
-            asked.push((uid.to_string(), handed.to_offset(jiff::Timestamp::UNIX_EPOCH)));
+            asked.push((
+                uid.to_string(),
+                handed.to_offset(jiff::Timestamp::UNIX_EPOCH),
+            ));
             if uid == "first" {
                 switch_zone(zone, -5 * 3_600);
                 jiff::tz::reset_system_time_zone_cache();

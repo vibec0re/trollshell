@@ -1612,6 +1612,102 @@ pub(crate) mod local_midnight_tests {
         }
     }
 
+    /// The definition again, on the day of every transition from 1900 to
+    /// 2100 in every zone of the host tzdb, and the days either side of it
+    /// (read on both the old and the new offset): every midnight gap and fold
+    /// the tzdb has, including the historical ones no other test here names.
+    /// Skipped where there is no zoneinfo, or failed under
+    /// `TROLLSHELL_REQUIRE_TZDATA=1`.
+    #[test]
+    fn every_day_around_every_transition_in_the_tzdb_starts_at_its_first_instant() {
+        use std::collections::BTreeSet;
+        use std::sync::Mutex;
+
+        if tzdb_zone_or_skip("Europe/Berlin").is_none() {
+            return;
+        }
+        let zones: Vec<(String, TimeZone)> = jiff::tz::db()
+            .available()
+            .filter_map(|name| {
+                let tz = TimeZone::get(name.as_str()).ok()?;
+                Some((name.as_str().to_string(), tz))
+            })
+            .collect();
+        let count = zones.len();
+        let (from, to) = (utc(1900, 1, 1, 0), utc(2100, 1, 1, 0));
+        let work = Mutex::new(zones);
+        let tally = Mutex::new((0_usize, 0_usize, 0_usize, Vec::<String>::new()));
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(16));
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(|| {
+                    loop {
+                        let next = work.lock().unwrap().pop();
+                        let Some((name, tz)) = next else {
+                            return;
+                        };
+                        let mut days = BTreeSet::new();
+                        for transition in tz.following(from) {
+                            let at = transition.timestamp();
+                            if at >= to {
+                                break;
+                            }
+                            let before = at.checked_sub(SignedDuration::from_secs(1)).unwrap();
+                            for side in [before, at] {
+                                let day = side.to_zoned_datetime(tz.clone()).date();
+                                days.extend([day.yesterday().ok(), Some(day), day.tomorrow().ok()]);
+                            }
+                        }
+                        let (mut checked, mut gaps, mut folds, mut bad) = (0, 0, 0, Vec::new());
+                        for day in days.into_iter().flatten() {
+                            let midnight = day.to_datetime(jiff::civil::Time::midnight());
+                            match tz.to_ambiguous_timestamp(midnight).offset() {
+                                AmbiguousOffset::Gap { .. } => gaps += 1,
+                                AmbiguousOffset::Fold { .. } => folds += 1,
+                                AmbiguousOffset::Unambiguous { .. } => {}
+                            }
+                            let start = local_midnight(day, &tz);
+                            let one_before = start
+                                .timestamp()
+                                .checked_sub(SignedDuration::from_secs(1))
+                                .unwrap()
+                                .to_zoned_datetime(tz.clone());
+                            checked += 1;
+                            if start.datetime() < midnight || one_before.datetime() >= midnight {
+                                bad.push(format!(
+                                    "{name} {day}: starts at {} (reads {}), a second before reads {}",
+                                    start.timestamp(),
+                                    start.datetime(),
+                                    one_before.datetime()
+                                ));
+                            }
+                        }
+                        let mut tally = tally.lock().unwrap();
+                        tally.0 += checked;
+                        tally.1 += gaps;
+                        tally.2 += folds;
+                        tally.3.extend(bad);
+                    }
+                });
+            }
+        });
+        let (checked, gaps, folds, bad) = tally.into_inner().unwrap();
+        eprintln!(
+            "{count} tzdb zones: {checked} days, {gaps} with 00:00 in a gap, {folds} with it in a fold"
+        );
+        assert!(
+            bad.is_empty(),
+            "{} days do not start at their first instant, e.g.:\n{}",
+            bad.len(),
+            bad.iter().take(20).cloned().collect::<Vec<_>>().join("\n")
+        );
+        assert!(count > 300, "the host tzdb lists only {count} zones");
+        assert!(
+            gaps > 100 && folds > 100,
+            "the sweep must reach midnight gaps and folds: {gaps} and {folds}"
+        );
+    }
+
     /// Never a panic, even where the day's start is past the end of jiff's
     /// range: there the answer is the nearest instant jiff has.
     #[test]

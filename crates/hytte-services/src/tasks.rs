@@ -1988,6 +1988,14 @@ mod tests {
     /// the host's zoneinfo. `None` where libical left the `TZID` unresolved
     /// (it then reads the time as floating, in the system zone), which is
     /// told apart by the answer the system zone gives a floating `wall`.
+    ///
+    /// That answer tells the two apart only where it differs from the zone's
+    /// own reading of `wall`. Where the two agree, the event's instant is the
+    /// zone's either way, so it is kept: Casablanca is +00 in December under
+    /// tzdata 2026f, and the build sandbox's system zone is UTC, so an event
+    /// libical resolved there reads exactly what a floating one would. This
+    /// used to ask whether the system zone was `zone` itself, which called
+    /// that row unresolved and failed the suite on a UTC host (#1703 review).
     fn event_instant(zone: &str, wall: NaiveDateTime) -> Option<jiff::Timestamp> {
         let ical = format!(
             "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//hytte-services-test//\r\n\
@@ -2004,9 +2012,10 @@ mod tests {
             .ok()?
             .first()?
             .start_unix;
-        let system = jiff::tz::TimeZone::system();
-        let floating = wall_clock_in(&system, civil_datetime(wall)?)?;
-        if start == floating.as_second() && system.iana_name() != Some(zone) {
+        let civil = civil_datetime(wall)?;
+        let floating = wall_clock_in(&jiff::tz::TimeZone::system(), civil)?;
+        let own = wall_clock_in(&jiff::tz::TimeZone::get(zone).ok()?, civil)?;
+        if start == floating.as_second() && floating != own {
             return None;
         }
         jiff::Timestamp::from_second(start).ok()
@@ -2023,6 +2032,62 @@ mod tests {
     /// read the old rules and still agree, which is the point.
     #[test]
     fn a_tzid_due_lands_where_an_event_with_that_tzid_does() {
+        assert_a_tzid_due_lands_where_its_event_does();
+    }
+
+    const EVENT_CHILD: &str = "HYTTE_1694_TZID_DUE_EVENT_CHILD";
+    const EVENT_CHILD_OK: &str = "hytte-1694-tzid-due-event-child-reached-the-end";
+
+    /// The same under system zones that read some rows' wall clocks at the
+    /// instant the row's own zone does, so libical's answer alone does not
+    /// say whether it resolved the `TZID` ([`event_instant`]): UTC, the build
+    /// sandbox's zone, where `Africa/Casablanca` and `Africa/El_Aaiun` are +00 in December
+    /// under tzdata 2026f (`UTC0` is a POSIX rule that needs no tzdb file,
+    /// `UTC` the tzdb's own); London, +00 in winter too; and Denver, −07 in
+    /// January like Vancouver's permanent −07. The test above used to fail
+    /// there under `TROLLSHELL_REQUIRE_TZDATA=1`, and without it to stop
+    /// before the Havana and Chisinau rows (#1703 review), while passing on a
+    /// Berlin dev machine. This re-execs the test binary with each `TZ`, as
+    /// the tests above do, so the parallel suite's `TZ` is never touched.
+    #[test]
+    fn a_tzid_due_lands_where_an_event_with_that_tzid_does_under_any_system_zone() {
+        if tzdb_zones_or_skip(["UTC", "Europe/London", "America/Denver"]).is_none() {
+            return;
+        }
+        for system in ["UTC0", "UTC", "Europe/London", "America/Denver"] {
+            let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args([
+                    "--exact",
+                    "--nocapture",
+                    "--test-threads=1",
+                    "tasks::tests::tzid_due_event_child",
+                ])
+                .env("TZ", system)
+                .env(EVENT_CHILD, "1")
+                .output()
+                .expect("re-exec the test binary");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains(EVENT_CHILD_OK),
+                "TZ={system}:\n--- stdout ---\n{stdout}\n--- stderr ---\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    /// The child half of the test above; a no-op outside its child.
+    #[test]
+    fn tzid_due_event_child() {
+        if std::env::var_os(EVENT_CHILD).is_none() {
+            return;
+        }
+        assert_a_tzid_due_lands_where_its_event_does();
+        println!("{EVENT_CHILD_OK}");
+    }
+
+    /// The body of the two tests above, under whatever system zone the
+    /// process has.
+    fn assert_a_tzid_due_lands_where_its_event_does() {
         let Some(viewer) = tzdb_zone_or_skip("Asia/Kolkata") else {
             return;
         };

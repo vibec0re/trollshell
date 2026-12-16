@@ -44,8 +44,8 @@ hytte-config = { path = "../hytte-config" }
 # Still here for `toml::from_str` in the endpoint-resolver tests' fixtures;
 # the `[[place]]` schema itself now comes from `hytte-config`.
 toml.workspace = true
-# RFC 3339 departure timestamps → unix seconds + `HH:MM`. `clock` for the
-# fetch-time `Utc::now()` that prunes already-departed rows.
+# RFC 3339 departure timestamps → unix seconds + `HH:MM`, and the fetch-time
+# `Timestamp::now()` that prunes already-departed rows.
 jiff.workspace = true
 
 [dev-dependencies]

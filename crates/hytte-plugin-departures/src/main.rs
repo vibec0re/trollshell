@@ -338,7 +338,12 @@ fn hhmm(iso: &str) -> String {
 /// host's `Clock` push before its first one has arrived.
 fn wall_clock() -> (i64, String) {
     let now = jiff::ZonedDateTime::now();
-    (now.timestamp().as_second(), rfc3339_autosi(&now))
+    wall_clock_of(&now)
+}
+
+/// [`wall_clock`]'s pure half: unix seconds floored, plus the fallback iso.
+fn wall_clock_of(now: &jiff::ZonedDateTime) -> (i64, String) {
+    (feed::floor_second(now.timestamp()), rfc3339_autosi(now))
 }
 
 /// `now` as RFC 3339 with a numeric offset, the fraction spelled the way the
@@ -1014,11 +1019,23 @@ mod tests {
             "2030-01-01T16:42:00.123450+01:00"
         );
         assert_eq!(
+            rfc3339_autosi(&at(123_456_000)),
+            "2030-01-01T16:42:00.123456+01:00"
+        );
+        assert_eq!(
             rfc3339_autosi(&at(1)),
             "2030-01-01T16:42:00.000000001+01:00"
         );
         // `hhmm` reads the wall clock back out of exactly this string.
         assert_eq!(hhmm(&rfc3339_autosi(&at(500_000_000))), "16:42");
+    }
+
+    #[test]
+    fn the_wall_clock_floors_a_pre_1970_fraction() {
+        let t = jiff::Timestamp::new(-1, 500_000_000).expect("in range"); // 1969-12-31T23:59:59.5Z
+        let (unix, iso) = wall_clock_of(&t.to_zoned_datetime(jiff::tz::TimeZone::UTC));
+        assert_eq!(unix, -1);
+        assert_eq!(iso, "1969-12-31T23:59:59.500+00:00");
     }
 
     // ── relative_label / lead_label (leave-by) — ported edge cases ────────────

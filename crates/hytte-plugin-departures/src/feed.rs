@@ -167,6 +167,12 @@ struct ApiLine {
     product: String,
 }
 
+/// Whole unix seconds, floored (chrono's `timestamp()`): a fraction before
+/// 1970 must not round toward 0.
+pub(crate) fn floor_second(t: jiff::Timestamp) -> i64 {
+    t.as_second() - i64::from(t.subsec_nanosecond() < 0)
+}
+
 /// Convert one wire row into a [`Row`], dropping rows we can't render: non-
 /// suburban products, rows already departed (> 60 s past, grace for skew), and
 /// rows whose timestamps fail to parse. Ports the native `into_departure`;
@@ -182,12 +188,13 @@ fn into_row(row: ApiDeparture, now_unix: i64) -> Option<Row> {
     }
 
     let planned_raw = row.planned_when.as_deref()?;
-    // Require a parseable plannedWhen, same as the native filter.
+    // Require a parseable plannedWhen (the native filter did the same until
+    // P3d/e, #1697, moves it onto jiff too, so the two agree again then).
     if planned_raw.parse::<jiff::Timestamp>().is_err() {
         return None;
     }
     let actual_raw = row.when.as_deref().unwrap_or(planned_raw);
-    let actual_unix = actual_raw.parse::<jiff::Timestamp>().ok()?.as_second();
+    let actual_unix = floor_second(actual_raw.parse::<jiff::Timestamp>().ok()?);
     // The departure's *own* offset, as written: the wall clock the feed
     // printed, not the machine's. (A bare `Timestamp` would lose it.)
     let hhmm = jiff::fmt::temporal::Pieces::parse(actual_raw)
@@ -606,6 +613,15 @@ mod tests {
         for r in [&utc, &berlin, &east, &west] {
             assert_eq!(r.actual_unix, 1_893_512_520);
         }
+    }
+
+    #[test]
+    fn a_pre_1970_fraction_floors_to_the_whole_second_below() {
+        let mut wire = nth_wire_row(0);
+        wire.planned_when = Some("1969-12-31T23:59:59.5Z".to_owned());
+        wire.when = None;
+        let r = into_row(wire, 0).expect("kept");
+        assert_eq!((r.actual_unix, r.hhmm.as_str()), (-1, "23:59"));
     }
 
     #[test]

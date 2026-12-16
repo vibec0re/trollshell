@@ -1666,6 +1666,8 @@ mod clock_state_tests {
     fn iso_and_unix_match_chrono_byte_for_byte() {
         let mut offsets: Vec<i32> = (-48..=56).map(|q| q * 15 * 60).collect();
         offsets.extend([-2670, -2669, -31, -30, -29, 29, 30, 31, 19_829]);
+        // Up to the 24:00 a rounded offset must never reach (chrono clamps).
+        offsets.extend([-86_399, -86_370, 86_370, 86_399]);
         let fractions = [
             0,
             1,

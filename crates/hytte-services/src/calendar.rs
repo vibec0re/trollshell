@@ -682,9 +682,15 @@ fn instance_to_calendar_event(
 ///   Beirut in October), 00:00 happens once, and the day starts there, not at
 ///   the transition, which reads 23:00 the day before (#1577).
 ///
-/// Total: it never panics, for any date and zone. jiff answers an error only
-/// where the day's start is not an instant it can represent, at the far ends
-/// of its range, and there this answers the nearest one it can.
+/// Total: it never panics, for any date and zone. Where the day's start is
+/// not an instant jiff can represent, at the far ends of its range, this
+/// answers the nearest one it can. jiff has one other error here, which is
+/// not a range error and which a well-formed zone never gives: its search for
+/// the transition a skipped midnight falls in can come back empty
+/// (`StartOfDayInGap`). Saturating that would start a 2026 day in 9999, so
+/// midnight's `compatible` reading comes first there (the offset before the
+/// gap, an instant on that day), and only a reading that is itself out of
+/// range saturates.
 ///
 /// The sites it replaced each lost a day on one of these (#1554): `.single()`
 /// is `None` on a fold, which dropped a task's due date or an all-day event;
@@ -696,14 +702,30 @@ fn instance_to_calendar_event(
 /// jiff's `start_of_day` reads the zone's own transitions instead.
 #[must_use]
 pub fn local_midnight(date: jiff::civil::Date, tz: &jiff::tz::TimeZone) -> jiff::ZonedDateTime {
-    date.to_zoned_datetime(tz.clone()).unwrap_or_else(|_| {
-        let nearest = if date.year() < 0 {
-            jiff::Timestamp::MIN
-        } else {
-            jiff::Timestamp::MAX
-        };
-        nearest.to_zoned_datetime(tz.clone())
-    })
+    date.to_zoned_datetime(tz.clone())
+        // jiff's `start_of_day` fails on range at the ends of the calendar, and
+        // with `StartOfDayInGap` where its walk back from a skipped midnight
+        // finds no transition into the post-gap offset. A well-formed zone
+        // never gives the second (the #1703 review saw none in about 2.9
+        // million tzdb days, and the tzdb midnight sweep below would fail on
+        // one), and no test here can build a zone that does, so this arm is
+        // argued rather than pinned (#1703 review): in a gap, the `compatible`
+        // reading is midnight read with the offset before the gap, a later
+        // time on that day (the next day's start for a whole skipped day);
+        // and where `start_of_day` failed on range, it is the same instant or
+        // past the same end, so it fails too and the day saturates as before.
+        .or_else(|_| {
+            tz.to_ambiguous_zoned_datetime(date.to_datetime(jiff::civil::Time::midnight()))
+                .compatible()
+        })
+        .unwrap_or_else(|_| {
+            let nearest = if date.year() < 0 {
+                jiff::Timestamp::MIN
+            } else {
+                jiff::Timestamp::MAX
+            };
+            nearest.to_zoned_datetime(tz.clone())
+        })
 }
 
 /// The first instant of the calendar day after `start`'s, by

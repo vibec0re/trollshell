@@ -2931,12 +2931,10 @@ impl DropBudgets {
             .get_mut(plugin_id)
             .map_or(0, |audit| std::mem::take(&mut audit.suppressed));
         if owed == 0 {
-            return self
-                .flush_global(now)
-                .map(|suppressed| DropLine::Count {
-                    plugin: None,
-                    suppressed,
-                });
+            return self.flush_global(now).map(|suppressed| DropLine::Count {
+                plugin: None,
+                suppressed,
+            });
         }
         let count = DropLine::Count {
             plugin: Some(plugin_id.to_owned()),

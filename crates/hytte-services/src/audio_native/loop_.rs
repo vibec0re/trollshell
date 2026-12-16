@@ -444,7 +444,7 @@ pub(super) fn run_once(
                     // even before the first param event lands, with
                     // placeholder volume 0 — a sink says so with
                     // `volume_known: false` (#1552). The first param event
-                    // overwrites them with real values.
+                    // with a channel layout overwrites them with real values.
                     emit_snapshots(&mut state_add.borrow_mut());
                 }
                 ObjectType::Metadata => {
@@ -973,7 +973,7 @@ pub(super) fn emit_snapshots(state: &mut AudioState) {
                 volume,
                 muted: entry.mute,
                 is_default: default_sink_name == Some(entry.name.as_str()),
-                volume_known: entry.props_known(),
+                volume_known: entry.volume_known(),
             }),
             AudioRole::Source => sources.push(Source {
                 id: *id,
@@ -1212,8 +1212,8 @@ mod tests {
     /// `NodeEntry::apply_props`), each followed by the `emit_snapshots` they
     /// call. The callbacks themselves need a live `PipeWire`.
     ///
-    /// Falsify with `props_known: true` in `NodeEntry::announced`, or
-    /// `volume_known: true` in `emit_snapshots`: either reds.
+    /// Falsify with a non-empty `channel_volumes` in `NodeEntry::announced`,
+    /// or `volume_known: true` in `emit_snapshots`: either reds.
     #[test]
     fn a_hot_plugged_default_is_published_volume_unknown_until_its_first_props() {
         let mut state = AudioState::new(PipewireHandles::default());

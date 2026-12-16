@@ -173,38 +173,54 @@ pub fn toggle_mute() {
 mod tests {
     use super::types::{AudioRole, DefaultKind, NodeEntry, PendingDefaults, SpectrumAction};
 
-    /// #1552: a node starts unreported, and the first `Props` pod carrying a
-    /// volume or a mute reports it. That report is a change by itself, so a
-    /// first report equal to the placeholders is still published. A pod with
-    /// neither reports nothing, and a repeat changes nothing.
+    /// #1552: a node starts unreported, and only a `Props` pod carrying a
+    /// channel layout (a non-empty `channelVolumes`) reports its volume. The
+    /// first one is a change by itself, so a first reading at the `0.0`
+    /// placeholder level is still published. A pod with neither field, a mute
+    /// alone, and `PipeWire`'s pre-layout `{mute: false, channelVolumes: []}`
+    /// report no volume; a repeat changes nothing.
     ///
-    /// Falsify by deleting the `props_known` flip from `apply_props`, or only
-    /// its `changed = true`: either reds.
+    /// Falsify by counting any pod that carries a field as the report (the
+    /// rule #1692's review found), or by comparing a pod's channels by their
+    /// average level rather than by value: either reds.
     #[test]
     fn the_first_props_report_makes_a_node_known_even_at_the_placeholders() {
         let announced =
             || NodeEntry::announced(AudioRole::Sink, "usb".to_owned(), "USB".to_owned(), None);
 
         let mut entry = announced();
-        assert!(!entry.props_known(), "announced, not yet reported");
+        assert!(!entry.volume_known(), "announced, not yet reported");
         assert!(
             !entry.apply_props(None, None),
             "a pod with neither reports nothing"
         );
-        assert!(!entry.props_known());
+        assert!(
+            !entry.apply_props(Some(Vec::new()), Some(false)),
+            "the pre-layout pod changes nothing",
+        );
+        assert!(!entry.volume_known(), "an empty layout is no reading");
         assert!(entry.apply_props(Some(vec![0.6, 0.6]), Some(false)));
-        assert!(entry.props_known());
+        assert!(entry.volume_known());
         assert_eq!(entry.channel_volumes, vec![0.6, 0.6]);
         assert!(
             !entry.apply_props(Some(vec![0.6, 0.6]), Some(false)),
             "a repeat changes nothing",
         );
 
-        // A first report equal to the placeholders (unmuted, no channels):
-        // only `props_known` moves, and that alone must be published.
+        // A mute alone is no reading. An unmuted node reporting "unmuted"
+        // changes nothing; a mute is published as a mute, with the volume
+        // still unknown.
         let mut entry = announced();
-        assert!(entry.apply_props(None, Some(false)));
-        assert!(entry.props_known());
+        assert!(!entry.apply_props(None, Some(false)));
+        assert!(!entry.volume_known(), "a mute alone is no reading");
+        assert!(entry.apply_props(None, Some(true)));
+        assert!(!entry.volume_known(), "a mute alone is no reading");
+
+        // A first reading at the placeholder level (0 %, unmuted) is still a
+        // change, so it is published and the node turns known.
+        let mut entry = announced();
+        assert!(entry.apply_props(Some(vec![0.0, 0.0]), Some(false)));
+        assert!(entry.volume_known());
     }
 
     /// A pick made before the `default` metadata binds is held, not dropped —

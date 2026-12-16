@@ -56,28 +56,21 @@ pub(super) struct NodeEntry {
     /// For streams: best-effort app name. `None` for Audio/Sink, Audio/Source.
     pub(super) app_name: Option<String>,
     /// Per-channel linear gain, populated from `SPA_PROP_channelVolumes`.
-    /// Empty until the first Props event arrives. `PipeWire`'s channelVolumes
-    /// is already in linear-gain space (1.0 = 100%), matching the `Sink`
-    /// public API field — no cube transform needed.
+    /// Empty until the first Props event carrying a channel layout arrives.
+    /// `PipeWire`'s channelVolumes is already in linear-gain space
+    /// (1.0 = 100%), matching the `Sink` public API field — no cube transform
+    /// needed. Empty is also how the rest of the backend reads "no volume
+    /// heard yet": see [`volume_known`](Self::volume_known).
     pub(super) channel_volumes: Vec<f32>,
     /// `SPA_PROP_mute`. Defaults to `false` until the first Props event.
     pub(super) mute: bool,
-    /// Whether a `Props` pod carrying a volume or a mute has arrived yet.
-    /// Until it has, `channel_volumes` and `mute` are the placeholders above.
-    /// Published for a sink as `Sink::volume_known`.
-    ///
-    /// Private to this module on purpose: it makes [`announced`](Self::announced)
-    /// the only way to build an entry anywhere else, and
-    /// [`apply_props`](Self::apply_props) the only way to set it. Read it
-    /// through the `props_known()` getter.
-    props_known: bool,
 }
 
 impl NodeEntry {
     /// A node as the registry announces it: who it is, with its volume and
-    /// mute not heard yet. The registry walker builds every entry here (the
-    /// private `props_known` field leaves it no other way), so a new node
-    /// always starts unreported.
+    /// mute not heard yet (an empty channel cache, unmuted). The registry
+    /// walker builds every entry here, and the tests build theirs here too,
+    /// so a test starts from exactly the state the walker inserts.
     pub(super) fn announced(
         role: AudioRole,
         name: String,
@@ -91,25 +84,21 @@ impl NodeEntry {
             app_name,
             channel_volumes: Vec::new(),
             mute: false,
-            props_known: false,
         }
     }
 
     /// Fold one decoded `Props` pod into the entry. Returns whether anything
     /// the snapshots publish changed.
     ///
-    /// A pod that carries a volume or a mute is the node's report, so the
-    /// first one makes the node known (`props_known`), and that change
-    /// alone counts: a first report that happens to equal the placeholders
-    /// (a sink at 0 %, unmuted) must still be published, or a consumer
-    /// waiting for it would wait forever. A pod with neither reports
-    /// nothing.
+    /// The first pod with a channel layout always counts as a change, even
+    /// one at 0 %: no layout can equal the empty cache an announced node
+    /// starts with. That is what keeps a first reading that happens to equal
+    /// the `0.0` placeholder from going unpublished.
     pub(super) fn apply_props(
         &mut self,
         channel_volumes: Option<Vec<f32>>,
         mute: Option<bool>,
     ) -> bool {
-        let reports = channel_volumes.is_some() || mute.is_some();
         let mut changed = false;
         if let Some(cv) = channel_volumes
             && cv != self.channel_volumes
@@ -123,17 +112,24 @@ impl NodeEntry {
             self.mute = m;
             changed = true;
         }
-        if reports && !self.props_known {
-            self.props_known = true;
-            changed = true;
-        }
         changed
     }
 
-    /// Whether the node has reported its volume or mute yet: what a sink
-    /// publishes as `Sink::volume_known`.
-    pub(super) fn props_known(&self) -> bool {
-        self.props_known
+    /// Whether the node has reported its volume: whether its channel cache is
+    /// non-empty. What a sink publishes as `Sink::volume_known` (#1552).
+    ///
+    /// The one definition of "reported" in this backend, and the one it
+    /// already used: `send_volume` drops a volume step on an empty cache
+    /// because no `Props` has supplied the layout yet
+    /// ([`Command::SetSinkVolume`]), so the backend never publishes a sink as
+    /// known while it would drop a volume step to it for want of a layout.
+    /// A mute alone is no reading, and neither is `PipeWire`'s
+    /// `{mute: false, channelVolumes: []}`, which an adapter node posts before
+    /// it is configured (a Bluetooth sink, until the session manager
+    /// configures its ports). If a node ever posts an empty layout again, this
+    /// follows it back to `false`.
+    pub(super) fn volume_known(&self) -> bool {
+        !self.channel_volumes.is_empty()
     }
 }
 

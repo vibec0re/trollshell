@@ -2863,29 +2863,42 @@ fn push_gate_requires_subscription_and_capability_for_domain_keys() {
 /// `to_upcoming_events` keeps events overlapping the next 24 h (not already
 /// ended, starting inside the window), caps at `MAX_UPCOMING_EVENTS`, and maps
 /// each field.
-#[test]
-fn to_upcoming_events_windows_caps_and_maps() {
-    use chrono::{DateTime, Local};
-    use hytte::services::calendar::CalendarEvent;
-
-    let now = 1_700_000_000_i64;
-    let day = 24 * 3600;
-    let ev = |start: i64, end: i64, summary: &str, cal: &str| CalendarEvent {
+/// A calendar event from `start` to `end` (unix seconds) as the calendar
+/// service hands it to the plugin host: in the viewer's zone, here a fixed
+/// +03:17 one, which the wire digest must not depend on.
+fn upcoming_event(
+    start: i64,
+    end: i64,
+    summary: &str,
+    cal: &str,
+) -> hytte::services::calendar::CalendarEvent {
+    let zone = jiff::tz::Offset::from_seconds(3 * 3600 + 17 * 60)
+        .expect("an offset")
+        .to_time_zone();
+    let at = |unix: i64| {
+        jiff::Timestamp::from_second(unix)
+            .expect("ts")
+            .to_zoned_datetime(zone.clone())
+    };
+    hytte::services::calendar::CalendarEvent {
         uid: String::new(),
         summary: summary.to_owned(),
-        start: DateTime::from_timestamp(start, 0)
-            .expect("ts")
-            .with_timezone(&Local),
-        end: DateTime::from_timestamp(end, 0)
-            .expect("ts")
-            .with_timezone(&Local),
+        start: at(start),
+        end: at(end),
         location: None,
         all_day: false,
         calendar_name: cal.to_owned(),
         // The wire digest carries `calendar_name` only (#542) — colour does
         // not cross the socket, so this stays `None` here (#1223 item 1).
         calendar_color: None,
-    };
+    }
+}
+
+#[test]
+fn to_upcoming_events_windows_caps_and_maps() {
+    let now = 1_700_000_000_i64;
+    let day = 24 * 3600;
+    let ev = upcoming_event;
     // Sorted ascending by start, as the calendar service guarantees.
     let events = vec![
         ev(now - 200, now - 100, "past", "A"), // already ended → out
@@ -2906,6 +2919,54 @@ fn to_upcoming_events_windows_caps_and_maps() {
     assert_eq!(out[0].start_unix, now - 60);
     assert_eq!(out[0].end_unix, now + 60);
     assert_eq!(out[0].calendar, "Work");
+}
+
+/// **The plugin protocol's calendar fields are byte-identical (#1696).** The
+/// whole `CalendarUpcoming` frame the host sends for three events (one over,
+/// one in progress, one ahead, a non-ASCII title among them), as the hex the
+/// chrono version encoded for the same events on `main` before the port. The
+/// events here are in +03:17, the chrono ones were in the recording host's
+/// zone: the frame carries unix seconds, so the zone must not reach it.
+/// Then the floor: an instant a fraction before 1970 projects onto the second
+/// below it, as chrono's `timestamp()` did, where jiff's `as_second` would
+/// round it toward 0.
+#[test]
+fn the_calendar_digest_is_byte_identical_on_the_wire() {
+    let now = 1_784_721_600_i64;
+    let events = vec![
+        upcoming_event(now - 7200, now - 3600, "past", "A"),
+        upcoming_event(now - 1800, now + 1800, "standup", "Work"),
+        upcoming_event(now + 3600, now + 5400, "lunch \u{1f35c}", "Personal"),
+    ];
+    let frame = hytte_plugin_proto::encode(&hytte_plugin_proto::HostMsg::CalendarUpcoming {
+        events: to_upcoming_events(&events, now),
+    });
+    let hex = frame.iter().fold(String::new(), |mut hex, b| {
+        use std::fmt::Write as _;
+        // Writing to a `String` cannot fail.
+        let _ = write!(hex, "{b:02x}");
+        hex
+    });
+    assert_eq!(
+        hex,
+        "0000009881b043616c656e6461725570636f6d696e6781a66576656e74739284aa73746172745f756e6978\
+         ce6a60a9b8a8656e645f756e6978ce6a60b7c8a57469746c65a77374616e647570a863616c656e646172\
+         a4576f726b84aa73746172745f756e6978ce6a60bed0a8656e645f756e6978ce6a60c5d8a57469746c65\
+         aa6c756e636820f09f8d9ca863616c656e646172a8506572736f6e616c"
+    );
+
+    let before_1970 = hytte::services::calendar::CalendarEvent {
+        start: jiff::Timestamp::new(-1, -500_000_000)
+            .expect("ts")
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC),
+        ..upcoming_event(-1, 3600, "epoch", "A")
+    };
+    let out = to_upcoming_events(&[before_1970], -10);
+    assert_eq!(
+        (out[0].start_unix, out[0].end_unix),
+        (-2, 3600),
+        "-1.5 s is the second -2, as chrono's `timestamp()` floored it"
+    );
 }
 
 /// `to_now_playing` projects the active player (title/artist/playing, plus the

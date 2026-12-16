@@ -15,7 +15,8 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
-use chrono::{DateTime, Datelike, Duration as ChronoDuration, Local, NaiveDate, Timelike};
+use jiff::ToSpan as _;
+use jiff::civil::Date;
 use hytte::adw::{self, prelude::*};
 use hytte::futures_signals::signal::Signal;
 use hytte::gtk::{self, gio, glib};
@@ -42,8 +43,8 @@ const UPCOMING_LIMIT: usize = 5;
 #[derive(Clone)]
 struct State {
     viewed: Rc<Cell<(i32, u32)>>,
-    selected: Rc<Cell<Option<NaiveDate>>>,
-    today: Rc<Cell<NaiveDate>>,
+    selected: Rc<Cell<Option<Date>>>,
+    today: Rc<Cell<Date>>,
     events: Rc<RefCell<Vec<CalendarEvent>>>,
     cells: Rc<Vec<DayCell>>,
     month_label: gtk::Label,
@@ -79,8 +80,8 @@ struct State {
 #[derive(Clone)]
 struct WeakState {
     viewed: Rc<Cell<(i32, u32)>>,
-    selected: Rc<Cell<Option<NaiveDate>>>,
-    today: Rc<Cell<NaiveDate>>,
+    selected: Rc<Cell<Option<Date>>>,
+    today: Rc<Cell<Date>>,
     events: Rc<RefCell<Vec<CalendarEvent>>>,
     cells: std::rc::Weak<Vec<DayCell>>,
     month_label: glib::WeakRef<gtk::Label>,
@@ -145,7 +146,7 @@ struct DayCell {
     button: gtk::Button,
     number: gtk::Label,
     dots: gtk::Box,
-    date: Cell<Option<NaiveDate>>,
+    date: Cell<Option<Date>>,
 }
 
 /// Build the sidebar calendar widget. Owns its own subscriptions to
@@ -174,9 +175,9 @@ fn build_block() -> gtk::Box {
     let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
     column.add_css_class("ts-sidebar-calendar");
 
-    let today = Local::now().date_naive();
+    let today = zoned_now().date();
     let state = State {
-        viewed: Rc::new(Cell::new((today.year(), today.month()))),
+        viewed: Rc::new(Cell::new(year_month(today))),
         selected: Rc::new(Cell::new(None)),
         today: Rc::new(Cell::new(today)),
         events: Rc::new(RefCell::new(Vec::new())),
@@ -197,7 +198,7 @@ fn build_block() -> gtk::Box {
     group.add_css_class("ts-sidebar-cal-list");
     column.append(&group);
 
-    let rows_track: Rc<RefCell<Vec<(NaiveDate, gtk::Widget)>>> = Rc::new(RefCell::new(Vec::new()));
+    let rows_track: Rc<RefCell<Vec<(Date, gtk::Widget)>>> = Rc::new(RefCell::new(Vec::new()));
     let placeholder_track: Rc<RefCell<Option<adw::ActionRow>>> = Rc::new(RefCell::new(None));
 
     wire_day_clicks(&state, &group, &rows_track, &placeholder_track);
@@ -339,7 +340,7 @@ fn build_day_cell() -> DayCell {
 fn wire_day_clicks(
     state: &State,
     group: &adw::PreferencesGroup,
-    rows_track: &Rc<RefCell<Vec<(NaiveDate, gtk::Widget)>>>,
+    rows_track: &Rc<RefCell<Vec<(Date, gtk::Widget)>>>,
     placeholder_track: &Rc<RefCell<Option<adw::ActionRow>>>,
 ) {
     for (idx, cell) in state.cells.iter().enumerate() {
@@ -388,16 +389,15 @@ fn wire_day_clicks(
 }
 
 fn on_day_clicked(
-    date: NaiveDate,
+    date: Date,
     state: &State,
     group: &adw::PreferencesGroup,
-    rows_track: &Rc<RefCell<Vec<(NaiveDate, gtk::Widget)>>>,
+    rows_track: &Rc<RefCell<Vec<(Date, gtk::Widget)>>>,
     placeholder_track: &Rc<RefCell<Option<adw::ActionRow>>>,
 ) {
     state.selected.set(Some(date));
-    let (vy, vm) = state.viewed.get();
-    if date.year() != vy || date.month() != vm {
-        let (ny, nm) = (date.year(), date.month());
+    if year_month(date) != state.viewed.get() {
+        let (ny, nm) = year_month(date);
         state.viewed.set((ny, nm));
         // Month changed — re-scan so the new month's events are loaded.
         calendar::set_viewed_month(ny, nm);
@@ -426,7 +426,7 @@ fn on_day_clicked(
 fn wire_events_bind(
     state: &State,
     group: &adw::PreferencesGroup,
-    rows_track: &Rc<RefCell<Vec<(NaiveDate, gtk::Widget)>>>,
+    rows_track: &Rc<RefCell<Vec<(Date, gtk::Widget)>>>,
     placeholder_track: &Rc<RefCell<Option<adw::ActionRow>>>,
 ) {
     let state = state.clone();
@@ -443,21 +443,21 @@ fn wire_events_bind(
 /// (#46): a slim header per day ("Today" / "Tomorrow" / "Wed 18 Jun") with
 /// that day's events under it.
 ///
-/// `today` is the real calendar date (used for relative day labels and the
-/// placeholder wording); `anchor` is the first day to display — normally
-/// equal to `today`, but set to the selected day when the user has clicked a
-/// day in the grid (fix for #36). `now` is the live wall-clock read used to
-/// drop fully-elapsed events when the anchor is today (#389) — see
-/// [`bucket_events_from_anchor`]. The anchor section always leads: when no
-/// events fall on that day it shows a "No events" placeholder row.
+/// `now` is the one clock read the whole list is drawn from
+/// ([`upcoming_plan`]): today's date (the relative day labels and the
+/// placeholder wording), the anchor — the first day to display, which is
+/// today unless the user has clicked a day in the grid, `selected` (fix for
+/// #36) — and the cutoff that drops fully-elapsed events when the anchor is
+/// today (#389), see [`bucket_events_from_anchor`]. The anchor section always
+/// leads: when no events fall on that day it shows a "No events" placeholder
+/// row.
 fn rebuild_upcoming_list(
     group: &adw::PreferencesGroup,
-    rows_track: &Rc<RefCell<Vec<(NaiveDate, gtk::Widget)>>>,
+    rows_track: &Rc<RefCell<Vec<(Date, gtk::Widget)>>>,
     placeholder_track: &Rc<RefCell<Option<adw::ActionRow>>>,
     evs: &[CalendarEvent],
-    today: NaiveDate,
-    anchor: NaiveDate,
-    now: DateTime<Local>,
+    selected: Option<Date>,
+    now: &jiff::ZonedDateTime,
 ) {
     // Take before removing: both cells must be un-borrowed across `remove()`,
     // which can emit synchronously into a handler that re-enters them (a
@@ -483,15 +483,19 @@ fn rebuild_upcoming_list(
         return;
     }
 
-    let by_day = bucket_events_from_anchor(evs, anchor, now);
+    let UpcomingPlan {
+        today,
+        anchor,
+        by_day,
+    } = upcoming_plan(evs, selected, now);
 
     // Lead with the anchor day even when it has no events.
-    let mut days: Vec<NaiveDate> = by_day.keys().copied().collect();
+    let mut days: Vec<Date> = by_day.keys().copied().collect();
     if !by_day.contains_key(&anchor) {
         days.insert(0, anchor);
     }
 
-    let mut new_rows: Vec<(NaiveDate, gtk::Widget)> = Vec::with_capacity(evs.len() + days.len());
+    let mut new_rows: Vec<(Date, gtk::Widget)> = Vec::with_capacity(evs.len() + days.len());
     // Count only event rows (not day-section headers) against the cap.
     let mut event_count: usize = 0;
     for day in days {
@@ -530,21 +534,67 @@ fn rebuild_upcoming_list(
     *rows_track.borrow_mut() = new_rows;
 }
 
+/// What the Upcoming list shows, all from one clock read `now`: today's date,
+/// the anchor (the selected day, else today) and the events bucketed by day
+/// from it ([`bucket_events_from_anchor`], whose cutoff is `now` itself when
+/// the anchor is today).
+///
+/// One read for all three since #1696 (#1703 re-review): "today" was
+/// chrono's `Local` and the cutoff jiff's cached system zone, so for up to 5
+/// minutes after a host time-zone change the anchor could be one zone's date
+/// and the cutoff another's, and an in-progress event dropped off the list.
+/// Pinned by `the_upcoming_list_reads_today_and_its_cutoff_from_one_clock_read`.
+struct UpcomingPlan<'a> {
+    today: Date,
+    anchor: Date,
+    by_day: BTreeMap<Date, Vec<&'a CalendarEvent>>,
+}
+
+fn upcoming_plan<'a>(
+    evs: &'a [CalendarEvent],
+    selected: Option<Date>,
+    now: &jiff::ZonedDateTime,
+) -> UpcomingPlan<'a> {
+    let today = now.date();
+    // Anchor the list to the selected day when one is chosen; fall back to
+    // today when nothing is selected (or today itself is selected).
+    let anchor = selected.unwrap_or(today);
+    UpcomingPlan {
+        today,
+        anchor,
+        by_day: bucket_events_from_anchor(evs, anchor, now),
+    }
+}
+
 /// Recompute and redraw the Upcoming list from the widget's current state
-/// (selected/today anchor, cached events) against a fresh wall-clock read.
-/// Shared by the events-signal callback, the day-click handler, and the
-/// per-minute clock tick ([`wire_clock_bind`]) so a fully-elapsed event drops
-/// off the list wherever any of the three fire next (#389).
+/// (selected day, cached events) against a fresh clock read ([`zoned_now`]).
+/// Shared by the events-signal callback and the day-click handler; the
+/// per-minute clock tick ([`wire_clock_bind`]) hands its own read to
+/// [`refresh_upcoming_list_at`], so a fully-elapsed event drops off the list
+/// wherever any of the three fire next (#389).
 fn refresh_upcoming_list(
     state: &State,
     group: &adw::PreferencesGroup,
-    rows_track: &Rc<RefCell<Vec<(NaiveDate, gtk::Widget)>>>,
+    rows_track: &Rc<RefCell<Vec<(Date, gtk::Widget)>>>,
     placeholder_track: &Rc<RefCell<Option<adw::ActionRow>>>,
 ) {
-    let today = state.today.get();
-    // Anchor the list to the selected day when one is chosen; fall back to
-    // today when nothing is selected (or today itself is selected).
-    let anchor = state.selected.get().unwrap_or(today);
+    refresh_upcoming_list_at(state, group, rows_track, placeholder_track, &zoned_now());
+}
+
+/// [`refresh_upcoming_list`] at the clock read `now`. The grid's "today"
+/// follows the same read: a new date (midnight, or a host time-zone change)
+/// moves `state.today` and repaints the grid's today pill, so the grid, the
+/// list's labels, its anchor and its cutoff never read two clocks.
+fn refresh_upcoming_list_at(
+    state: &State,
+    group: &adw::PreferencesGroup,
+    rows_track: &Rc<RefCell<Vec<(Date, gtk::Widget)>>>,
+    placeholder_track: &Rc<RefCell<Option<adw::ActionRow>>>,
+    now: &jiff::ZonedDateTime,
+) {
+    if state.today.replace(now.date()) != now.date() {
+        render(state);
+    }
     // Clone the snapshot rather than passing a live `Ref`: `rebuild_upcoming_list`
     // runs a long stretch of `group.remove()`/`group.add()` calls, and this same
     // cell is `borrow_mut()`-ed by the events bind ([`wire_events_bind`]). A
@@ -555,19 +605,22 @@ fn refresh_upcoming_list(
         rows_track,
         placeholder_track,
         &evs,
-        today,
-        anchor,
-        Local::now(),
+        state.selected.get(),
+        now,
     );
 }
 
-/// iOS-style day-section label: "Today" / "Tomorrow" / "Wed 18 Jun".
-fn day_header_label(day: NaiveDate, today: NaiveDate) -> String {
-    match day.signed_duration_since(today).num_days() {
-        0 => "Today".to_string(),
-        1 => "Tomorrow".to_string(),
+/// iOS-style day-section label: "Today" / "Tomorrow" / "Wed 18 Jun". Byte for
+/// byte what chrono's `%a %-d %b` wrote (#1696):
+/// `day_header_label_matches_the_chrono_labels`.
+fn day_header_label(day: Date, today: Date) -> String {
+    if day == today {
+        "Today".to_string()
+    } else if today.tomorrow().ok() == Some(day) {
+        "Tomorrow".to_string()
+    } else {
         // Code-generated (no user data) so it needs no markup escaping.
-        _ => day.format("%a %-d %b").to_string(),
+        day.strftime("%a %-d %b").to_string()
     }
 }
 
@@ -580,7 +633,7 @@ fn day_header_label(day: NaiveDate, today: NaiveDate) -> String {
 /// headers from their events instead of interleaving above each day. The
 /// `ts-cal-day-header` class sits on the row (font props inherit to the
 /// label) so styling and the day-click highlight flash cover the full row.
-fn build_day_header(day: NaiveDate, today: NaiveDate) -> gtk::ListBoxRow {
+fn build_day_header(day: Date, today: Date) -> gtk::ListBoxRow {
     let label = gtk::Label::new(Some(day_header_label(day, today).as_str()));
     label.set_halign(gtk::Align::Start);
     label.set_xalign(0.0);
@@ -597,7 +650,7 @@ fn build_day_header(day: NaiveDate, today: NaiveDate) -> gtk::ListBoxRow {
 /// message collapses what was previously two stacked rows (a day-section
 /// header + a separate placeholder) into one, eliminating dead space when
 /// today / the selected day has nothing scheduled.
-fn build_empty_day_row(day: NaiveDate, today: NaiveDate) -> adw::ActionRow {
+fn build_empty_day_row(day: Date, today: Date) -> adw::ActionRow {
     let subtitle = if day == today {
         "No more events today"
     } else {
@@ -621,12 +674,17 @@ fn build_empty_day_row(day: NaiveDate, today: NaiveDate) -> adw::ActionRow {
 /// lingering until some unrelated re-render (#389). `clock::now()` ticks
 /// every second; the manual minute-key check below collapses the other
 /// 59/60 ticks to no-ops.
+///
+/// The minute key is the instant's own minute, so the other 59 ticks read no
+/// zone at all; the tick that passes reads it afresh ([`zoned_now`]'s
+/// [`calendar::fresh_system_zone`]) and hands that one read to the grid's
+/// "today" and the whole Upcoming list ([`refresh_upcoming_list_at`]).
 fn wire_clock_bind<S>(
     tick: S,
     state: &State,
     anchor: &gtk::Box,
     group: &adw::PreferencesGroup,
-    rows_track: &Rc<RefCell<Vec<(NaiveDate, gtk::Widget)>>>,
+    rows_track: &Rc<RefCell<Vec<(Date, gtk::Widget)>>>,
     placeholder_track: &Rc<RefCell<Option<adw::ActionRow>>>,
 ) where
     S: Signal + 'static,
@@ -636,22 +694,15 @@ fn wire_clock_bind<S>(
     let group = group.clone();
     let rows_track = rows_track.clone();
     let placeholder_track = placeholder_track.clone();
-    let last_minute: Rc<Cell<Option<(NaiveDate, u32)>>> = Rc::new(Cell::new(None));
+    let last_minute: Rc<Cell<Option<i64>>> = Rc::new(Cell::new(None));
     bind(tick, anchor, move |_, _tick| {
-        // The clock ticks a jiff time since #1695, and this drawer's dates are
-        // chrono's until #1696, so the tick reads chrono's `Local` clock: the
-        // one `state.today` and the Upcoming list were read on.
-        let now = Local::now();
-        let minute_key = (now.date_naive(), now.hour() * 60 + now.minute());
+        let at = jiff::Timestamp::now();
+        let minute_key = at.as_second().div_euclid(60);
         if last_minute.replace(Some(minute_key)) == Some(minute_key) {
             return;
         }
-        let today = minute_key.0;
-        if today != state.today.get() {
-            state.today.set(today);
-            render(&state);
-        }
-        refresh_upcoming_list(&state, &group, &rows_track, &placeholder_track);
+        let now = at.to_zoned_datetime(calendar::fresh_system_zone());
+        refresh_upcoming_list_at(&state, &group, &rows_track, &placeholder_track, &now);
     });
 }
 
@@ -667,17 +718,17 @@ fn render(state: &State) {
     let grid_start = grid_origin(year, month);
 
     for (i, cell) in state.cells.iter().enumerate() {
-        let date = grid_start + ChronoDuration::days(i64::try_from(i).unwrap_or(0));
+        let date = grid_start.saturating_add(i64::try_from(i).unwrap_or(0).days());
         paint_cell(cell, date, month, today, selected, events_by_day.get(&date));
     }
 }
 
 fn paint_cell(
     cell: &DayCell,
-    date: NaiveDate,
+    date: Date,
     viewed_month: u32,
-    today: NaiveDate,
-    selected: Option<NaiveDate>,
+    today: Date,
+    selected: Option<Date>,
     sources: Option<&Vec<String>>,
 ) {
     cell.date.set(Some(date));
@@ -690,7 +741,7 @@ fn paint_cell(
     ] {
         cell.button.remove_css_class(klass);
     }
-    if date.month() != viewed_month {
+    if year_month(date).1 != viewed_month {
         cell.button.add_css_class("ts-cal-day-othermonth");
     }
     if date == today {
@@ -740,28 +791,55 @@ fn next_month(year: i32, month: u32) -> (i32, u32) {
     }
 }
 
+/// The first of `(year, month)`, or `None` where that is not a date jiff has
+/// (a month outside 1..=12, a year outside −9999..=9999).
+fn month_first(year: i32, month: u32) -> Option<Date> {
+    Date::new(i16::try_from(year).ok()?, i8::try_from(month).ok()?, 1).ok()
+}
+
+/// `date`'s `(year, month)`, the shape the viewed month is kept in (and
+/// [`calendar::set_viewed_month`] takes).
+fn year_month(date: Date) -> (i32, u32) {
+    (
+        i32::from(date.year()),
+        u32::from(date.month().unsigned_abs()),
+    )
+}
+
+/// The grid header: `"May 2026"`, byte for byte what chrono's `%B %Y` wrote
+/// (#1696): the month's full English name, then the year as chrono wrote it,
+/// four digits (zero-padded) and signed past that. jiff's own `%Y` counts the
+/// sign in its width (`-001` for the year −1, where chrono wrote `-0001`), so
+/// the year is written here. Empty for a month jiff has no date for, as it
+/// was for one chrono had none for.
 fn month_label_text(year: i32, month: u32) -> String {
-    NaiveDate::from_ymd_opt(year, month, 1)
-        .map(|d| d.format("%B %Y").to_string())
+    month_first(year, month)
+        .map(|d| {
+            let year = if (0..=9999).contains(&year) {
+                format!("{year:04}")
+            } else {
+                format!("{year:+05}")
+            };
+            format!("{} {year}", d.strftime("%B"))
+        })
         .unwrap_or_default()
 }
 
 /// The Monday on/before the first day of `(year, month)` — the date that
-/// goes in cell 0 of the 6×7 grid.
-fn grid_origin(year: i32, month: u32) -> NaiveDate {
-    let first = NaiveDate::from_ymd_opt(year, month, 1).unwrap_or_else(today_or_epoch);
-    let dow = i64::from(first.weekday().num_days_from_monday());
-    first - ChronoDuration::days(dow)
+/// goes in cell 0 of the 6×7 grid. A month jiff has no date for (past the
+/// year 9999) falls back to today's, as one chrono had none for did.
+fn grid_origin(year: i32, month: u32) -> Date {
+    let first = month_first(year, month).unwrap_or_else(|| zoned_now().date());
+    // Weekday numbering as chrono's `num_days_from_monday` (#1696): Monday 0
+    // through Sunday 6.
+    let dow = i64::from(first.weekday().to_monday_zero_offset());
+    first.saturating_sub(dow.days())
 }
 
-fn today_or_epoch() -> NaiveDate {
-    Local::now().date_naive()
-}
-
-fn group_events_by_day(events: &[CalendarEvent]) -> HashMap<NaiveDate, Vec<String>> {
-    let mut out: HashMap<NaiveDate, Vec<String>> = HashMap::new();
+fn group_events_by_day(events: &[CalendarEvent]) -> HashMap<Date, Vec<String>> {
+    let mut out: HashMap<Date, Vec<String>> = HashMap::new();
     for ev in events {
-        out.entry(ev.start.date_naive())
+        out.entry(ev.start.date())
             .or_default()
             .push(ev.calendar_name.clone());
     }
@@ -771,11 +849,11 @@ fn group_events_by_day(events: &[CalendarEvent]) -> HashMap<NaiveDate, Vec<Strin
 /// Pure helper: group `events` into the day buckets that should appear in the
 /// Upcoming list, relative to `anchor` — the first day the list should show.
 /// `now` is the live wall-clock read, threaded in (rather than read
-/// internally via `Local::now()`) so this stays pure and testable.
+/// internally via [`zoned_now`]) so this stays pure and testable.
 ///
 /// Rules (issue #100 fix — keeps the Upcoming list future-focused; issue
 /// #389 — keeps it *live*-focused when the anchor is today):
-/// - When `anchor` is the current day (`anchor == now.date_naive()` — the
+/// - When `anchor` is the current day (`anchor == now.date()` — the
 ///   default Upcoming view, whether reached by falling through or by
 ///   explicitly clicking today in the grid), the skip-threshold is **`now`**
 ///   itself: an event that has **fully ended** (`end <= now`) drops off the
@@ -794,19 +872,12 @@ fn group_events_by_day(events: &[CalendarEvent]) -> HashMap<NaiveDate, Vec<Strin
 /// [`rebuild_upcoming_list`] and tested directly (no GTK required).
 fn bucket_events_from_anchor<'a>(
     events: &'a [CalendarEvent],
-    anchor: NaiveDate,
-    now: DateTime<Local>,
-) -> BTreeMap<NaiveDate, Vec<&'a CalendarEvent>> {
-    // The cutoff is worked out in jiff, in the viewer's zone (#1694), and
-    // comes back as the chrono `DateTime<Local>` a `CalendarEvent` still holds
-    // until #1696. Only a day or an instant outside jiff's range, which no
-    // calendar shows, keeps the live clock.
-    let threshold = civil_date(anchor)
-        .zip(zoned_now(now))
-        .and_then(|(anchor, now)| local_of(browse_threshold(anchor, &now).timestamp()))
-        .unwrap_or(now);
+    anchor: Date,
+    now: &jiff::ZonedDateTime,
+) -> BTreeMap<Date, Vec<&'a CalendarEvent>> {
+    let threshold = browse_threshold(anchor, now);
 
-    let mut by_day: BTreeMap<NaiveDate, Vec<&'a CalendarEvent>> = BTreeMap::new();
+    let mut by_day: BTreeMap<Date, Vec<&'a CalendarEvent>> = BTreeMap::new();
     for ev in events {
         // Skip events that fully ended before or exactly at the threshold.
         // Using <= so an all-day event ending exactly at 00:00 of the anchor
@@ -815,7 +886,7 @@ fn bucket_events_from_anchor<'a>(
             continue;
         }
         // Clamp ongoing events (started before anchor, still running) to anchor.
-        let day = ev.start.date_naive().max(anchor);
+        let day = ev.start.date().max(anchor);
         by_day.entry(day).or_default().push(ev);
     }
     by_day
@@ -842,42 +913,18 @@ fn browse_threshold(anchor: jiff::civil::Date, now: &jiff::ZonedDateTime) -> jif
     }
 }
 
-// ── chrono ↔ jiff, until #1696 ───────────────────────────────────────────────
-//
-// The day-start rule is jiff's since #1694, while `CalendarEvent`, `Task` and
-// these widgets' own dates are still chrono's; #1696 moves them. These carry
-// a value across exactly: a date is the same proleptic Gregorian date, and an
-// instant the same instant, so no wall clock (and no DST choice) is involved.
-
-/// `date` as a jiff date. `None` outside jiff's range (years −9999 to 9999).
-pub(super) fn civil_date(date: NaiveDate) -> Option<jiff::civil::Date> {
-    jiff::civil::Date::new(
-        i16::try_from(date.year()).ok()?,
-        i8::try_from(date.month()).ok()?,
-        i8::try_from(date.day()).ok()?,
-    )
-    .ok()
-}
-
-/// The instant `now` names, in the viewer's zone as jiff reads it
-/// ([`TimeZone::system`](jiff::tz::TimeZone::system), the zone chrono's
-/// `Local` reads too). `None` outside jiff's range.
-pub(super) fn zoned_now(now: DateTime<Local>) -> Option<jiff::ZonedDateTime> {
-    let nanos = i32::try_from(now.timestamp_subsec_nanos().min(999_999_999)).ok()?;
-    let at = jiff::Timestamp::new(now.timestamp(), nanos).ok()?;
-    Some(at.to_zoned_datetime(jiff::tz::TimeZone::system()))
-}
-
-/// `at` as chrono's `DateTime<Local>`: a plain UTC → local reading. `None`
-/// outside chrono's range.
-pub(super) fn local_of(at: jiff::Timestamp) -> Option<DateTime<Local>> {
-    // jiff gives a negative instant's fraction the instant's sign; chrono
-    // wants it non-negative, with the second below.
-    let (secs, nanos) = match at.subsec_nanosecond() {
-        nanos if nanos < 0 => (at.as_second().checked_sub(1)?, nanos + 1_000_000_000),
-        nanos => (at.as_second(), nanos),
-    };
-    DateTime::from_timestamp(secs, u32::try_from(nanos).ok()?).map(|utc| utc.with_timezone(&Local))
+/// The live clock in the viewer's zone as the host has it now: the zone is
+/// [`calendar::fresh_system_zone`], reread past jiff's 5-minute cache of it.
+///
+/// The drawer's one clock read: a refresh takes it once and hands it to the
+/// grid's "today", the Upcoming list's anchor and its cutoff
+/// ([`refresh_upcoming_list_at`]); so does the tasks widget's due picker
+/// (`widgets::tasks`). Until #1696 "today" was chrono's `Local` and the
+/// cutoff jiff's cached system zone (the #1703 re-review's LOW: within
+/// minutes of a host time-zone change an in-progress event could drop off
+/// the list). Pinned by `tests::the_drawer_clock_reads_the_zone_the_host_has_now`.
+pub(super) fn zoned_now() -> jiff::ZonedDateTime {
+    jiff::Timestamp::now().to_zoned_datetime(calendar::fresh_system_zone())
 }
 
 // ── Calendar-source color hashing ────────────────────────────────────────────
@@ -1065,14 +1112,13 @@ fn reload_source_color_provider(state: &mut SourceColors) {
 /// all-day → `"All day"`, timed same-day → `"HH:MM – HH:MM"` (en-dash),
 /// timed same start==end → `"HH:MM"`. Location is intentionally excluded
 /// (meeting join-URLs cause too much noise in the compact list — issue #101).
+/// Each time reads in the zone the event carries (the calendar pass's).
 fn format_time_subtitle(ev: &CalendarEvent) -> String {
     if ev.all_day {
         return "All day".to_string();
     }
-    let start_hm = ev.start.format("%H:%M");
-    let end_hm = ev.end.format("%H:%M");
-    let start_str = start_hm.to_string();
-    let end_str = end_hm.to_string();
+    let start_str = ev.start.strftime("%H:%M").to_string();
+    let end_str = ev.end.strftime("%H:%M").to_string();
     if start_str == end_str {
         start_str
     } else {
@@ -1263,30 +1309,71 @@ pub(super) mod tz_fixtures {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{TimeZone, Weekday};
+    use jiff::civil::{Weekday, date};
+    use jiff::tz::TimeZone;
+    use jiff::{SignedDuration, ZonedDateTime};
 
-    /// Build a `DateTime<Local>` for a test's `now`/event boundaries without
-    /// repeating the `from_local_datetime(...).single().unwrap()` dance.
-    fn ldt(date: NaiveDate, hour: u32, min: u32, sec: u32) -> DateTime<Local> {
-        Local
-            .from_local_datetime(&date.and_hms_opt(hour, min, sec).unwrap())
-            .single()
+    /// A wall clock in the system zone for a test's `now`/event boundaries,
+    /// one that happens once.
+    fn ldt(date: Date, hour: i8, min: i8, sec: i8) -> ZonedDateTime {
+        TimeZone::system()
+            .to_ambiguous_zoned_datetime(date.at(hour, min, sec, 0))
+            .unambiguous()
             .unwrap()
+    }
+
+    /// `day` plus `n` calendar days.
+    fn plus_days(day: Date, n: i64) -> Date {
+        day.checked_add(n.days()).unwrap()
     }
 
     #[test]
     fn grid_origin_lands_on_monday_at_or_before_first_of_month() {
         // May 2026 starts on a Friday. The grid's cell 0 should be Mon Apr 27.
         let origin = grid_origin(2026, 5);
-        assert_eq!(origin, NaiveDate::from_ymd_opt(2026, 4, 27).unwrap());
-        assert_eq!(origin.weekday(), Weekday::Mon);
+        assert_eq!(origin, date(2026, 4, 27));
+        assert_eq!(origin.weekday(), Weekday::Monday);
     }
 
     #[test]
     fn grid_origin_for_month_starting_monday_is_the_first() {
         // June 2026 starts on a Monday.
         let origin = grid_origin(2026, 6);
-        assert_eq!(origin, NaiveDate::from_ymd_opt(2026, 6, 1).unwrap());
+        assert_eq!(origin, date(2026, 6, 1));
+    }
+
+    /// **Weekday numbering is unchanged (#1696)**: chrono's
+    /// `num_days_from_monday` became jiff's `to_monday_zero_offset`, and a
+    /// month starting on each weekday puts the same Monday in cell 0. The
+    /// literals are what the chrono version answered on `main` (a month that
+    /// starts on a Sunday, the case a Sunday-zero or a one-based numbering
+    /// gets wrong, is the first row), and every month from 1600 to 2400 is
+    /// held to chrono's own numbering until chrono leaves this crate (#1698).
+    #[test]
+    fn grid_origin_numbers_weekdays_from_monday_as_chrono_did() {
+        for ((year, month), want) in [
+            ((2026, 3), date(2026, 2, 23)),
+            ((2026, 5), date(2026, 4, 27)),
+            ((2026, 6), date(2026, 6, 1)),
+            ((2026, 2), date(2026, 1, 26)),
+            ((2027, 8), date(2027, 7, 26)),
+            ((1, 1), date(1, 1, 1)),
+            ((9999, 12), date(9999, 11, 29)),
+        ] {
+            assert_eq!(grid_origin(year, month), want, "{year}-{month}");
+        }
+        for year in 1600..2400 {
+            for month in 1..=12_u32 {
+                let first = chrono::NaiveDate::from_ymd_opt(year, month, 1).unwrap();
+                let back = i64::from(chrono::Datelike::weekday(&first).num_days_from_monday());
+                let theirs = first - chrono::Duration::days(back);
+                assert_eq!(
+                    grid_origin(year, month).to_string(),
+                    theirs.to_string(),
+                    "{year}-{month}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1332,18 +1419,132 @@ mod tests {
         assert_eq!(month_label_text(2026, 12), "December 2026");
     }
 
+    /// **The grid header is byte-identical (#1696).** The literals are what
+    /// chrono's `%B %Y` wrote on `main` for these months, the zero-padded,
+    /// zero and negative years among them, and a month that is no date
+    /// (empty). Then every month of every year jiff has, held to chrono's own
+    /// `%B %Y` until chrono leaves this crate (#1698).
+    #[test]
+    fn month_label_matches_the_chrono_labels() {
+        for ((year, month), want) in [
+            ((2026, 5), "May 2026"),
+            ((2026, 12), "December 2026"),
+            ((999, 1), "January 0999"),
+            ((1, 1), "January 0001"),
+            ((9999, 12), "December 9999"),
+            ((0, 6), "June 0000"),
+            ((-1, 2), "February -0001"),
+            ((2026, 13), ""),
+            ((2026, 0), ""),
+        ] {
+            assert_eq!(month_label_text(year, month), want, "{year}-{month}");
+        }
+        for year in -9999..=9999 {
+            for month in 1..=12_u32 {
+                let theirs = chrono::NaiveDate::from_ymd_opt(year, month, 1)
+                    .unwrap()
+                    .format("%B %Y")
+                    .to_string();
+                assert_eq!(month_label_text(year, month), theirs, "{year}-{month}");
+            }
+        }
+    }
+
+    /// **The Upcoming list's day headers are byte-identical (#1696).** The
+    /// literals are what chrono's `%a %-d %b` (and the "Today"/"Tomorrow"
+    /// arms) wrote on `main` for these days against 2026-07-22, the day
+    /// before, a single-digit day and a year end among them. Then every day
+    /// from 1900 to 2100, against a "today" far from it, is held to chrono's
+    /// own `%a %-d %b` until chrono leaves this crate (#1698).
+    #[test]
+    fn day_header_label_matches_the_chrono_labels() {
+        let today = date(2026, 7, 22);
+        for (day, want) in [
+            (date(2026, 7, 22), "Today"),
+            (date(2026, 7, 23), "Tomorrow"),
+            (date(2026, 7, 24), "Fri 24 Jul"),
+            (date(2026, 7, 21), "Tue 21 Jul"),
+            (date(2026, 8, 5), "Wed 5 Aug"),
+            (date(2026, 12, 31), "Thu 31 Dec"),
+            (date(2027, 1, 1), "Fri 1 Jan"),
+            (date(2026, 3, 1), "Sun 1 Mar"),
+        ] {
+            assert_eq!(day_header_label(day, today), want, "{day}");
+        }
+        assert_eq!(
+            day_header_label(date(2027, 1, 1), date(2026, 12, 31)),
+            "Tomorrow"
+        );
+        let far = date(2500, 1, 1);
+        let mut day = date(1900, 1, 1);
+        let mut theirs = chrono::NaiveDate::from_ymd_opt(1900, 1, 1).unwrap();
+        while day < date(2100, 1, 1) {
+            assert_eq!(
+                day_header_label(day, far),
+                theirs.format("%a %-d %b").to_string(),
+                "{day}"
+            );
+            day = day.tomorrow().unwrap();
+            theirs = theirs.succ_opt().unwrap();
+        }
+    }
+
+    /// **The Upcoming list's event subtitle is byte-identical (#1696)**: the
+    /// literals are what chrono's `%H:%M` gave on `main` for these events
+    /// (an en dash between two times, one time when they are equal, "All
+    /// day"), and every minute of a day reads as a hand-built `HH:MM`, in
+    /// the zone the event carries.
+    #[test]
+    fn format_time_subtitle_matches_the_chrono_labels() {
+        let cet = TimeZone::posix("CET-1CEST,M3.5.0,M10.5.0/3").unwrap();
+        let ev = |(sh, sm): (i8, i8), (eh, em): (i8, i8), all_day: bool| {
+            let at = |h, m| {
+                cet.to_zoned_datetime(date(2026, 7, 22).at(h, m, 0, 0))
+                    .unwrap()
+            };
+            CalendarEvent {
+                start: at(sh, sm),
+                end: at(eh, em),
+                all_day,
+                ..make_event(date(2026, 7, 22))
+            }
+        };
+        for (start, end, all_day, want) in [
+            ((9, 0), (10, 30), false, "09:00\u{2013}10:30"),
+            ((9, 5), (9, 5), false, "09:05"),
+            ((0, 0), (23, 59), false, "00:00\u{2013}23:59"),
+            ((0, 0), (0, 0), true, "All day"),
+            ((23, 0), (23, 59), false, "23:00\u{2013}23:59"),
+        ] {
+            assert_eq!(format_time_subtitle(&ev(start, end, all_day)), want);
+        }
+        let plus_3 = jiff::tz::Offset::from_seconds(3 * 3600)
+            .unwrap()
+            .to_time_zone();
+        for minute in 0..24 * 60 {
+            let (h, m) = (minute / 60, minute % 60);
+            // 3 hours ahead of UTC: the subtitle reads the event's zone.
+            let at = jiff::Timestamp::from_second(1_784_678_400 + i64::from(minute) * 60 - 3 * 3600)
+                .unwrap()
+                .to_zoned_datetime(plus_3.clone());
+            let event = CalendarEvent {
+                start: at.clone(),
+                end: at,
+                ..make_event(date(2026, 7, 22))
+            };
+            assert_eq!(format_time_subtitle(&event), format!("{h:02}:{m:02}"));
+        }
+    }
+
     // ── bucket_events_from_anchor tests (#36, #100) ───────────────────────────
 
-    fn make_event(start: NaiveDate) -> CalendarEvent {
-        let dt = Local
-            .from_local_datetime(&start.and_hms_opt(9, 0, 0).unwrap())
-            .single()
-            .unwrap();
+    fn make_event(start: Date) -> CalendarEvent {
+        let dt = ldt(start, 9, 0, 0);
         CalendarEvent {
             uid: start.to_string(),
             summary: "test".into(),
-            start: dt,
-            end: dt + chrono::Duration::hours(1),
+            start: dt.clone(),
+            end: dt.checked_add(SignedDuration::from_hours(1)).unwrap(),
             location: None,
             all_day: false,
             calendar_name: "cal".into(),
@@ -1351,20 +1552,12 @@ mod tests {
         }
     }
 
-    fn make_event_spanning(start: NaiveDate, end: NaiveDate) -> CalendarEvent {
-        let start_dt = Local
-            .from_local_datetime(&start.and_hms_opt(9, 0, 0).unwrap())
-            .single()
-            .unwrap();
-        let end_dt = Local
-            .from_local_datetime(&end.and_hms_opt(17, 0, 0).unwrap())
-            .single()
-            .unwrap();
+    fn make_event_spanning(start: Date, end: Date) -> CalendarEvent {
         CalendarEvent {
             uid: format!("{start}-{end}"),
             summary: "spanning".into(),
-            start: start_dt,
-            end: end_dt,
+            start: ldt(start, 9, 0, 0),
+            end: ldt(end, 17, 0, 0),
             location: None,
             all_day: false,
             calendar_name: "cal".into(),
@@ -1374,20 +1567,14 @@ mod tests {
 
     /// Build a 1-day all-day event for `day`. The iCalendar convention for
     /// all-day events is `DTEND = day + 1` at 00:00 (exclusive upper bound).
-    fn make_allday_event(day: NaiveDate) -> CalendarEvent {
-        let system = jiff::tz::TimeZone::system();
-        let day_start = |day: NaiveDate| {
-            local_of(calendar::local_midnight(civil_date(day).unwrap(), &system).timestamp())
-                .unwrap()
-        };
-        let start_dt = day_start(day);
-        // iCal DTEND for a 1-day all-day event is the *next* day at 00:00.
-        let end_dt = day_start(day + chrono::Duration::days(1));
+    fn make_allday_event(day: Date) -> CalendarEvent {
+        let system = TimeZone::system();
         CalendarEvent {
             uid: format!("allday-{day}"),
             summary: "all-day".into(),
-            start: start_dt,
-            end: end_dt,
+            start: calendar::local_midnight(day, &system),
+            // iCal DTEND for a 1-day all-day event is the *next* day at 00:00.
+            end: calendar::local_midnight(plus_days(day, 1), &system),
             location: None,
             all_day: true,
             calendar_name: "cal".into(),
@@ -1400,38 +1587,38 @@ mod tests {
         // When anchor == today (the default), all events are shown on their
         // actual start dates. `now` is midnight so the #389 live-clock
         // threshold doesn't interfere with this pre-existing scenario.
-        let today = NaiveDate::from_ymd_opt(2026, 6, 17).unwrap();
+        let today = date(2026, 6, 17);
         let now = ldt(today, 0, 0, 0);
         let ev_today = make_event(today);
-        let ev_tomorrow = make_event(today + chrono::Duration::days(1));
-        let ev_next_week = make_event(today + chrono::Duration::days(7));
+        let ev_tomorrow = make_event(plus_days(today, 1));
+        let ev_next_week = make_event(plus_days(today, 7));
 
         let evs = vec![ev_today.clone(), ev_tomorrow.clone(), ev_next_week.clone()];
-        let by_day = bucket_events_from_anchor(&evs, today, now);
+        let by_day = bucket_events_from_anchor(&evs, today, &now);
 
-        let days: Vec<NaiveDate> = by_day.keys().copied().collect();
+        let days: Vec<Date> = by_day.keys().copied().collect();
         assert_eq!(days.len(), 3);
         assert_eq!(days[0], today);
-        assert_eq!(days[1], today + chrono::Duration::days(1));
-        assert_eq!(days[2], today + chrono::Duration::days(7));
+        assert_eq!(days[1], plus_days(today, 1));
+        assert_eq!(days[2], plus_days(today, 7));
     }
 
     #[test]
     fn anchor_future_day_excludes_fully_past_short_events() {
         // When user clicks a day 3 days out, a short event (1h) that started
         // and ended on today must be fully excluded — NOT clamped to anchor.
-        let today = NaiveDate::from_ymd_opt(2026, 6, 17).unwrap();
-        let anchor = today + chrono::Duration::days(3);
+        let today = date(2026, 6, 17);
+        let anchor = plus_days(today, 3);
         // `now` stays on `today`, distinct from `anchor`, so this exercises
         // the browsed-day (midnight-cutoff) path, not the #389 live-clock one.
         let now = ldt(today, 12, 0, 0);
         // ev_today: 1h event today; fully ends before anchor.
         let ev_today = make_event(today);
         let ev_anchor = make_event(anchor);
-        let ev_later = make_event(anchor + chrono::Duration::days(2));
+        let ev_later = make_event(plus_days(anchor, 2));
 
         let evs = vec![ev_today, ev_anchor.clone(), ev_later.clone()];
-        let by_day = bucket_events_from_anchor(&evs, anchor, now);
+        let by_day = bucket_events_from_anchor(&evs, anchor, &now);
 
         // ev_today fully ended before anchor → excluded entirely.
         assert!(
@@ -1440,7 +1627,7 @@ mod tests {
         );
         // anchor and anchor+2d should be present.
         assert!(by_day.contains_key(&anchor));
-        assert!(by_day.contains_key(&(anchor + chrono::Duration::days(2))));
+        assert!(by_day.contains_key(&plus_days(anchor, 2)));
         // No day before the anchor.
         for d in by_day.keys() {
             assert!(*d >= anchor, "found pre-anchor day {d}");
@@ -1452,15 +1639,15 @@ mod tests {
         // A multi-day event that started before the anchor but ends on/after
         // it (e.g. a conference that began yesterday) should appear under the
         // anchor day — it is still ongoing.
-        let today = NaiveDate::from_ymd_opt(2026, 6, 17).unwrap();
-        let anchor = today + chrono::Duration::days(2);
+        let today = date(2026, 6, 17);
+        let anchor = plus_days(today, 2);
         let now = ldt(today, 12, 0, 0);
 
         // Event spans today → anchor+1: it is still running at the anchor.
-        let ev_ongoing = make_event_spanning(today, anchor + chrono::Duration::days(1));
+        let ev_ongoing = make_event_spanning(today, plus_days(anchor, 1));
 
         let evs = vec![ev_ongoing];
-        let by_day = bucket_events_from_anchor(&evs, anchor, now);
+        let by_day = bucket_events_from_anchor(&evs, anchor, &now);
 
         // Must be bucketed under anchor, not under today.
         assert!(
@@ -1478,18 +1665,15 @@ mod tests {
         // A multi-day event that ended before the anchor is fully past and
         // must be excluded from the list (issue #100: past events in the feed
         // must not pollute the Upcoming list).
-        let today = NaiveDate::from_ymd_opt(2026, 6, 17).unwrap();
-        let anchor = today + chrono::Duration::days(3);
+        let today = date(2026, 6, 17);
+        let anchor = plus_days(today, 3);
         let now = ldt(today, 12, 0, 0);
 
         // Event ended yesterday (before anchor).
-        let ev_past = make_event_spanning(
-            today - chrono::Duration::days(2),
-            today - chrono::Duration::days(1),
-        );
+        let ev_past = make_event_spanning(plus_days(today, -2), plus_days(today, -1));
 
         let evs = vec![ev_past];
-        let by_day = bucket_events_from_anchor(&evs, anchor, now);
+        let by_day = bucket_events_from_anchor(&evs, anchor, &now);
 
         assert!(
             by_day.is_empty(),
@@ -1502,15 +1686,15 @@ mod tests {
     /// the old `<` it leaked into the anchor section; with `<=` it is excluded.
     #[test]
     fn allday_event_ending_exactly_at_anchor_midnight_is_excluded() {
-        let anchor = NaiveDate::from_ymd_opt(2026, 6, 17).unwrap();
-        let yesterday = anchor - chrono::Duration::days(1);
+        let anchor = date(2026, 6, 17);
+        let yesterday = plus_days(anchor, -1);
         // `now` is 5 days after the browsed anchor, so this exercises the
         // midnight-of-anchor path, not the #389 live-clock one.
-        let now = ldt(anchor + chrono::Duration::days(5), 12, 0, 0);
+        let now = ldt(plus_days(anchor, 5), 12, 0, 0);
         // 1-day all-day event for yesterday: end = anchor 00:00.
         let ev_yesterday = make_allday_event(yesterday);
         let evs = [ev_yesterday];
-        let by_day = bucket_events_from_anchor(&evs, anchor, now);
+        let by_day = bucket_events_from_anchor(&evs, anchor, &now);
         assert!(
             by_day.is_empty(),
             "all-day event ending exactly at anchor midnight must be excluded"
@@ -1521,11 +1705,11 @@ mod tests {
     /// `end == anchor+1 00:00 > anchor_day_start` — it must be kept.
     #[test]
     fn allday_event_on_anchor_day_is_kept() {
-        let anchor = NaiveDate::from_ymd_opt(2026, 6, 17).unwrap();
-        let now = ldt(anchor + chrono::Duration::days(5), 12, 0, 0);
+        let anchor = date(2026, 6, 17);
+        let now = ldt(plus_days(anchor, 5), 12, 0, 0);
         let ev_anchor = make_allday_event(anchor);
         let evs = [ev_anchor];
-        let by_day = bucket_events_from_anchor(&evs, anchor, now);
+        let by_day = bucket_events_from_anchor(&evs, anchor, &now);
         assert!(
             by_day.contains_key(&anchor),
             "all-day event on the anchor day must appear in the list"
@@ -1534,9 +1718,9 @@ mod tests {
 
     #[test]
     fn anchor_empty_events_gives_empty_map() {
-        let anchor = NaiveDate::from_ymd_opt(2026, 6, 17).unwrap();
+        let anchor = date(2026, 6, 17);
         let now = ldt(anchor, 0, 0, 0);
-        let by_day = bucket_events_from_anchor(&[], anchor, now);
+        let by_day = bucket_events_from_anchor(&[], anchor, &now);
         assert!(by_day.is_empty());
     }
 
@@ -1547,12 +1731,12 @@ mod tests {
         // When anchor is today, an event that has fully ended relative to the
         // live clock must be hidden even though it's well after the anchor's
         // midnight (the pre-#389 cutoff).
-        let today = NaiveDate::from_ymd_opt(2026, 6, 17).unwrap();
+        let today = date(2026, 6, 17);
         let ev_earlier = make_event(today); // 09:00–10:00
         let now = ldt(today, 14, 0, 0); // 14:00 — event is long over.
 
         let evs = vec![ev_earlier];
-        let by_day = bucket_events_from_anchor(&evs, today, now);
+        let by_day = bucket_events_from_anchor(&evs, today, &now);
 
         assert!(
             by_day.is_empty(),
@@ -1564,12 +1748,12 @@ mod tests {
     fn anchor_today_now_threshold_keeps_in_progress_event() {
         // An event you're currently in (end > now) must stay visible until it
         // ends — the triage's chosen semantics (cutoff on `end`, not `start`).
-        let today = NaiveDate::from_ymd_opt(2026, 6, 17).unwrap();
+        let today = date(2026, 6, 17);
         let ev_in_progress = make_event(today); // 09:00–10:00
         let now = ldt(today, 9, 30, 0); // 09:30 — mid-event.
 
         let evs = vec![ev_in_progress];
-        let by_day = bucket_events_from_anchor(&evs, today, now);
+        let by_day = bucket_events_from_anchor(&evs, today, &now);
 
         assert!(
             by_day.contains_key(&today),
@@ -1581,12 +1765,12 @@ mod tests {
     fn anchor_today_event_ending_exactly_at_now_is_hidden() {
         // `end <= now` (not strict `<`) so an event ending at this instant
         // already reads as over, matching the anchor-midnight `<=` convention.
-        let today = NaiveDate::from_ymd_opt(2026, 6, 17).unwrap();
+        let today = date(2026, 6, 17);
         let ev = make_event(today); // ends 10:00
         let now = ldt(today, 10, 0, 0);
 
         let evs = vec![ev];
-        let by_day = bucket_events_from_anchor(&evs, today, now);
+        let by_day = bucket_events_from_anchor(&evs, today, &now);
 
         assert!(
             by_day.is_empty(),
@@ -1599,12 +1783,12 @@ mod tests {
         // Navigating to a past/other day (anchor != now's date) must keep the
         // midnight-of-anchor cutoff — browsing still shows that day's full
         // set even though the event is long over relative to the live clock.
-        let anchor = NaiveDate::from_ymd_opt(2026, 6, 10).unwrap();
+        let anchor = date(2026, 6, 10);
         let ev = make_event(anchor); // 09:00–10:00 on the browsed day.
-        let now = ldt(anchor + chrono::Duration::days(5), 14, 0, 0);
+        let now = ldt(plus_days(anchor, 5), 14, 0, 0);
 
         let evs = vec![ev];
-        let by_day = bucket_events_from_anchor(&evs, anchor, now);
+        let by_day = bucket_events_from_anchor(&evs, anchor, &now);
 
         assert!(
             by_day.contains_key(&anchor),
@@ -1619,7 +1803,7 @@ mod tests {
     // explicit zones instead: IANA ones from the host tzdb, and Havana's 2026
     // rules as a POSIX string (`tz_fixtures`).
 
-    use super::tz_fixtures::{havana, tzdb_zone_or_skip, utc, zoned};
+    use super::tz_fixtures::{fixed_offset_tzif, havana, tzdb_zone_or_skip, utc, zoned};
 
     #[test]
     fn browsing_a_day_whose_midnight_is_skipped_cuts_off_at_its_first_instant() {
@@ -1665,42 +1849,144 @@ mod tests {
         assert_eq!(browse_threshold(gap_now.date(), &gap_now), gap_now);
     }
 
-    /// The chrono ↔ jiff carry is exact both ways, to the nanosecond, and a
-    /// browsed day's cutoff reaches `bucket_events_from_anchor` as the
-    /// instant `browse_threshold` named.
+    /// Browsing a past day keeps an event that ended a second into it and
+    /// drops one that ended exactly at its start, to the second: the cutoff
+    /// `browse_threshold` names is the one `bucket_events_from_anchor`
+    /// compares with. (Until #1696 it crossed from jiff to chrono on the way,
+    /// and this pinned the crossing.)
     #[test]
-    fn the_cutoff_crosses_from_jiff_to_chrono_unchanged() {
-        let now = Local
-            .timestamp_opt(1_794_000_000, 123_456_789)
-            .single()
-            .unwrap();
-        let zoned_now = zoned_now(now).unwrap();
-        assert_eq!(zoned_now.timestamp().as_second(), 1_794_000_000);
-        assert_eq!(zoned_now.timestamp().subsec_nanosecond(), 123_456_789);
-        assert_eq!(local_of(zoned_now.timestamp()), Some(now));
-        assert_eq!(
-            local_of(jiff::Timestamp::new(-1, 999_999_999).unwrap()),
-            Some(
-                chrono::DateTime::from_timestamp(-1, 999_999_999)
-                    .unwrap()
-                    .with_timezone(&Local)
-            )
-        );
-        let day = NaiveDate::from_ymd_opt(2026, 11, 1).unwrap();
-        assert_eq!(civil_date(day), Some(jiff::civil::date(2026, 11, 1)));
-        // Browsing a past day keeps an event that ended a second into it and
-        // drops one that ended exactly at its start, whatever the zone.
-        let start =
-            local_of(browse_threshold(civil_date(day).unwrap(), &zoned_now).timestamp()).unwrap();
-        let ending = |end: DateTime<Local>| CalendarEvent {
+    fn a_browsed_day_cuts_off_exactly_at_its_start() {
+        let day = date(2026, 11, 1);
+        let now = ldt(date(2026, 11, 8), 14, 0, 0);
+        let start = browse_threshold(day, &now);
+        assert_eq!(start, calendar::local_midnight(day, now.time_zone()));
+        let ending = |end: ZonedDateTime| CalendarEvent {
+            start: end.checked_sub(SignedDuration::from_hours(1)).unwrap(),
             end,
-            start: end - chrono::Duration::hours(1),
             ..make_event(day)
         };
-        let evs = [ending(start), ending(start + chrono::Duration::seconds(1))];
-        let by_day = bucket_events_from_anchor(&evs, day, now);
-        let kept: Vec<_> = by_day.values().flatten().map(|e| e.end).collect();
-        assert_eq!(kept, vec![start + chrono::Duration::seconds(1)]);
+        let a_second_in = start.checked_add(SignedDuration::from_secs(1)).unwrap();
+        let evs = [ending(start.clone()), ending(a_second_in.clone())];
+        let by_day = bucket_events_from_anchor(&evs, day, &now);
+        let kept: Vec<_> = by_day.values().flatten().map(|e| e.end.clone()).collect();
+        assert_eq!(kept, vec![a_second_in]);
+    }
+
+    /// **The drawer's "today" and its cutoff come from one clock read**
+    /// (#1703 re-review): [`upcoming_plan`] takes today's date, the anchor
+    /// and the cutoff all from the `now` it is handed. Handed 21:00Z in
+    /// +03:17, a zone the test process is not in, it is already 2026-07-23
+    /// there: today and the anchor are the 23rd, an event in progress since
+    /// the 22nd (in that zone) is kept under the 23rd, and one that ended a
+    /// second before `now` is dropped. Until #1696 "today" was chrono's
+    /// `Local` and the cutoff jiff's cached zone, two reads; a plan reading
+    /// today anywhere but `now` fails every row here.
+    #[test]
+    fn the_upcoming_list_reads_today_and_its_cutoff_from_one_clock_read() {
+        let handed = jiff::tz::Offset::from_seconds(3 * 3600 + 17 * 60)
+            .unwrap()
+            .to_time_zone();
+        let at = |second: i64| {
+            utc(2026, 7, 22, 21)
+                .checked_add(SignedDuration::from_secs(second))
+                .unwrap()
+                .to_zoned_datetime(handed.clone())
+        };
+        let now = at(0);
+        assert_eq!(now.date(), date(2026, 7, 23), "fixture");
+        assert_ne!(
+            utc(2026, 7, 22, 21)
+                .to_zoned_datetime(TimeZone::system())
+                .date(),
+            now.date(),
+            "fixture: the system zone reads another date at that instant"
+        );
+        let in_progress = CalendarEvent {
+            uid: "in-progress".into(),
+            start: at(-1800),
+            end: at(1800),
+            ..make_event(date(2026, 7, 22))
+        };
+        let over = CalendarEvent {
+            uid: "over".into(),
+            start: at(-3600),
+            end: at(-1),
+            ..make_event(date(2026, 7, 22))
+        };
+        let evs = [in_progress, over];
+
+        let plan = upcoming_plan(&evs, None, &now);
+        assert_eq!((plan.today, plan.anchor), (date(2026, 7, 23), date(2026, 7, 23)));
+        let shown: Vec<(Date, Vec<&str>)> = plan
+            .by_day
+            .iter()
+            .map(|(day, evs)| (*day, evs.iter().map(|e| e.uid.as_str()).collect()))
+            .collect();
+        assert_eq!(shown, [(date(2026, 7, 23), vec!["in-progress"])]);
+
+        // A day the user picked is the anchor; today stays the clock's.
+        let plan = upcoming_plan(&evs, Some(date(2026, 7, 22)), &now);
+        assert_eq!((plan.today, plan.anchor), (date(2026, 7, 23), date(2026, 7, 22)));
+        assert_eq!(
+            plan.by_day.keys().copied().collect::<Vec<_>>(),
+            [date(2026, 7, 22)],
+            "browsing the 22nd shows both, from that day's start in the same zone"
+        );
+    }
+
+    const CLOCK_CHILD: &str = "TROLLSHELL_1696_DRAWER_CLOCK_CHILD";
+    const CLOCK_CHILD_OK: &str = "trollshell-1696-drawer-clock-child-reached-the-end";
+
+    /// **The drawer's clock reads the zone the host has now** ([`zoned_now`],
+    /// #1703 re-review): the Upcoming list's cutoff read jiff's cached system
+    /// zone, so for up to 5 minutes after a host time-zone change an
+    /// in-progress event could be hidden. The child runs with `TZ` naming a
+    /// scratch `TZif` file, as `/etc/localtime` names the host's: one read in
+    /// +01:00, then the file becomes a −05:00 zone, jiff still holds +01:00
+    /// (the child checks it), and the next read must be −05:00.
+    #[test]
+    fn the_drawer_clock_reads_the_zone_the_host_has_now() {
+        let dir = tempfile::tempdir().expect("a scratch dir");
+        let zone = dir.path().join("localtime");
+        std::fs::write(&zone, fixed_offset_tzif(3_600)).expect("write the zone");
+        let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+                "widgets::calendar::tests::drawer_clock_child",
+            ])
+            .env("TZ", &zone)
+            .env(CLOCK_CHILD, &zone)
+            .output()
+            .expect("re-exec the test binary");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains(CLOCK_CHILD_OK) && stdout.contains("1 passed"),
+            "--- stdout ---\n{stdout}\n--- stderr ---\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// The child half of the test above; a no-op outside its child.
+    #[test]
+    fn drawer_clock_child() {
+        let Some(zone) = std::env::var_os(CLOCK_CHILD) else {
+            return;
+        };
+        let zone = std::path::Path::new(&zone);
+        let offset = |seconds| jiff::tz::Offset::from_seconds(seconds).unwrap();
+        assert_eq!(zoned_now().offset(), offset(3_600), "a read in +01:00");
+        let next = zone.with_extension("next");
+        std::fs::write(&next, fixed_offset_tzif(-5 * 3_600)).expect("write the next zone");
+        std::fs::rename(&next, zone).expect("switch the zone");
+        assert_eq!(
+            TimeZone::system().to_offset(jiff::Timestamp::now()),
+            offset(3_600),
+            "fixture: jiff still holds the zone the last read took"
+        );
+        assert_eq!(zoned_now().offset(), offset(-5 * 3_600), "the next read, in -05:00");
+        println!("{CLOCK_CHILD_OK}");
     }
 
     const LOOKUP_CHILD: &str = "TROLLSHELL_CALENDAR_1441_LOOKUP_CHILD";
@@ -1834,40 +2120,39 @@ mod reentrancy_tests {
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
 
-    use chrono::{DateTime, Duration, Local, NaiveDate, TimeZone};
     use hytte::adw::{self, prelude::*};
     use hytte::gtk;
     use hytte::services::calendar::CalendarEvent;
+    use jiff::civil::Date;
+    use jiff::{SignedDuration, ZonedDateTime};
 
     use super::rebuild_upcoming_list;
 
-    type RowsTrack = Rc<RefCell<Vec<(NaiveDate, gtk::Widget)>>>;
+    type RowsTrack = Rc<RefCell<Vec<(Date, gtk::Widget)>>>;
     type PlaceholderTrack = Rc<RefCell<Option<adw::ActionRow>>>;
 
-    /// A local-time `DateTime<Local>` for a test's `now`/event boundaries.
+    /// A system-zone wall clock for a test's `now`/event boundaries.
     /// Kept separate from `mod tests::ldt` above: that module isn't gated on
     /// `system-tests`, this one is, and there's no third module either could
     /// `use super::` from without pulling the gate along.
-    fn ldt(date: NaiveDate, hour: u32, min: u32, sec: u32) -> DateTime<Local> {
-        Local
-            .from_local_datetime(
-                &date
-                    .and_hms_opt(hour, min, sec)
-                    .expect("valid wall-clock time"),
-            )
-            .single()
+    fn ldt(date: Date, hour: i8, min: i8, sec: i8) -> ZonedDateTime {
+        jiff::tz::TimeZone::system()
+            .to_ambiguous_zoned_datetime(date.at(hour, min, sec, 0))
+            .unambiguous()
             .expect("unambiguous local time")
     }
 
     /// A one-hour event starting 09:00 on `day` — the same shape as `mod
     /// tests::make_event`, duplicated locally for the reason above.
-    fn evt(uid: &str, day: NaiveDate) -> CalendarEvent {
+    fn evt(uid: &str, day: Date) -> CalendarEvent {
         let start = ldt(day, 9, 0, 0);
         CalendarEvent {
             uid: uid.to_owned(),
             summary: uid.to_owned(),
+            end: start
+                .checked_add(SignedDuration::from_hours(1))
+                .expect("in range"),
             start,
-            end: start + Duration::hours(1),
             location: None,
             all_day: false,
             calendar_name: "cal".to_owned(),
@@ -1903,7 +2188,7 @@ mod reentrancy_tests {
     fn rebuild_upcoming_list_tolerates_a_reentrant_rebuild_from_a_removed_row_destroy() {
         adw::init().expect("libadwaita init");
         let (group, rows_track, placeholder_track) = fresh();
-        let today = NaiveDate::from_ymd_opt(2026, 6, 17).expect("valid date");
+        let today = jiff::civil::date(2026, 6, 17);
         let now = ldt(today, 8, 0, 0);
         let evs = vec![evt("e1", today)];
 
@@ -1912,9 +2197,8 @@ mod reentrancy_tests {
             &rows_track,
             &placeholder_track,
             &evs,
-            today,
-            today,
-            now,
+            Some(today),
+            &now,
         );
         assert_eq!(
             rows_track.borrow().len(),
@@ -1939,6 +2223,7 @@ mod reentrancy_tests {
             let in_outer = Rc::clone(&in_outer);
             let fired_inside = Rc::clone(&fired_inside);
             let armed = Cell::new(true);
+            let now = now.clone();
             row.connect_destroy(move |_| {
                 if !armed.replace(false) {
                     return;
@@ -1949,9 +2234,8 @@ mod reentrancy_tests {
                     &rows_track,
                     &placeholder_track,
                     &evs,
-                    today,
-                    today,
-                    now,
+                    Some(today),
+                    &now,
                 );
             });
         }
@@ -1966,9 +2250,8 @@ mod reentrancy_tests {
             &rows_track,
             &placeholder_track,
             &evs,
-            today,
-            today,
-            now,
+            Some(today),
+            &now,
         );
         in_outer.set(false);
 
@@ -1997,7 +2280,7 @@ mod reentrancy_tests {
     fn rebuild_upcoming_list_tolerates_a_reentrant_rebuild_from_a_removed_placeholder_destroy() {
         adw::init().expect("libadwaita init");
         let (group, rows_track, placeholder_track) = fresh();
-        let today = NaiveDate::from_ymd_opt(2026, 6, 17).expect("valid date");
+        let today = jiff::civil::date(2026, 6, 17);
         let now = ldt(today, 8, 0, 0);
 
         rebuild_upcoming_list(
@@ -2005,9 +2288,8 @@ mod reentrancy_tests {
             &rows_track,
             &placeholder_track,
             &[],
-            today,
-            today,
-            now,
+            Some(today),
+            &now,
         );
         assert!(
             placeholder_track.borrow().is_some(),
@@ -2028,6 +2310,7 @@ mod reentrancy_tests {
             let in_outer = Rc::clone(&in_outer);
             let fired_inside = Rc::clone(&fired_inside);
             let armed = Cell::new(true);
+            let now = now.clone();
             placeholder.connect_destroy(move |_| {
                 if !armed.replace(false) {
                     return;
@@ -2038,9 +2321,8 @@ mod reentrancy_tests {
                     &rows_track,
                     &placeholder_track,
                     &[],
-                    today,
-                    today,
-                    now,
+                    Some(today),
+                    &now,
                 );
             });
         }
@@ -2054,9 +2336,8 @@ mod reentrancy_tests {
             &rows_track,
             &placeholder_track,
             &[],
-            today,
-            today,
-            now,
+            Some(today),
+            &now,
         );
         in_outer.set(false);
 
@@ -2099,18 +2380,17 @@ mod lifetime_tests {
     use std::rc::Rc;
     use std::time::Duration;
 
-    use chrono::{Datelike, Local};
     use hytte::adw::{self, prelude::*};
     use hytte::gtk::{self, glib};
 
-    use chrono::NaiveDate;
     use hytte::futures_signals::signal::Mutable;
     use hytte::prelude::bind;
     use hytte::services::calendar::CalendarEvent;
+    use jiff::civil::Date;
 
     use super::{
         DayCell, State, build_day_cell, build_day_grid, build_day_names_row, build_grid_header,
-        flash_row_highlight_for, refresh_upcoming_list, render,
+        flash_row_highlight_for, refresh_upcoming_list, render, year_month, zoned_now,
     };
     use super::{wire_clock_bind, wire_day_clicks};
 
@@ -2121,9 +2401,9 @@ mod lifetime_tests {
 
     /// A `State` shaped exactly as `build_block` builds one.
     fn fresh_state() -> State {
-        let today = Local::now().date_naive();
+        let today = zoned_now().date();
         State {
-            viewed: Rc::new(Cell::new((today.year(), today.month()))),
+            viewed: Rc::new(Cell::new(year_month(today))),
             selected: Rc::new(Cell::new(None)),
             today: Rc::new(Cell::new(today)),
             events: Rc::new(RefCell::new(Vec::new())),
@@ -2179,7 +2459,7 @@ mod lifetime_tests {
         let weak_group = group.downgrade();
         column.append(&group);
 
-        let rows_track: Rc<RefCell<Vec<(NaiveDate, gtk::Widget)>>> =
+        let rows_track: Rc<RefCell<Vec<(Date, gtk::Widget)>>> =
             Rc::new(RefCell::new(Vec::new()));
         let placeholder_track: Rc<RefCell<Option<adw::ActionRow>>> = Rc::new(RefCell::new(None));
 
@@ -2405,7 +2685,6 @@ mod lifetime_tests {
 /// a `gdk::Display` — hence the `system-tests` gate, like the modules above.
 #[cfg(all(test, feature = "system-tests"))]
 mod source_color_tests {
-    use chrono::{DateTime, Duration, Local, NaiveDate, TimeZone};
     use hytte::adw::{self, prelude::*};
     use hytte::gtk;
     use hytte::services::calendar::CalendarEvent;
@@ -2417,16 +2696,17 @@ mod source_color_tests {
 
     /// A one-hour event on a fixed day, with the source colour under test.
     fn evt(color: Option<&str>) -> CalendarEvent {
-        let day = NaiveDate::from_ymd_opt(2026, 6, 17).expect("valid date");
-        let start: DateTime<Local> = Local
-            .from_local_datetime(&day.and_hms_opt(9, 0, 0).expect("valid time"))
-            .single()
+        let start = jiff::tz::TimeZone::system()
+            .to_ambiguous_zoned_datetime(jiff::civil::date(2026, 6, 17).at(9, 0, 0, 0))
+            .unambiguous()
             .expect("unambiguous local time");
         CalendarEvent {
             uid: "e1".to_owned(),
             summary: "Standup".to_owned(),
+            end: start
+                .checked_add(jiff::SignedDuration::from_hours(1))
+                .expect("in range"),
             start,
-            end: start + Duration::hours(1),
             location: None,
             all_day: false,
             calendar_name: "Work".to_owned(),

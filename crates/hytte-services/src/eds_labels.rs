@@ -10,15 +10,18 @@
 //! `day month` vs `month day`) would silently make the calendar and tasks
 //! drawers disagree about how "the same date" reads, so this module is the
 //! one place both now import from.
+//!
+//! The dates are jiff's since #1696; the labels are byte for byte what the
+//! chrono version wrote, which the tests below pin literally and, until
+//! chrono leaves this crate (#1698), against chrono's own `%a %-d %b`.
 
-use chrono::{Datelike, NaiveDate};
+use jiff::civil::{Date, Weekday};
 
 /// Render a date as one of "Today", "Tomorrow", or `"Mon 14 Apr"` relative to
 /// `today`. Used by both the calendar drawer (event start/end) and the tasks
 /// drawer (a task's due date).
-pub(crate) fn short_date(d: NaiveDate, today: NaiveDate) -> String {
-    let delta = d.signed_duration_since(today).num_days();
-    match delta {
+pub(crate) fn short_date(d: Date, today: Date) -> String {
+    match days_between(today, d) {
         0 => "Today".to_string(),
         1 => "Tomorrow".to_string(),
         _ => format!(
@@ -30,19 +33,27 @@ pub(crate) fn short_date(d: NaiveDate, today: NaiveDate) -> String {
     }
 }
 
-pub(crate) fn weekday_short(w: chrono::Weekday) -> &'static str {
+/// The number of calendar days from `from` to `to`: negative when `to` is
+/// earlier. Calendar days, not elapsed time, so a 23- or 25-hour DST day
+/// still counts as one. What chrono's `signed_duration_since(..).num_days()`
+/// answered on two dates: jiff's civil days are exactly 24 hours each.
+pub(crate) fn days_between(from: Date, to: Date) -> i64 {
+    to.duration_since(from).as_hours() / 24
+}
+
+pub(crate) fn weekday_short(w: Weekday) -> &'static str {
     match w {
-        chrono::Weekday::Mon => "Mon",
-        chrono::Weekday::Tue => "Tue",
-        chrono::Weekday::Wed => "Wed",
-        chrono::Weekday::Thu => "Thu",
-        chrono::Weekday::Fri => "Fri",
-        chrono::Weekday::Sat => "Sat",
-        chrono::Weekday::Sun => "Sun",
+        Weekday::Monday => "Mon",
+        Weekday::Tuesday => "Tue",
+        Weekday::Wednesday => "Wed",
+        Weekday::Thursday => "Thu",
+        Weekday::Friday => "Fri",
+        Weekday::Saturday => "Sat",
+        Weekday::Sunday => "Sun",
     }
 }
 
-pub(crate) fn month_short(m: u32) -> &'static str {
+pub(crate) fn month_short(m: i8) -> &'static str {
     match m {
         1 => "Jan",
         2 => "Feb",
@@ -63,6 +74,7 @@ pub(crate) fn month_short(m: u32) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jiff::civil::date;
 
     /// **The byte-identity pin (#1172).** Before this module existed,
     /// `calendar.rs`'s `short_date` and `tasks.rs`'s `day_label` were two
@@ -77,35 +89,53 @@ mod tests {
     /// change a weekday/month abbreviation, and the last two assertions red.
     #[test]
     fn short_date_matches_the_pre_consolidation_output() {
-        let today = NaiveDate::from_ymd_opt(2026, 4, 1).expect("valid date");
+        let today = date(2026, 4, 1);
 
         assert_eq!(short_date(today, today), "Today");
-        assert_eq!(
-            short_date(today + chrono::Duration::days(1), today),
-            "Tomorrow"
-        );
+        assert_eq!(short_date(today.tomorrow().unwrap(), today), "Tomorrow");
 
         // 2026-04-15 is a Wednesday.
-        let far = NaiveDate::from_ymd_opt(2026, 4, 15).expect("valid date");
-        assert_eq!(short_date(far, today), "Wed 15 Apr");
+        assert_eq!(short_date(date(2026, 4, 15), today), "Wed 15 Apr");
 
         // A date before "today" (an overdue task, a past event edge) takes
         // the same weekday-form branch — there is no special "yesterday"
         // case at this layer (tasks.rs's `overdue_label` adds that on top).
-        let past = NaiveDate::from_ymd_opt(2026, 3, 20).expect("valid date");
-        assert_eq!(short_date(past, today), "Fri 20 Mar");
+        assert_eq!(short_date(date(2026, 3, 20), today), "Fri 20 Mar");
+        // The day after tomorrow, and a single-digit day across a year end.
+        assert_eq!(short_date(date(2026, 4, 3), today), "Fri 3 Apr");
+        assert_eq!(short_date(date(2027, 1, 4), date(2026, 12, 31)), "Mon 4 Jan");
+        assert_eq!(short_date(date(2027, 1, 1), date(2026, 12, 31)), "Tomorrow");
     }
 
+    /// The day counts the labels branch on, across a DST change (the EU's
+    /// 2026 spring-forward and fall-back days are 23 and 25 hours long, which
+    /// a count of elapsed time would get wrong) and a year end.
+    #[test]
+    fn days_between_counts_calendar_days() {
+        for (from, to, want) in [
+            (date(2026, 3, 28), date(2026, 3, 29), 1),
+            (date(2026, 3, 29), date(2026, 3, 30), 1),
+            (date(2026, 10, 25), date(2026, 10, 26), 1),
+            (date(2026, 10, 26), date(2026, 10, 25), -1),
+            (date(2026, 12, 31), date(2027, 1, 1), 1),
+            (date(2026, 7, 22), date(2026, 7, 15), -7),
+            (date(2026, 7, 22), date(2026, 7, 22), 0),
+            (date(2024, 2, 28), date(2024, 3, 1), 2),
+            (Date::MIN, Date::MAX, 7_304_483),
+        ] {
+            assert_eq!(days_between(from, to), want, "{from} -> {to}");
+        }
+    }
+
+    /// The weekday mapping, by jiff's own reading of a week of real dates
+    /// (2026-07-20 is a Monday), so a table that swapped two days fails here
+    /// as well as in the label pins.
     #[test]
     fn weekday_short_covers_every_day() {
-        use chrono::Weekday::{Fri, Mon, Sat, Sun, Thu, Tue, Wed};
-        assert_eq!(weekday_short(Mon), "Mon");
-        assert_eq!(weekday_short(Tue), "Tue");
-        assert_eq!(weekday_short(Wed), "Wed");
-        assert_eq!(weekday_short(Thu), "Thu");
-        assert_eq!(weekday_short(Fri), "Fri");
-        assert_eq!(weekday_short(Sat), "Sat");
-        assert_eq!(weekday_short(Sun), "Sun");
+        let names: Vec<&str> = (20..=26)
+            .map(|d| weekday_short(date(2026, 7, d).weekday()))
+            .collect();
+        assert_eq!(names, ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]);
     }
 
     #[test]
@@ -129,5 +159,37 @@ mod tests {
         }
         assert_eq!(month_short(0), "?");
         assert_eq!(month_short(13), "?");
+    }
+
+    /// Differential, until chrono leaves this crate (#1698): every day from
+    /// 1900 to 2100, labelled relative to a "today" at least two days away,
+    /// reads exactly what chrono's `%a %-d %b` wrote for it, and the "Today"
+    /// and "Tomorrow" branches fire where chrono's day count said 0 and 1.
+    #[test]
+    fn short_date_matches_chronos_strftime_for_every_day_of_two_centuries() {
+        use chrono::Datelike as _;
+        let mut day = date(1900, 1, 1);
+        let mut theirs = chrono::NaiveDate::from_ymd_opt(1900, 1, 1).unwrap();
+        let far = date(2200, 1, 1);
+        let mut checked = 0;
+        while day < date(2100, 1, 1) {
+            assert_eq!(
+                (i32::from(day.year()), i8::try_from(theirs.month()).unwrap()),
+                (theirs.year(), day.month()),
+                "the two calendars walk in step"
+            );
+            assert_eq!(
+                short_date(day, far),
+                theirs.format("%a %-d %b").to_string(),
+                "{day}"
+            );
+            let yesterday = day.yesterday().unwrap();
+            assert_eq!(short_date(day, yesterday), "Tomorrow", "{day}");
+            assert_eq!(short_date(day, day), "Today", "{day}");
+            day = day.tomorrow().unwrap();
+            theirs = theirs.succ_opt().unwrap();
+            checked += 1;
+        }
+        assert_eq!(checked, 73_049);
     }
 }

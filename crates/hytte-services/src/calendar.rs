@@ -500,8 +500,9 @@ fn scan_pass(
 /// already-overdue "Today". Both are jiff now and carry the zone they were
 /// read in, but a stale read would still put a host's zone change up to 5
 /// minutes behind, so this drops jiff's cache
-/// (`reset_system_time_zone_cache`) before it reads. The calendar drawer's
-/// clock reads it too (`widgets::calendar::zoned_now` in `trollshell`), once
+/// (`reset_system_time_zone_cache`) before it reads. The calendar drawer and
+/// the due picker read it too (`widgets::calendar::zoned_now` in
+/// `trollshell`), once per refresh or pick; the drawer's clock refreshes once
 /// a minute.
 ///
 /// **Once, handed down.** That cache is process-wide, and so is a reset of it:

@@ -47,7 +47,7 @@ serde.workspace = true
 serde_json.workspace = true
 # The durable grant store (grants.toml) + the ported places.toml station config.
 toml.workspace = true
-# RFC 3339 departure timestamps → unix seconds + `HH:MM`, and `Utc::now()` for
+# RFC 3339 departure timestamps → unix seconds + `HH:MM`, and `Timestamp::now()` for
 # token TTLs / audit timestamps.
 jiff.workspace = true
 # The broker socket server (UnixListener + line I/O) and the blocking-fetch

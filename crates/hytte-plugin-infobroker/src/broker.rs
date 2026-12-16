@@ -2302,6 +2302,8 @@ async fn run_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::grants::Grant;
+    use tokio::io::AsyncReadExt as _;
 
     /// `now_unix` is the plain Unix-epoch second count (what `Utc::now()
     /// .timestamp()` was): checked against `std`'s own epoch clock, which shares
@@ -2320,8 +2322,6 @@ mod tests {
         // A sanity floor in literal seconds: this is 2025 or later.
         assert!(ours > 1_735_689_600, "{ours}");
     }
-    use crate::grants::Grant;
-    use tokio::io::AsyncReadExt as _;
 
     fn store(grants: Vec<Grant>) -> GrantStore {
         GrantStore::from_grants(grants)

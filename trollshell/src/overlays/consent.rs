@@ -1071,22 +1071,41 @@ pub(crate) mod gtk_tests {
         panic!("no {label:?} button on the card");
     }
 
-    /// Press `Esc` on the card, through its own key controller.
-    fn escape(window: &gtk::Window) {
+    /// Press `key` on the card, through its own key controller. Answers what
+    /// the controller did with it: `true` if it stopped the key, `false` if it
+    /// let it on to the window's own bindings.
+    fn press(window: &gtk::Window, key: gdk::Key, modifiers: gdk::ModifierType) -> bool {
         let controller = window
             .observe_controllers()
             .into_iter()
             .filter_map(Result::ok)
             .find_map(|c| c.downcast::<gtk::EventControllerKey>().ok())
             .expect("the card has a key controller");
-        controller.emit_by_name::<bool>(
-            "key-pressed",
-            &[
-                &gdk::Key::Escape.into_glib(),
-                &0u32,
-                &gdk::ModifierType::empty(),
-            ],
+        controller.emit_by_name::<bool>("key-pressed", &[&key.into_glib(), &0u32, &modifiers])
+    }
+
+    /// Press `Esc` on the card, through its own key controller.
+    fn escape(window: &gtk::Window) {
+        assert!(
+            press(window, gdk::Key::Escape, gdk::ModifierType::empty()),
+            "the card's controller stops `Esc`"
         );
+    }
+
+    /// The window's focus widget, as `gtk_window_get_focus` reports it.
+    /// Disambiguated: `GtkWindowExt` and `RootExt` both carry `focus`.
+    fn focus_of(window: &gtk::Window) -> Option<gtk::Widget> {
+        gtk::prelude::GtkWindowExt::focus(window)
+    }
+
+    /// The label of the button holding `window`'s focus — `None` when the
+    /// focus is on nothing or on something that is not a button.
+    fn focused_button(window: &gtk::Window) -> Option<String> {
+        focus_of(window)?
+            .downcast::<gtk::Button>()
+            .ok()?
+            .label()
+            .map(Into::into)
     }
 
     fn a_dialog_may_raise() -> bool {
@@ -1277,6 +1296,86 @@ pub(crate) mod gtk_tests {
         assert!(
             rx.try_recv().is_err(),
             "nothing is decided for a card nobody saw out"
+        );
+    }
+
+    /// Annika's answer on #1601 (2026-12-16), both halves, on both cards.
+    /// "None, so you have to click": a card opens with **no** focus widget, so
+    /// a stray `Return` or `Space` has nothing to activate. "I'd prefer to tab
+    /// to the button": the buttons stay focusable, and GTK's own `Tab`
+    /// binding lands on one.
+    ///
+    /// `Tab` is driven the way GTK drives it: `GtkWindow` binds `Tab` and
+    /// `Shift+Tab` to its `move-focus` keybinding signal, emitted here with
+    /// the direction each key carries. That the card's own key controller lets
+    /// both keys through to those bindings — it stops `Esc` and nothing else
+    /// — is the other half, asserted through the controller itself. Each
+    /// direction starts from a freshly raised card, which is the state a
+    /// keyboard user meets.
+    ///
+    /// Measured under `xvfb-run`, from nothing focused: `Tab` lands on the
+    /// leftmost button, `Deny`, on both cards; `Shift+Tab` on the rightmost,
+    /// the card's affirmative end (`Always` on the grant card, `Approve` on
+    /// the approval card).
+    ///
+    /// Falsification: give the grant card `Always` back as its keyboard
+    /// default and the grant card's first assertion reds with `"Always"`;
+    /// delete the `set_focus(None)` arm in `request` and GTK's own initial
+    /// focus leaves `Deny` focused on both cards; make the buttons
+    /// `set_focusable(false)` and the `Tab` half reds; have the key controller
+    /// stop every key rather than only `Esc` and the controller half does.
+    #[gtk::test]
+    fn no_card_opens_focused_and_tab_reaches_its_buttons() {
+        let _mounted = Mounted::new();
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut id = 0;
+        for (choices, forward, backward) in [
+            (ConsentChoices::Grant, "Deny", "Always"),
+            (ConsentChoices::Approval, "Deny", "Approve"),
+        ] {
+            for (direction, lands_on) in [
+                (gtk::DirectionType::TabForward, forward),
+                (gtk::DirectionType::TabBackward, backward),
+            ] {
+                id += 1;
+                let card = raise(id, choices, &tx);
+                run_for(SHORT * 10);
+
+                assert!(
+                    focus_of(&card).is_none(),
+                    "{choices:?}: the card must open with nothing focused, found {:?} (button {:?})",
+                    focus_of(&card).map(|w| w.type_().name()),
+                    focused_button(&card),
+                );
+
+                for (key, modifiers) in [
+                    (gdk::Key::Tab, gdk::ModifierType::empty()),
+                    (gdk::Key::ISO_Left_Tab, gdk::ModifierType::SHIFT_MASK),
+                ] {
+                    assert!(
+                        !press(&card, key, modifiers),
+                        "{choices:?}: the card's controller must let {:?} through to the window's bindings",
+                        key.name(),
+                    );
+                }
+                assert!(is_up(), "{choices:?}: a Tab press must not end the card");
+
+                card.emit_move_focus(direction);
+                run_for(SHORT * 10);
+                assert_eq!(
+                    focused_button(&card).as_deref(),
+                    Some(lands_on),
+                    "{choices:?}: {direction:?} from nothing focused must land on a button"
+                );
+
+                escape(&card);
+                assert!(!is_up(), "{choices:?}: Esc gives the slot back");
+            }
+        }
+        let sent = rx.try_recv();
+        assert!(
+            sent.is_err(),
+            "focus moves and an Esc decide nothing, got {sent:?}"
         );
     }
 }

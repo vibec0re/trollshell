@@ -188,8 +188,9 @@ struct ApiLine {
 
 /// Parse a feed timestamp into the system zone. The accepted strings are
 /// jiff's `Timestamp` set, exactly what `hytte-plugin-departures`' filter
-/// accepts since #1693, so the native board and the plugin keep or drop the
-/// same rows (#1697).
+/// accepts since #1693, so the native board and the plugin accept the same
+/// timestamps (#1697). The 60 s grace after a departure is not shared: the
+/// plugin compares floored whole seconds, this code nanoseconds.
 fn parse_local(raw: &str) -> Option<ZonedDateTime> {
     let t: Timestamp = raw.parse().ok()?;
     Some(t.to_zoned_datetime(TimeZone::system()))

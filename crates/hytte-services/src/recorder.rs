@@ -61,7 +61,7 @@
 //!   provisions nothing (niri captures its own screenshots), so there was
 //!   nothing to mirror there.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
 
 use futures_signals::signal::{Mutable, Signal};
@@ -460,9 +460,7 @@ async fn start_recording(
         ));
         return;
     }
-    let path = output_path(&dir, &ZonedDateTime::now())
-        .to_string_lossy()
-        .into_owned();
+    let path = dir.join(recording_file_name_now()).to_string_lossy().into_owned();
 
     let args = recorder_args(&path, Some(&geometry), audio.get());
     match launch_unit(&path, &args).await {
@@ -1201,8 +1199,14 @@ fn output_file_name(now: &ZonedDateTime) -> String {
     format!("trollshell-recording-{}.mp4", now.strftime("%Y%m%d-%H%M%S"))
 }
 
-fn output_path(dir: &Path, now: &ZonedDateTime) -> PathBuf {
-    dir.join(output_file_name(now))
+/// The file name for a recording started now, in the *current* system zone.
+///
+/// jiff serves the zone from a cache, which the clock service resets once a
+/// minute; a recording is rare and named once, so it drops the cache first and
+/// a `timedatectl set-timezone` is seen at once (one read of the zone, ~10 us).
+fn recording_file_name_now() -> String {
+    jiff::tz::reset_system_time_zone_cache();
+    output_file_name(&ZonedDateTime::now())
 }
 
 /// Format an elapsed second count as `MM:SS`, or `H:MM:SS` past an hour.
@@ -1220,6 +1224,7 @@ fn format_elapsed(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     // ── format_elapsed ────────────────────────────────────────────────────────
 
@@ -1382,13 +1387,148 @@ mod tests {
         );
     }
 
+    // ── recording_file_name_now: the line that picks the zone ────────────────
+
+    const ZONE_CHILD: &str = "HYTTE_RECORDER_ZONE_CHILD";
+
+    /// +05:45 (Nepal) and -03:30 (Newfoundland): offsets nothing else in the
+    /// process could produce by accident.
+    const EAST: i32 = 5 * 3600 + 45 * 60;
+    const WEST: i32 = -(3 * 3600 + 30 * 60);
+
+    fn unix_now() -> i64 {
+        i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .unwrap()
+    }
+
+    /// `HHMM` of `unix` at `offset` seconds east of UTC.
+    fn hhmm(unix: i64, offset: i32) -> String {
+        let local = (unix + i64::from(offset)).rem_euclid(86_400);
+        format!("{:02}{:02}", local / 3600, local % 3600 / 60)
+    }
+
+    /// The `HHMM` a `trollshell-recording-YYYYMMDD-HHMMSS.mp4` name carries.
+    fn name_hhmm(name: &str) -> &str {
+        let time = name
+            .strip_prefix("trollshell-recording-")
+            .and_then(|r| r.get(9..15))
+            .expect("a timestamped name");
+        &time[..4]
+    }
+
+    /// A minimal `TZif` v2 file for a fixed offset (the shape `clock.rs`'s
+    /// tests build): one local time type, no transitions, a POSIX footer.
+    fn fixed_tzif(utoff: i32, abbr: &str, posix: &str) -> Vec<u8> {
+        let chars = format!("{abbr}\0");
+        let charcnt = u32::try_from(chars.len()).unwrap();
+        let mut out = Vec::new();
+        for _ in 0..2 {
+            out.extend_from_slice(b"TZif2");
+            out.extend_from_slice(&[0; 15]);
+            for count in [0, 0, 0, 0, 1, charcnt] {
+                out.extend_from_slice(&u32::to_be_bytes(count));
+            }
+            out.extend_from_slice(&utoff.to_be_bytes());
+            out.extend_from_slice(&[0, 0]);
+            out.extend_from_slice(chars.as_bytes());
+        }
+        out.push(b'\n');
+        out.extend_from_slice(posix.as_bytes());
+        out.push(b'\n');
+        out
+    }
+
+    fn write_zone(path: &Path, utoff: i32) {
+        let bytes = match utoff {
+            EAST => fixed_tzif(EAST, "NPT", "NPT-5:45"),
+            WEST => fixed_tzif(WEST, "NST", "NST3:30"),
+            other => unreachable!("no fixture for {other}"),
+        };
+        std::fs::write(path, bytes).expect("write the zone file TZ names");
+    }
+
+    /// Re-exec this test binary on `test` with `env`, and demand it ran exactly
+    /// that one test.
+    fn run_child(test: &str, env: &[(&str, &std::ffi::OsStr)]) {
+        let exe = std::env::current_exe().expect("this test binary's own path");
+        let mut cmd = std::process::Command::new(exe);
+        cmd.args(["--exact", "--nocapture", "--test-threads=1"])
+            .arg(test);
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().expect("re-exec this test binary");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "child failed\n{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // The filter must have matched: a child that ran 0 tests passes too.
+        assert!(stdout.contains("1 passed"), "{stdout}");
+    }
+
+    /// Under `TZ=<+0545>-5:45` the name's minute is the UTC minute + 45, which
+    /// UTC itself can never produce. `SystemTime` is read either side of the
+    /// call, so a minute rolling over between the reads cannot fail it.
     #[test]
-    fn output_path_joins_dir_and_name() {
-        let now = at(2026, 1, 2, 3, 4, 5);
-        let path = output_path(Path::new("/videos"), &now);
-        assert_eq!(
-            path,
-            Path::new("/videos/trollshell-recording-20260102-030405.mp4"),
+    fn the_recording_name_is_in_the_system_zone() {
+        if std::env::var_os(ZONE_CHILD).is_some() {
+            let before = unix_now();
+            let name = recording_file_name_now();
+            let after = unix_now();
+            let got = name_hhmm(&name);
+            assert!(
+                got == hhmm(before, EAST) || got == hhmm(after, EAST),
+                "{name}: wanted {} or {}",
+                hhmm(before, EAST),
+                hhmm(after, EAST)
+            );
+            return;
+        }
+        run_child(
+            "recorder::tests::the_recording_name_is_in_the_system_zone",
+            &[(ZONE_CHILD, "1".as_ref()), ("TZ", "<+0545>-5:45".as_ref())],
+        );
+    }
+
+    /// A zone changed before the call is the zone the name carries: jiff's
+    /// cache would otherwise serve the old one for up to a minute.
+    #[test]
+    fn a_zone_change_before_the_call_is_seen() {
+        if let Some(zone) = std::env::var_os(ZONE_CHILD) {
+            let zone = Path::new(&zone);
+            write_zone(zone, EAST);
+            // Prime jiff's cache with EAST, then move the zone under it.
+            assert_eq!(ZonedDateTime::now().offset().seconds(), EAST);
+            write_zone(zone, WEST);
+            assert_eq!(
+                ZonedDateTime::now().offset().seconds(),
+                EAST,
+                "jiff did not cache"
+            );
+            let before = unix_now();
+            let name = recording_file_name_now();
+            let after = unix_now();
+            let got = name_hhmm(&name);
+            assert!(
+                got == hhmm(before, WEST) || got == hhmm(after, WEST),
+                "{name}: still the old zone"
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().expect("a scratch dir");
+        let zone = dir.path().join("localtime");
+        // jiff reads whatever follows `zoneinfo/` in `TZ` as a tzdb name.
+        assert!(!zone.to_string_lossy().contains("zoneinfo/"));
+        run_child(
+            "recorder::tests::a_zone_change_before_the_call_is_seen",
+            &[(ZONE_CHILD, zone.as_os_str()), ("TZ", zone.as_os_str())],
         );
     }
 

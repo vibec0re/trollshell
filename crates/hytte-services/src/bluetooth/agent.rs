@@ -28,6 +28,7 @@ use futures_util::{FutureExt, Stream, StreamExt};
 use hytte_bus::{BusKind, SignalItem};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::oneshot;
 use zbus::OwnedObjectPath;
@@ -700,7 +701,8 @@ fn clear_banner_if(banner: &Mutable<Option<PairPrompt>>, id: u64) {
 ///
 /// The start-up registration goes out at once, without waiting for the owner
 /// subscription's match rule (#1680); the one that went out before the rule
-/// was in is made again once it is ([`agent_loop`]).
+/// was in is made again once it is, and on a timer for as long as it is not
+/// ([`agent_loop`], [`RULE_RECHECK`]).
 ///
 /// The `ownership` handle is passed in (created in `Service::start` and also
 /// stored in `BluetoothHandles`) to keep the interface alive for the duration
@@ -720,6 +722,52 @@ pub(super) async fn run_agent(_ownership: hytte_bus::OwnNameSignal) {
     )
     .await;
 }
+
+/// How long [`agent_loop`] waits, while the bus has not installed the owner
+/// rule, before it registers again to re-check bluetoothd (#1707 review,
+/// LOW-2).
+#[derive(Debug, Clone, Copy)]
+struct Recheck {
+    /// The wait before each of the first [`Self::quick`] re-checks.
+    first: Duration,
+    /// How many re-checks wait [`Self::first`]. Each one with no owner signal
+    /// since the last counts.
+    quick: u32,
+    /// The wait before every re-check after those.
+    then: Duration,
+}
+
+impl Recheck {
+    /// The wait before the next re-check, when `done` have gone out since
+    /// the last owner signal.
+    fn after(self, done: u32) -> Duration {
+        if done < self.quick {
+            self.first
+        } else {
+            self.then
+        }
+    }
+}
+
+/// The re-check's numbers: three 10 s waits, then a minute each, starting
+/// over on any owner signal.
+///
+/// - **10 s** is how long a bluetoothd that started in the gap, or one that a
+///   reconnect of the shell's own connection dropped the agent from, goes
+///   without the agent at first. That is short next to someone reaching for
+///   a pairing, and long next to the owner rule's own first `AddMatch`
+///   (`hytte-bus` retries it from 250 ms), so on a bus that installs the rule
+///   it is in long before the first re-check is due.
+/// - **Three** of them cover the first half-minute after a no-owner answer,
+///   which is when a bluetoothd starting beside the shell at boot turns up.
+/// - **A minute** after that bounds what a bus that never installs the rule
+///   costs: one `RegisterAgent` (and a `RequestDefaultAgent` while bluetoothd
+///   runs) a minute, each answered at once and logged at `debug!` only.
+const RULE_RECHECK: Recheck = Recheck {
+    first: Duration::from_secs(10),
+    quick: 3,
+    then: Duration::from_mins(1),
+};
 
 /// What one item of the bus's `NameOwnerChanged` stream means for the
 /// pairing agent's registration with bluetoothd.
@@ -814,10 +862,32 @@ fn agent_wake(item: &SignalItem) -> Option<AgentWake> {
 /// the wake came through it, so it is the start-up one that is repeated. (A
 /// `Resubscribed` marker is queued just before its rule reads as in again,
 /// so the registration it asks for can read as sent before the rule. That
-/// costs one repeat, not a missed owner.) The wait for the rule still has no
-/// deadline, but nothing is held up by it. A bus that
-/// never installs the rule leaves the agent unable to follow a bluetoothd
-/// restart, as it always did, and the device watch parks on the same rule
+/// costs one repeat, not a missed owner.)
+///
+/// The wait for the rule has no deadline, and nothing is held up by it.
+/// While it lasts, the registration is also made again on a timer
+/// ([`RULE_RECHECK`]: every 10 s for three times, then every minute, back to
+/// 10 s on any owner signal; #1707 review, LOW-2), with the pass the rule's
+/// repeat would have had. That is what keeps the agent registered on a bus
+/// that refuses the rule, where no owner change and no `Resubscribed` marker
+/// ever arrives:
+///
+/// - a bluetoothd that starts after a no-owner answer is registered with at
+///   the next re-check;
+/// - so is the one a reconnect of the shell's own connection left without
+///   the agent (bluetoothd keys agents by the caller's unique name, and the
+///   reconnect brings a new one).
+///
+/// Each re-check is sent `no_auto_start()` like every registration, so it
+/// starts nothing, and an `AlreadyExists` answer counts as registered
+/// ([`register_agent_once`]). On a bus that installs the rule it is in long
+/// before the first re-check is due, so the timer never fires.
+///
+/// One case is still open. If the rule was in when the last registration
+/// went out, and the bus refuses it after a reconnect of the shell's own
+/// connection, nothing tells this loop that the rule went: no re-check is
+/// due and no marker comes, and the agent is lost until the rule is back,
+/// as before #1680. The device watch parks on the same rule
 /// (`devices::wait_for_bluez`).
 async fn agent_loop<W, S, R, RF, H, HF>(
     rule: &W,
@@ -842,37 +912,63 @@ async fn agent_loop<W, S, R, RF, H, HF>(
     // How the last registration that ran to its end was answered, which
     // decides how its repeat is logged ([`Pass::repeating`]).
     let mut last = Answer::NotTaken;
+    // While the rule is out: when the next re-check is due, and how many
+    // have gone out since the last owner signal ([`RULE_RECHECK`]).
+    let mut recheck_due: Option<tokio::time::Instant> = None;
+    let mut rechecks: u32 = 0;
     loop {
         let Some(pass) = want.take() else {
             // Nothing owed: wait for a wake, and for the rule if the last
-            // registration went out before it.
+            // registration went out before it, re-checking on a timer until
+            // it is in.
             let item = if before_rule {
+                let due = *recheck_due.get_or_insert_with(|| {
+                    tokio::time::Instant::now() + RULE_RECHECK.after(rechecks)
+                });
                 tokio::select! {
                     // The rule first: once it is in, the repeat goes out
                     // before any owner item is weighed.
                     biased;
                     () = rule.subscribed() => {
                         before_rule = false;
+                        rechecks = 0;
                         want = Some(Pass::repeating(last));
                         continue;
                     }
                     item = owner_items.next() => item,
+                    () = tokio::time::sleep_until(due) => {
+                        rechecks = rechecks.saturating_add(1);
+                        tracing::debug!(
+                            rechecks,
+                            "bluetooth agent: the bus has not installed the owner rule; \
+                             registering again to re-check bluetoothd"
+                        );
+                        want = Some(Pass::repeating(last));
+                        continue;
+                    }
                 }
             } else {
                 owner_items.next().await
             };
             let Some(item) = item else { return };
             match agent_wake(&item) {
-                Some(AgentWake::Register) => want = Some(Pass::Owed),
+                Some(AgentWake::Register) => {
+                    rechecks = 0;
+                    want = Some(Pass::Owed);
+                }
                 Some(AgentWake::Gone) => {
                     tracing::warn!("org.bluez lost — will re-register agent on restart");
                     // It came through the rule, so the next owner will too.
                     before_rule = false;
+                    rechecks = 0;
                 }
                 None => {}
             }
             continue;
         };
+        // Each wait for the rule times its re-check from the registration
+        // before it.
+        recheck_due = None;
         before_rule = rule.subscribed().now_or_never().is_none();
         tracing::debug!(?pass, "bluetooth agent: registering with bluetoothd");
         let mut registering =
@@ -887,6 +983,7 @@ async fn agent_loop<W, S, R, RF, H, HF>(
                     let Some(item) = item else { return };
                     match agent_wake(&item) {
                         Some(AgentWake::Register) => {
+                            rechecks = 0;
                             want = Some(Pass::Owed);
                             break;
                         }
@@ -895,6 +992,7 @@ async fn agent_loop<W, S, R, RF, H, HF>(
                             // It came through the rule, so the next owner
                             // will too.
                             before_rule = false;
+                            rechecks = 0;
                             break;
                         }
                         None => {}
@@ -914,9 +1012,10 @@ enum Pass {
     /// "bluetooth pairing agent registered" line at `info!`.
     Owed,
     /// A registration made again because the one before it went out before
-    /// the bus had the owner rule (#1680), when bluetoothd took that one.
-    /// It nearly always holds the agent already, so a success is a `debug!`
-    /// rather than a second "registered" line.
+    /// the bus had the owner rule (#1680), when bluetoothd took that one:
+    /// once the rule is in, or on a re-check while it is not
+    /// ([`RULE_RECHECK`]). bluetoothd nearly always holds the agent already,
+    /// so a success is a `debug!` rather than a second "registered" line.
     ///
     /// Only after a registration bluetoothd took ([`Answer::Taken`]). One
     /// that met no owner is followed by a [`Self::Owed`] instead: a success
@@ -968,7 +1067,8 @@ enum Answer {
 /// answer means bluetoothd is not running: there is nothing to retry until
 /// it starts, and its `NameOwnerChanged` is what registers then (or
 /// [`agent_loop`]'s repeat, for a registration that went out before the bus
-/// had the owner rule, #1680). Until #1652
+/// had the owner rule, #1680, and its re-check while the bus does not have
+/// it, [`RULE_RECHECK`]). Until #1652
 /// the registration was sent plain. Its first attempt asks no `has_owner`
 /// (the attempt after a reconnect of the shell's own connection among them),
 /// so on a bus where bluetoothd had no owner that attempt started it.
@@ -993,7 +1093,7 @@ where
             Err(e) if e.is_no_owner() => {
                 tracing::debug!(
                     attempt,
-                    "bluetooth agent: bluetoothd is not running; registering when it starts"
+                    "bluetooth agent: bluetoothd is not running; waiting for it to start"
                 );
                 return Answer::NotTaken;
             }
@@ -1012,7 +1112,7 @@ where
                 tokio::time::sleep(after).await;
                 if matches!(has_owner().await, Ok(false)) {
                     tracing::debug!(
-                        "bluetooth agent: bluetoothd is not running; registering when it returns"
+                        "bluetooth agent: bluetoothd is not running; waiting for it to return"
                     );
                     return Answer::NotTaken;
                 }
@@ -1045,22 +1145,28 @@ fn log_registration(
     match report {
         retry::Report::Quiet => match pass {
             Pass::Owed => tracing::info!("bluetooth pairing agent registered"),
-            Pass::Repeat => tracing::debug!(
-                "bluetooth pairing agent registered again, now that the owner rule is in"
-            ),
+            // A repeat once the owner rule is in, or a re-check while it is
+            // not ([`agent_loop`]); a re-check is announced by its own
+            // `debug!` line first.
+            Pass::Repeat => tracing::debug!("bluetooth pairing agent registered again"),
         },
         retry::Report::Recovered => tracing::info!(
             failed_attempts = attempt.saturating_sub(1),
             "bluetooth pairing agent registered after earlier attempts failed"
         ),
+        // Until #1707's review this also said "and again whenever it changes
+        // hands". The agent learns of a new bluetoothd from the owner rule,
+        // or from the re-check while the rule is out ([`RULE_RECHECK`]), and
+        // from neither once a reconnect has cost it a rule it had
+        // ([`agent_loop`]'s open case), so the line says only what this
+        // registration does.
         retry::Report::Opened => tracing::warn!(
             attempt,
             retry_in_secs,
             %error,
             "bluetooth agent registration failed — bluetoothd cannot ask this shell to \
              confirm a pairing until it succeeds. Retrying with backoff while bluetoothd \
-             runs, and again whenever it changes hands; this line does not repeat while \
-             the failure does"
+             runs; this line does not repeat while the failure does"
         ),
         retry::Report::Repeating => tracing::debug!(
             attempt,
@@ -1995,7 +2101,9 @@ mod authorize_service_tests {
 /// the owner stream scripted.
 #[cfg(test)]
 mod registration_tests {
-    use super::{AgentWake, Answer, Pass, agent_loop, agent_wake, register_until_accepted};
+    use super::{
+        AgentWake, Answer, Pass, RULE_RECHECK, agent_loop, agent_wake, register_until_accepted,
+    };
     use crate::handshake::Handshake;
     use crate::retry;
     use hytte_bus::{BusError, SignalEvent, SignalItem};
@@ -2286,8 +2394,8 @@ mod registration_tests {
     /// and is taken although the bus has not installed the owner rule, with
     /// no question asked first (#1680). From #1652 until #1680 it waited for
     /// the rule, with no deadline, so a bus that refused the rule left a
-    /// running bluetoothd without an agent. Nothing more goes out while the
-    /// rule stays out.
+    /// running bluetoothd without an agent. Nothing more goes out before the
+    /// first re-check (`RULE_RECHECK`, whose own tests are below).
     ///
     /// **Falsification:** put `rule.subscribed().await` back in front of the
     /// start-up registration and no registration is made.
@@ -2317,8 +2425,8 @@ mod registration_tests {
                 1,
                 "the start-up registration waited for the owner rule"
             );
-            tokio::time::sleep(Duration::from_mins(1)).await;
-            assert_eq!(script.made(), 1, "nothing more while the rule is out");
+            tokio::time::sleep(RULE_RECHECK.first.saturating_sub(Duration::from_millis(2))).await;
+            assert_eq!(script.made(), 1, "nothing more before the first re-check");
             assert_eq!(questions.get(), 0, "no question before the registration");
         };
         tokio::select! {
@@ -2329,11 +2437,12 @@ mod registration_tests {
 
     /// With bluetoothd not running, the start-up registration meets no owner
     /// and ends, and the agent waits for bluetoothd to start (#1680). Nothing
-    /// is retried while the owner rule is out. Once it is in, the
-    /// registration is made once more, the re-check, which meets no owner
-    /// too. Then the `NameOwnerChanged` of the bluetoothd that starts
-    /// registers. No question is asked on the way: a no-owner answer already
-    /// says bluetoothd is not running.
+    /// is retried while the owner rule is out (the rule lands before the
+    /// first timed re-check is due, as it does on a bus that installs it).
+    /// Once it is in, the registration is made once more, the re-check, which
+    /// meets no owner too. Then the `NameOwnerChanged` of the bluetoothd that
+    /// starts registers. No question is asked on the way: a no-owner answer
+    /// already says bluetoothd is not running.
     ///
     /// **Falsification:** let a new owner not wake the waiting loop (its
     /// `AgentWake::Register` arm sets nothing) and the bluetoothd that starts
@@ -2359,7 +2468,7 @@ mod registration_tests {
         let check = async {
             tokio::time::sleep(Duration::from_millis(1)).await;
             assert_eq!(script.made(), 1, "the start-up registration");
-            tokio::time::sleep(Duration::from_secs(30)).await;
+            tokio::time::sleep(RULE_RECHECK.first / 2).await;
             assert_eq!(script.made(), 1, "a no-owner answer was retried");
             installed_tx.send_replace(true);
             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -2390,10 +2499,12 @@ mod registration_tests {
     /// answer and the owner rule's installation is not missed (#1680). Its
     /// `NameOwnerChanged` went out before the rule was in and reached nobody,
     /// so nothing on the stream says it started. Once the rule is in, the
-    /// registration is made again, and the new bluetoothd takes it.
+    /// registration is made again, and the new bluetoothd takes it. The rule
+    /// lands before the first timed re-check is due, so the repeat is the
+    /// rule's.
     ///
     /// **Falsification:** drop the repeat (`agent_loop`'s `rule.subscribed()`
-    /// arm owes no `Pass::Repeat`) and the agent is never registered with it.
+    /// arm owes nothing) and the agent is not registered with it.
     #[tokio::test(start_paused = true)]
     async fn a_bluetoothd_that_starts_before_the_owner_rule_is_in_is_registered_with() {
         let script = Script::new([Err(no_owner()), Ok(())]);
@@ -2412,7 +2523,7 @@ mod registration_tests {
             tokio::time::sleep(Duration::from_millis(1)).await;
             assert_eq!(script.made(), 1, "the start-up registration");
             // bluetoothd starts now; its `NameOwnerChanged` is lost.
-            tokio::time::sleep(Duration::from_secs(30)).await;
+            tokio::time::sleep(RULE_RECHECK.first / 2).await;
             installed_tx.send_replace(true);
             tokio::time::sleep(Duration::from_millis(1)).await;
             assert_eq!(
@@ -2538,8 +2649,8 @@ mod registration_tests {
     ///
     /// **Falsification:** read every refusal as no owner
     /// (`register_until_accepted`'s no-owner arm on any `Err`) and the
-    /// registration ends at the first refusal and waits for a rule that
-    /// never comes.
+    /// registration ends at the first refusal, to wait for a rule that never
+    /// comes and a re-check that is not due yet.
     #[tokio::test(start_paused = true)]
     async fn a_refusal_that_is_not_no_owner_is_retried_without_the_owner_rule() {
         let script = Script::new([
@@ -2570,12 +2681,166 @@ mod registration_tests {
                 "two refusals retried on the ramp, then the one it took"
             );
             assert_eq!(questions.get(), 2, "one question before each retry");
-            tokio::time::sleep(Duration::from_mins(1)).await;
-            assert_eq!(script.made(), 3, "nothing more while the rule is out");
+            tokio::time::sleep(RULE_RECHECK.first.saturating_sub(Duration::from_millis(2))).await;
+            assert_eq!(script.made(), 3, "nothing more before the first re-check");
         };
         tokio::select! {
             () = looping => panic!("the loop never ends while its stream is open"),
             () = check => {}
+        }
+    }
+
+    /// On a bus that refuses the owner rule, a bluetoothd that starts after
+    /// the start-up registration met no owner is registered with at the first
+    /// re-check (#1707 review, LOW-2). No owner change and no marker ever
+    /// comes on such a bus, so before the re-check the agent waited for the
+    /// rule for good. The re-check of a registration that met no owner is a
+    /// `Pass::Owed`, so the bluetoothd that takes it is said at `info!`.
+    ///
+    /// **Falsification:** remove the timer arm from `agent_loop`'s wait for
+    /// the rule and the bluetoothd is never registered with.
+    #[tokio::test(start_paused = true)]
+    async fn on_a_bus_that_refuses_the_owner_rule_a_bluetoothd_that_starts_is_registered_with() {
+        let script = Script::new([Err(no_owner()), Ok(())]);
+        let (_never, installed_rx) = tokio::sync::watch::channel(false);
+        let rule = Gated(installed_rx);
+        let (_tx, mut items) = futures_channel::mpsc::unbounded::<SignalItem>();
+        let (captured, guard) = hytte_config::test_support::capture();
+
+        let looping = agent_loop(
+            &rule,
+            &mut items,
+            || script.register(),
+            || async { Ok(true) },
+            TEST_RAMP,
+        );
+        let check = async {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            assert_eq!(script.made(), 1, "the start-up registration");
+            // bluetoothd starts now, and nothing on the stream says so.
+            tokio::time::sleep(RULE_RECHECK.first.saturating_sub(Duration::from_millis(2))).await;
+            assert_eq!(script.made(), 1, "a re-check before it was due");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            assert_eq!(
+                script.made(),
+                2,
+                "the bluetoothd that started was not re-checked"
+            );
+        };
+        tokio::select! {
+            () = looping => panic!("the loop never ends while its stream is open"),
+            () = check => {}
+        }
+        drop(guard);
+        assert_eq!(
+            captured.messages_at(tracing::Level::INFO),
+            ["bluetooth pairing agent registered"]
+        );
+    }
+
+    /// The re-check backs off: three at `RULE_RECHECK.first`, then one every
+    /// `RULE_RECHECK.then`, so a bus that never installs the owner rule costs
+    /// a registration a minute rather than one every 10 s for good (#1707
+    /// review, LOW-2). Any owner signal starts the ramp over. bluetoothd holds
+    /// the agent throughout, as on a bus that refuses the rule with
+    /// bluetoothd running, where each re-check is answered `AlreadyExists`.
+    ///
+    /// **Falsification:** never back off (`Recheck::after` always `first`)
+    /// and the fourth re-check comes 10 s after the third; leave `rechecks`
+    /// alone on an owner signal and the first re-check after it waits a
+    /// minute.
+    #[tokio::test(start_paused = true)]
+    async fn the_recheck_backs_off_and_starts_over_on_an_owner_signal() {
+        let start = tokio::time::Instant::now();
+        let made = RefCell::new(Vec::<Duration>::new());
+        let (_never, installed_rx) = tokio::sync::watch::channel(false);
+        let rule = Gated(installed_rx);
+        let (tx, mut items) = futures_channel::mpsc::unbounded::<SignalItem>();
+        let (first, then) = (RULE_RECHECK.first, RULE_RECHECK.then);
+        // A registration at `from`, then three quick re-checks and a slow one.
+        let ramp = |from: Duration| {
+            [
+                from,
+                from + first,
+                from + first * 2,
+                from + first * 3,
+                from + first * 3 + then,
+            ]
+        };
+        // While the sixth re-check is waited for: a minute, so 10 s in.
+        let signal = first * 3 + then * 2 + first;
+
+        let looping = agent_loop(
+            &rule,
+            &mut items,
+            || {
+                made.borrow_mut().push(start.elapsed());
+                async { Ok(()) }
+            },
+            || async { Ok(true) },
+            TEST_RAMP,
+        );
+        let check = async {
+            tokio::time::sleep_until(start + signal).await;
+            // bluetoothd changes hands.
+            tx.unbounded_send(noc_item("org.bluez", ":1.6", ":1.7"))
+                .expect("loop is listening");
+            tokio::time::sleep_until(start + signal + first * 3 + then + Duration::from_millis(1))
+                .await;
+        };
+        tokio::select! {
+            () = looping => panic!("the loop never ends while its stream is open"),
+            () = check => {}
+        }
+        let mut expected = ramp(Duration::ZERO).to_vec();
+        expected.push(first * 3 + then * 2);
+        expected.extend(ramp(signal));
+        assert_eq!(*made.borrow(), expected);
+    }
+
+    /// On a bus that installs the owner rule the re-check never fires (#1707
+    /// review, LOW-2). The rule lands while the start-up registration is
+    /// answered, as on a fresh connection (`hytte-bus` first retries the
+    /// `AddMatch` 250 ms in), its repeat goes out with the rule in, and from
+    /// then on the loop waits on the owner stream alone. Both answers
+    /// bluetoothd can give are covered: it is running, or it is not.
+    ///
+    /// **Falsification:** arm the re-check in every wait, not only in the
+    /// wait for the rule, and a registration goes out 10 s after the repeat.
+    #[tokio::test(start_paused = true)]
+    async fn on_a_bus_that_installs_the_owner_rule_the_recheck_never_fires() {
+        for (case, answers) in [
+            ("bluetoothd running", [Ok(()), Ok(())]),
+            ("bluetoothd stopped", [Err(no_owner()), Err(no_owner())]),
+        ] {
+            let script = Script::new(answers);
+            let (installed_tx, installed_rx) = tokio::sync::watch::channel(false);
+            let rule = Gated(installed_rx);
+            let (_tx, mut items) = futures_channel::mpsc::unbounded::<SignalItem>();
+
+            let looping = agent_loop(
+                &rule,
+                &mut items,
+                || script.register(),
+                || async { Ok(true) },
+                TEST_RAMP,
+            );
+            let check = async {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                installed_tx.send_replace(true);
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                assert_eq!(
+                    script.made(),
+                    2,
+                    "{case}: the start-up registration and its repeat"
+                );
+                tokio::time::sleep(RULE_RECHECK.then * 10).await;
+                assert_eq!(script.made(), 2, "{case}: a re-check with the rule in");
+            };
+            tokio::select! {
+                () = looping => panic!("the loop never ends while its stream is open"),
+                () = check => {}
+            }
         }
     }
 

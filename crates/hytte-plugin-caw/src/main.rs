@@ -366,17 +366,17 @@ impl Plugin for Caw {
                             break;
                         }
                         let Some(at_mins) = cfg.time else { continue };
-                        let now = chrono::Local::now();
+                        let now = jiff::ZonedDateTime::now();
                         if !briefing::should_brief(
-                            briefing::minutes_of_day(&now),
-                            now.date_naive(),
+                            briefing::minutes_of_day(&now.time()),
+                            now.date(),
                             at_mins,
                             stamp.last(),
                             locked,
                         ) {
                             continue;
                         }
-                        stamp.mark(now.date_naive());
+                        stamp.mark(now.date());
                         // #1262: ask the bridge for the quota reading and wait
                         // for the one answer, draining the lane's other traffic
                         // meanwhile. A one-shot at briefing time, not a poll —

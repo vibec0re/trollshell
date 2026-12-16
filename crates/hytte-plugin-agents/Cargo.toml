@@ -51,7 +51,7 @@ tokio = { workspace = true, default-features = false, features = [
 ] }
 # `status_set_at` is RFC 3339 UTC on the wire; parsed at render time into the
 # panel's age label.
-chrono.workspace = true
+jiff.workspace = true
 # The swarm's roster over HTTPS (`swarm.rs`): the same blocking `ureq` +
 # `spawn_blocking` idiom as the weather/departures/caw plugins, with `rustls`
 # for the gateway's TLS. Already resolved for those, so no new `Cargo.lock`

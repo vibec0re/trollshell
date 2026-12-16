@@ -41,7 +41,7 @@ ureq = { workspace = true, features = ["rustls"] }
 toml.workspace = true
 # Local wall-clock for the briefing trigger (once a day, at a set hour) and
 # RFC 3339 departure timestamps → "in N min". `clock` for `Local::now()`.
-chrono = { workspace = true, features = ["clock", "std"] }
+jiff.workspace = true
 
 [dev-dependencies]
 # `macros` + `test-util` for `await_usage`'s two `#[tokio::test]`s (#1262): the

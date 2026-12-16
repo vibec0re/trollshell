@@ -25,7 +25,6 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Deserialize;
 
 use crate::hive::client::MAX_ANSWER_BYTES;
@@ -636,8 +635,8 @@ impl From<SwarmRow> for AgentStatusRow {
             status_text: snapshot.as_ref().and_then(|s| s.status_text.clone()),
             status_set_at: snapshot
                 .and_then(|s| s.status_set_at)
-                .and_then(|secs| DateTime::<Utc>::from_timestamp(secs, 0))
-                .map(|at| at.to_rfc3339_opts(SecondsFormat::Secs, true)),
+                .and_then(|secs| jiff::Timestamp::from_second(secs).ok())
+                .map(|at| at.strftime("%Y-%m-%dT%H:%M:%SZ").to_string()),
             // Only a fresh report can be behind the declaration: a quiet one
             // says nothing about now, so a declaration set against it would
             // read `starting...` for as long as the hive stayed silent.
@@ -799,6 +798,36 @@ mod tests {
         rows.iter()
             .find(|r| r.name == name)
             .unwrap_or_else(|| panic!("no row for {name}"))
+    }
+
+    /// The written `…Z` form as literal bytes at the edges: the epoch, a
+    /// single-digit month/day/hour, and the last second of a year.
+    #[test]
+    fn a_status_time_is_written_as_second_precision_rfc3339_utc_literally() {
+        let written = |secs: i64| {
+            let body = format!(
+                r#"[{{"name":"a","hive":"h","freshness":"fresh",
+                    "snapshot":{{"status_set_at":{secs},"running":true}},"wanted":"up"}}]"#
+            );
+            rows(body.as_bytes()).expect("a roster")[0]
+                .status_set_at
+                .clone()
+        };
+        assert_eq!(written(0).as_deref(), Some("1970-01-01T00:00:00Z"));
+        assert_eq!(
+            written(1_767_225_599).as_deref(),
+            Some("2025-12-31T23:59:59Z")
+        );
+        assert_eq!(
+            written(1_788_775_200).as_deref(),
+            Some("2026-09-07T10:00:00Z")
+        );
+        assert_eq!(
+            written(1_767_228_065).as_deref(),
+            Some("2026-01-01T00:41:05Z")
+        );
+        // Out of range: no label, never a panic.
+        assert_eq!(written(i64::MAX), None);
     }
 
     #[test]

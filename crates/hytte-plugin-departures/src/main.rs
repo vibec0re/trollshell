@@ -337,8 +337,31 @@ fn hhmm(iso: &str) -> String {
 /// The wall clock as `(unix seconds, RFC 3339 local)` — the stand-in for the
 /// host's `Clock` push before its first one has arrived.
 fn wall_clock() -> (i64, String) {
-    let now = chrono::Local::now();
-    (now.timestamp(), now.to_rfc3339())
+    let now = jiff::ZonedDateTime::now();
+    (now.timestamp().as_second(), rfc3339_autosi(&now))
+}
+
+/// `now` as RFC 3339 with a numeric offset, the fraction spelled the way the
+/// host's `ClockState.iso` (`chrono`'s `to_rfc3339()`) spells it: none when
+/// zero, else exactly 3, 6 or 9 digits, whichever is the shortest that is
+/// exact. jiff's own `%.f` trims trailing zeros instead (`.5` where the host
+/// prints `.500`), so the fraction is padded by hand.
+fn rfc3339_autosi(now: &jiff::ZonedDateTime) -> String {
+    let ns = now.subsec_nanosecond();
+    let frac = if ns == 0 {
+        String::new()
+    } else if ns % 1_000_000 == 0 {
+        format!(".{:03}", ns / 1_000_000)
+    } else if ns % 1_000 == 0 {
+        format!(".{:06}", ns / 1_000)
+    } else {
+        format!(".{ns:09}")
+    };
+    format!(
+        "{}{frac}{}",
+        now.strftime("%Y-%m-%dT%H:%M:%S"),
+        now.strftime("%:z")
+    )
 }
 
 /// The empty-board line, naming the backend the board was configured with
@@ -938,15 +961,15 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::DateTime;
 
     /// Unix seconds for an RFC 3339 instant — the test analogue of the native
     /// widget's `at(h, m, s)` helper, timezone-pinned so it doesn't shift with
     /// the machine tz.
     fn ts(rfc3339: &str) -> i64 {
-        DateTime::parse_from_rfc3339(rfc3339)
+        rfc3339
+            .parse::<jiff::Timestamp>()
             .expect("valid rfc3339")
-            .timestamp()
+            .as_second()
     }
 
     /// A fixed reference "now": 2030-01-01T16:00:00+01:00.
@@ -970,6 +993,32 @@ mod tests {
     fn fresh() -> (Board, CmdReceiver<Cmd>) {
         let (tx, rx) = hytte_plugin::cmd_channel();
         (Board::init(tx), rx)
+    }
+
+    /// The fallback `iso` spells the fraction like the host's `to_rfc3339()`:
+    /// none, or exactly 3, 6 or 9 digits (jiff alone would print `.5`).
+    #[test]
+    fn the_fallback_iso_pads_its_fraction_like_the_hosts_rfc3339() {
+        let at = |nanos: i32| {
+            jiff::Timestamp::new(1_893_512_520, nanos)
+                .expect("in range")
+                .to_zoned_datetime(jiff::tz::offset(1).to_time_zone())
+        };
+        assert_eq!(rfc3339_autosi(&at(0)), "2030-01-01T16:42:00+01:00");
+        assert_eq!(
+            rfc3339_autosi(&at(500_000_000)),
+            "2030-01-01T16:42:00.500+01:00"
+        );
+        assert_eq!(
+            rfc3339_autosi(&at(123_450_000)),
+            "2030-01-01T16:42:00.123450+01:00"
+        );
+        assert_eq!(
+            rfc3339_autosi(&at(1)),
+            "2030-01-01T16:42:00.000000001+01:00"
+        );
+        // `hhmm` reads the wall clock back out of exactly this string.
+        assert_eq!(hhmm(&rfc3339_autosi(&at(500_000_000))), "16:42");
     }
 
     // ── relative_label / lead_label (leave-by) — ported edge cases ────────────

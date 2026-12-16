@@ -49,7 +49,7 @@ serde_json.workspace = true
 toml.workspace = true
 # RFC 3339 departure timestamps → unix seconds + `HH:MM`, and `Utc::now()` for
 # token TTLs / audit timestamps.
-chrono.workspace = true
+jiff.workspace = true
 # The broker socket server (UnixListener + line I/O) and the blocking-fetch
 # offload. `net` for the listener, `io-util` for the buffered line read/write,
 # `rt` for `spawn`/`spawn_blocking`, `macros` for `select!`. The workspace

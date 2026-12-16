@@ -40,7 +40,6 @@
 
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use hytte_config::places::{self, Place};
 use hytte_plugin::CmdReceiver;
 use hytte_plugin::poll::{Gate, Wake};
@@ -184,12 +183,18 @@ fn into_row(row: ApiDeparture, now_unix: i64) -> Option<Row> {
 
     let planned_raw = row.planned_when.as_deref()?;
     // Require a parseable plannedWhen, same as the native filter.
-    if DateTime::parse_from_rfc3339(planned_raw).is_err() {
+    if planned_raw.parse::<jiff::Timestamp>().is_err() {
         return None;
     }
     let actual_raw = row.when.as_deref().unwrap_or(planned_raw);
-    let actual = DateTime::parse_from_rfc3339(actual_raw).ok()?;
-    let actual_unix = actual.timestamp();
+    let actual_unix = actual_raw.parse::<jiff::Timestamp>().ok()?.as_second();
+    // The departure's *own* offset, as written: the wall clock the feed
+    // printed, not the machine's. (A bare `Timestamp` would lose it.)
+    let hhmm = jiff::fmt::temporal::Pieces::parse(actual_raw)
+        .ok()?
+        .time()?
+        .strftime("%H:%M")
+        .to_string();
 
     // Drop departures more than 60 s in the past.
     if actual_unix < now_unix - 60 {
@@ -212,7 +217,7 @@ fn into_row(row: ApiDeparture, now_unix: i64) -> Option<Row> {
     Some(Row {
         line: line_name,
         direction,
-        hhmm: actual.format("%H:%M").to_string(),
+        hhmm,
         actual_unix,
         delay_minutes,
         cancelled: row.cancelled,
@@ -440,7 +445,7 @@ fn fetch_departures(
         .limit(4 * 1024 * 1024)
         .read_to_string()
         .map_err(|e| format!("body: {e}"))?;
-    parse_response(&body, Utc::now().timestamp())
+    parse_response(&body, jiff::Timestamp::now().as_second())
 }
 
 /// One full refresh: (re)load config, fetch, filter, stamp the walk budget, and
@@ -528,9 +533,10 @@ mod tests {
     use super::*;
 
     fn ts(rfc3339: &str) -> i64 {
-        DateTime::parse_from_rfc3339(rfc3339)
+        rfc3339
+            .parse::<jiff::Timestamp>()
             .expect("valid rfc3339")
-            .timestamp()
+            .as_second()
     }
 
     /// Before every fixture row (all 16:42–16:50+01:00).
@@ -575,6 +581,31 @@ mod tests {
         assert_eq!(r.trip_id, "trip-1-ontime");
         assert_eq!(r.hhmm, "16:42");
         assert_eq!(r.actual_unix, ts("2030-01-01T16:42:00+01:00"));
+    }
+
+    /// `HH:MM` is the feed's own offset as written, never the host's zone: the
+    /// same instant spelled in four offsets keeps four different clocks, with
+    /// one `actual_unix`.
+    #[test]
+    fn hhmm_is_printed_in_the_feeds_own_offset_not_the_hosts() {
+        let row_at = |when: &str| {
+            let mut wire = nth_wire_row(0);
+            wire.planned_when = Some(when.to_owned());
+            wire.when = Some(when.to_owned());
+            into_row(wire, now_before()).expect("kept")
+        };
+        // 2030-01-01T15:42:00Z in each spelling.
+        let utc = row_at("2030-01-01T15:42:00Z");
+        let berlin = row_at("2030-01-01T16:42:00+01:00");
+        let east = row_at("2030-01-02T01:12:00+09:30");
+        let west = row_at("2030-01-01T10:42:00-05:00");
+        assert_eq!(utc.hhmm, "15:42");
+        assert_eq!(berlin.hhmm, "16:42");
+        assert_eq!(east.hhmm, "01:12");
+        assert_eq!(west.hhmm, "10:42");
+        for r in [&utc, &berlin, &east, &west] {
+            assert_eq!(r.actual_unix, 1_893_512_520);
+        }
     }
 
     #[test]

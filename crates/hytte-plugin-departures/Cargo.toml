@@ -46,7 +46,7 @@ hytte-config = { path = "../hytte-config" }
 toml.workspace = true
 # RFC 3339 departure timestamps → unix seconds + `HH:MM`. `clock` for the
 # fetch-time `Utc::now()` that prunes already-departed rows.
-chrono.workspace = true
+jiff.workspace = true
 
 [dev-dependencies]
 # `$HOME`/`$XDG_CONFIG_DIRS` are what resolve the config layers, and the

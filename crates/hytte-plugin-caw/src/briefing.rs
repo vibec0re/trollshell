@@ -38,8 +38,8 @@
 
 use std::path::PathBuf;
 
-use chrono::{Datelike, NaiveDate, Timelike};
 use hytte_ai_providers::{ChatOpts, Message, Provider, owner};
+use jiff::civil::{Date, Time};
 
 use crate::ingredients::{self, EventBrief, Ingredients};
 use crate::usage::UsageBrief;
@@ -185,19 +185,14 @@ fn resolve_provider(
 // ── The trigger ──────────────────────────────────────────────────────────────
 
 /// `t`'s minutes since local midnight (`0..=1439`).
-pub(crate) fn minutes_of_day(t: &impl Timelike) -> u16 {
-    u16::try_from(t.hour() * 60 + t.minute()).unwrap_or(0)
+pub(crate) fn minutes_of_day(t: &Time) -> u16 {
+    u16::try_from(i32::from(t.hour()) * 60 + i32::from(t.minute())).unwrap_or(0)
 }
 
 /// Whether the briefing is due **now**: not yet briefed `today`, and `now_mins`
 /// sits inside the `[at_mins, at_mins + WINDOW_MINS)` same-day window. Pure —
 /// the caller supplies the clock.
-pub(crate) fn is_due(
-    now_mins: u16,
-    today: NaiveDate,
-    at_mins: u16,
-    last_briefed: Option<NaiveDate>,
-) -> bool {
+pub(crate) fn is_due(now_mins: u16, today: Date, at_mins: u16, last_briefed: Option<Date>) -> bool {
     if last_briefed == Some(today) {
         return false;
     }
@@ -213,9 +208,9 @@ pub(crate) fn is_due(
 /// caller supplies the clock and the live lock state.
 pub(crate) fn should_brief(
     now_mins: u16,
-    today: NaiveDate,
+    today: Date,
     at_mins: u16,
-    last_briefed: Option<NaiveDate>,
+    last_briefed: Option<Date>,
     locked: bool,
 ) -> bool {
     !locked && is_due(now_mins, today, at_mins, last_briefed)
@@ -226,7 +221,7 @@ pub(crate) fn should_brief(
 /// session restart never re-caws the same morning.
 pub(crate) struct Stamp {
     path: PathBuf,
-    last: Option<NaiveDate>,
+    last: Option<Date>,
 }
 
 impl Stamp {
@@ -249,13 +244,13 @@ impl Stamp {
     }
 
     /// The last briefed local date, if any.
-    pub(crate) fn last(&self) -> Option<NaiveDate> {
+    pub(crate) fn last(&self) -> Option<Date> {
         self.last
     }
 
     /// Record `date` as briefed — write-through, so even a crash mid-compose
     /// can't turn into a re-caw loop.
-    pub(crate) fn mark(&mut self, date: NaiveDate) {
+    pub(crate) fn mark(&mut self, date: Date) {
         self.last = Some(date);
         if let Some(dir) = self.path.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -266,11 +261,17 @@ impl Stamp {
     }
 }
 
-fn parse_stamp(s: &str) -> Option<NaiveDate> {
+fn parse_stamp(s: &str) -> Option<Date> {
     s.trim().parse().ok()
 }
 
 // ── Composition ──────────────────────────────────────────────────────────────
+
+/// The `local time:` fact the LLM prompt opens with: weekday name and
+/// zero-padded 24-hour `HH:MM`, English (`Thursday 07:05`).
+fn now_stamp(now: &jiff::ZonedDateTime) -> String {
+    now.strftime("%A %H:%M").to_string()
+}
 
 /// The deterministic, canned briefing — the keyless path and the fallback.
 /// `day_seed` (day-of-year) cycles the greeting pool.
@@ -429,13 +430,12 @@ pub(crate) fn brief_now(
     // Nor does the usage slot: the bridge serves it over the datasource route,
     // and the caller has already asked (#1262).
     ing.usage = usage;
-    let now = chrono::Local::now();
-    let plain = compose_plain(&ing, usize::try_from(now.ordinal()).unwrap_or(0));
+    let now = jiff::ZonedDateTime::now();
+    let plain = compose_plain(&ing, usize::try_from(now.day_of_year()).unwrap_or(0));
     let Some(provider) = provider else {
         return plain;
     };
-    let now_stamp = now.format("%A %H:%M").to_string();
-    match compose_llm(provider, &facts(&ing, &now_stamp)) {
+    match compose_llm(provider, &facts(&ing, &now_stamp(&now))) {
         Ok(brief) => brief,
         Err(e) => {
             eprintln!("[caw] briefing brain offline ({e}); cawing the plain version");
@@ -453,7 +453,7 @@ mod tests {
     use hytte_ai_providers::{DEFAULT_OWNER, owner_or};
     use std::io::{Read, Write};
 
-    fn date(s: &str) -> NaiveDate {
+    fn date(s: &str) -> Date {
         s.parse().expect("valid date")
     }
 
@@ -606,9 +606,9 @@ mod tests {
 
     #[test]
     fn minutes_of_day_counts_from_midnight() {
-        let t = chrono::NaiveTime::from_hms_opt(7, 30, 15).expect("valid");
+        let t = Time::new(7, 30, 15, 0).expect("valid");
         assert_eq!(minutes_of_day(&t), 7 * 60 + 30);
-        let mid = chrono::NaiveTime::from_hms_opt(0, 0, 0).expect("valid");
+        let mid = Time::midnight();
         assert_eq!(minutes_of_day(&mid), 0);
     }
 
@@ -630,6 +630,38 @@ mod tests {
         std::fs::write(&path, "not a date\n").expect("write garbage");
         assert_eq!(Stamp::at(path).last(), None);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A stamp written by the chrono build (`{Date}\n`, a bare
+    /// `YYYY-MM-DD`) still reads back, and the bytes written now are the same
+    /// literal.
+    #[test]
+    fn a_stamp_file_from_the_chrono_build_reads_back_and_is_written_identically() {
+        let dir = std::env::temp_dir().join(format!("caw-briefing-legacy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("briefing-stamp");
+        std::fs::write(&path, "2026-07-23\n").expect("write legacy");
+        assert_eq!(Stamp::at(path.clone()).last(), Some(date("2026-07-23")));
+        // A single-digit month and day keep their zero on disk.
+        let mut stamp = Stamp::at(path.clone());
+        stamp.mark(date("2026-01-05"));
+        assert_eq!(std::fs::read(&path).expect("read"), b"2026-01-05\n");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The prompt's `local time:` line: full English weekday, 24-hour clock.
+    #[test]
+    fn now_stamp_is_weekday_and_zero_padded_24h_time() {
+        let at = |s: &str, hours: i8| {
+            s.parse::<jiff::Timestamp>()
+                .expect("ts")
+                .to_zoned_datetime(jiff::tz::offset(hours).to_time_zone())
+        };
+        // 2026-07-23 is a Thursday; +02:00 moves 07:05Z to 09:05.
+        assert_eq!(now_stamp(&at("2026-07-23T07:05:00Z", 2)), "Thursday 09:05");
+        // The offset can carry the weekday over midnight.
+        assert_eq!(now_stamp(&at("2026-07-26T23:30:00Z", 2)), "Monday 01:30");
+        assert_eq!(now_stamp(&at("2026-07-26T12:00:00Z", 0)), "Sunday 12:00");
     }
 
     // ── Plain composition ────────────────────────────────────────────────────

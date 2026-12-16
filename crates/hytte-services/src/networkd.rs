@@ -1285,7 +1285,10 @@ where
     let ((owner_rule, mut items), mut reading) = subscribe_then_snapshot(
         || {
             let (sub, items) = subscribe();
-            (OwnerRule::new(sub, "the watch for systemd-networkd starting"), items)
+            (
+                OwnerRule::new(sub, "the watch for systemd-networkd starting"),
+                items,
+            )
         },
         &read,
     )
@@ -1666,7 +1669,10 @@ where
     let ((owner_rule, mut items), answer) = subscribe_then_snapshot(
         || {
             let (sub, items) = subscribe();
-            (OwnerRule::new(sub, "the watch for systemd-networkd stopping"), items)
+            (
+                OwnerRule::new(sub, "the watch for systemd-networkd stopping"),
+                items,
+            )
         },
         &has_owner,
     )

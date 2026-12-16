@@ -759,7 +759,10 @@ async fn own_without_rules(conn: &zbus::Connection, name: &str) {
         .await
         .expect("RequestName");
     let reply: u32 = reply.body().deserialize().expect("RequestName's reply");
-    assert_eq!(reply, PRIMARY_OWNER, "{name} is owned by the scripted daemon");
+    assert_eq!(
+        reply, PRIMARY_OWNER,
+        "{name} is owned by the scripted daemon"
+    );
 }
 
 /// Give up `name`, taken with [`own_without_rules`], with a bare
@@ -1947,12 +1950,8 @@ async fn n13_a_networkd_that_stops_before_the_seed_falls_back() {
     };
     let seen = monitor(&address).await;
     let (_nm, _) = fake_networkmanager(&address).await;
-    let _networkd = scripted_networkd(
-        &address,
-        TWO_LINKS,
-        Some(("ListLinks", 2, Leave::Release)),
-    )
-    .await;
+    let _networkd =
+        scripted_networkd(&address, TWO_LINKS, Some(("ListLinks", 2, Leave::Release))).await;
     let service = spawn_service();
     let published = record(&service);
     let started = tokio::time::Instant::now();

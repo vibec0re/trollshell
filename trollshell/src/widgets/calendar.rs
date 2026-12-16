@@ -627,7 +627,11 @@ fn wire_clock_bind(
     let rows_track = rows_track.clone();
     let placeholder_track = placeholder_track.clone();
     let last_minute: Rc<Cell<Option<(NaiveDate, u32)>>> = Rc::new(Cell::new(None));
-    bind(hytte::services::clock::now(), anchor, move |_, now| {
+    bind(hytte::services::clock::now(), anchor, move |_, _tick| {
+        // The clock ticks a jiff time since #1695, and this drawer's dates are
+        // chrono's until #1696, so the tick reads chrono's `Local` clock: the
+        // one `state.today` and the Upcoming list were read on.
+        let now = Local::now();
         let minute_key = (now.date_naive(), now.hour() * 60 + now.minute());
         if last_minute.replace(Some(minute_key)) == Some(minute_key) {
             return;

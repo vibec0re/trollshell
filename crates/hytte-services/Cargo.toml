@@ -50,6 +50,10 @@ hytte-reactive = { path = "../hytte-reactive" }
 # watcher, and calls into this crate's `read_*`/`compute_*` functions for the
 # actual `/proc` and `/sys` reads. See the crate's own doc comment.
 hytte-sensors = { workspace = true }
+# The clock service's ticking time (`clock::now()`, #1695): a `ZonedDateTime` in
+# the system zone, whose 5-minute zone cache the tick drops once a minute.
+# Feature set and rationale on the workspace entry.
+jiff.workspace = true
 niri-ipc.workspace = true
 # Native PipeWire client. libpipewire-sys / libspa-sys discover the C
 # libs via pkg-config; flake.nix supplies `pipewire` in buildInputs so

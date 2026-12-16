@@ -14,10 +14,14 @@
 //! placeholder (no backlight, no sinks, no sources) until their backend
 //! reports — so the first *real* reading can arrive as a later emission.
 //! Without suppression, opening the laptop with the bar starting up would
-//! flash three OSDs in a row. Volume, microphone and brightness each swallow
-//! emissions until their first real reading, which seeds silently
-//! (`StartupGuard`); every emission after it shows the OSD. Battery keeps
-//! its own seeded-baseline diff (`detect_battery_event`).
+//! flash three OSDs in a row. Brightness swallows emissions until its first
+//! real reading, which seeds silently (`StartupGuard`); every emission after
+//! it shows the OSD. Volume and microphone each go through a `VolumeGate`
+//! keyed on the default device's id: the first reading of a default sink or
+//! source seeds silently, and so does a switch of default device or a device
+//! that has not reported its volume yet, so only a change on the same device
+//! shows. Battery keeps its own seeded-baseline diff
+//! (`detect_battery_event`).
 //!
 //! Drawer suppression: the OSD stays quiet only while the drawer on its own
 //! monitor shows the very control that changed — volume and microphone under
@@ -48,7 +52,6 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::Duration;
 
-use hytte::futures_signals::map_ref;
 use hytte::gtk::{self, glib, prelude::*};
 use hytte::prelude::*;
 
@@ -336,9 +339,10 @@ fn install_click_through(window: &gtk::Window) {
 /// first [`install`] call, regardless of monitor count.
 ///
 /// Bootstrap suppression: we don't want the OSD flashing on startup, so
-/// volume, microphone and brightness each swallow emissions until their
-/// first real reading, which seeds silently ([`StartupGuard`]); battery
-/// seeds its diff baseline from its first emission.
+/// volume and microphone each seed silently on their default device's first
+/// reading ([`VolumeGate`]), brightness swallows emissions until its first
+/// real reading, which seeds silently ([`StartupGuard`]), and battery seeds
+/// its diff baseline from its first emission.
 fn install_subscriptions() {
     // ── Volume (default sink) ─────────────────────────────────────────
     //
@@ -370,26 +374,23 @@ fn install_subscriptions() {
 
     // ── Microphone (default source) ───────────────────────────────────
     //
-    // No `default_source()` signal is exposed, so derive it locally by
-    // looking for `is_default=true` in `sources()`. Wrapped in
-    // `dedupe_cloned` so identical snapshots don't re-fire after
-    // unrelated source list changes (e.g. a USB mic plug event when
-    // the system mic is still the default).
+    // The volume block's rule, on `sources()`. No `default_source()` signal
+    // is exposed, so the default source is derived from the list, its id
+    // riding along with its level and mute (`default_source_volume`), and a
+    // gate of its own does the rest. It shows a change on the same source
+    // only: a switch of default source seeds silently, and a list change
+    // that leaves the default's reading alone (a USB mic plugged in while
+    // the system mic stays the default) shows nothing. A default source that
+    // has not reported its volume yet is no reading, so a hot-plugged default
+    // mic seeds on its first real level, not on its 0 % placeholder (#1700).
     {
-        let mut guard = StartupGuard::default();
-        let combined = map_ref! {
-            let sources = pipewire::sources() => {
-                sources.iter().find(|s| s.is_default).cloned()
-            }
-        }
-        .dedupe_cloned();
+        let mut gate = VolumeGate::default();
+        let mic = pipewire::sources().map(|sources| default_source_volume(&sources));
 
-        glib::MainContext::default().spawn_local(combined.for_each(
-            move |source: Option<Source>| {
-                if guard.admits(source.is_some())
-                    && let Some(state) = render_mic(source.as_ref())
-                {
-                    route_show(&state);
+        glib::MainContext::default().spawn_local(mic.for_each(
+            move |reading: Option<(u32, Volume)>| {
+                if let Some(v) = gate.admit(reading) {
+                    route_show(&render_mic(v));
                 }
                 std::future::ready(())
             },
@@ -488,15 +489,17 @@ fn drawer_shows_control(kind: Kind, shown: Option<Page>) -> bool {
 
 /// The startup guard for one OSD signal: it swallows every emission up to
 /// and including the first real reading, which seeds the baseline silently.
+/// Brightness uses it; volume and microphone use [`VolumeGate`], which seeds
+/// the same way and also on a switch of default device.
 ///
 /// A service handle starts from a placeholder until its backend reports —
-/// `brightness::current()` is `None`, and the default sink and source this
-/// module derives are `None` while their lists are empty — so the first
-/// *real* reading can land as the second emission, or later. The guard this
-/// replaced swallowed exactly the first emission whatever it carried, which
-/// let that reading through as a change and flashed an OSD at startup. Once
-/// seeded the guard admits everything; a later placeholder (a device gone)
-/// renders nothing at the call site, as before.
+/// `brightness::current()` is `None` until the first sysfs read finds a
+/// backlight — so the first *real* reading can land as the second emission,
+/// or later. The guard this replaced swallowed exactly the first emission
+/// whatever it carried, which let that reading through as a change and
+/// flashed an OSD at startup. Once seeded the guard admits everything; a
+/// later placeholder (a device gone) renders nothing at the call site, as
+/// before.
 #[derive(Debug, Default)]
 struct StartupGuard {
     seeded: bool,
@@ -514,21 +517,25 @@ impl StartupGuard {
     }
 }
 
-/// Decides which default-sink readings the volume OSD shows.
+/// Decides which readings of a default device's volume an OSD shows: the
+/// default sink's for the volume OSD ([`default_volume`]) and the default
+/// source's for the microphone OSD ([`default_source_volume`]), one gate
+/// each. A source's level and mute ride in the same [`Volume`] pair a
+/// sink's do.
 ///
-/// A reading is the default sink's id plus its volume and mute. The gate
+/// A reading is the default device's id plus its volume and mute. The gate
 /// keeps the last reading it saw and admits a new one only when it is on the
-/// **same sink** and the value differs: the first reading seeds (the startup
-/// rule [`StartupGuard` documents]), and a reading on a *different* sink
-/// seeds too, because a switch between two present sinks changes the value
-/// with no volume key involved. A volume change on the new sink right after
-/// the switch compares against the seeded value, so it still shows. A
-/// placeholder (`None`: no default sink, or one that has not reported its
-/// volume yet) shows nothing and clears the baseline, so whatever comes back
-/// next seeds: no volume key can reach the default sink while there is none,
-/// a sink's first report is not a change, and `PipeWire` reuses freed global
-/// ids, so a sink returning under the old id is not evidence it is the same
-/// sink.
+/// **same device** and the value differs: the first reading seeds (the
+/// startup rule [`StartupGuard` documents]), and a reading on a *different*
+/// device seeds too, because a switch between two present devices changes
+/// the value with no volume key involved. A volume change on the new device
+/// right after the switch compares against the seeded value, so it still
+/// shows. A placeholder (`None`: no default device, or one that has not
+/// reported its volume yet) shows nothing and clears the baseline, so
+/// whatever comes back next seeds: no volume key can reach the default
+/// device while there is none, a device's first report is not a change, and
+/// `PipeWire` reuses freed global ids, so a device returning under the old id
+/// is not evidence it is the same device.
 ///
 /// [`StartupGuard` documents]: StartupGuard
 #[derive(Debug, Default)]
@@ -540,7 +547,7 @@ impl VolumeGate {
     /// Feed one emission; the volume to show, if any.
     fn admit(&mut self, reading: Option<(u32, Volume)>) -> Option<Volume> {
         let Some((id, volume)) = reading else {
-            // No default sink: whatever comes back next seeds, even under a
+            // No default device: whatever comes back next seeds, even under a
             // recycled id.
             self.last = None;
             return None;
@@ -615,11 +622,11 @@ fn volume_icon(v: &Volume) -> &'static str {
     }
 }
 
-fn mic_icon(s: &Source) -> &'static str {
-    if s.muted {
+fn mic_icon(v: &Volume) -> &'static str {
+    if v.muted {
         return "microphone-sensitivity-muted-symbolic";
     }
-    let pct = pct(s.volume);
+    let pct = pct(v.linear);
     if pct >= 50 {
         "microphone-sensitivity-high-symbolic"
     } else {
@@ -696,6 +703,34 @@ fn default_volume(sinks: &[Sink]) -> Option<(u32, Volume)> {
         })
 }
 
+/// [`default_volume`] for the microphone: the default source's id, level and
+/// mute out of the source list, or `None` while no source is the default.
+/// The id is what [`VolumeGate`] uses to tell a mic level change from a
+/// switch of default source, which used to show one OSD on every switch
+/// (#1700).
+///
+/// Also `None` while the default source has not reported its volume yet
+/// (`volume_known` is `false`): its `0.0` is the backend's placeholder, not a
+/// reading. Read as one, it would seed the gate when a hot-plugged mic
+/// becomes the default before it reports, and the mic's first real level
+/// would then show as a change. As `None` it clears the gate, so the real
+/// level seeds.
+fn default_source_volume(sources: &[Source]) -> Option<(u32, Volume)> {
+    sources
+        .iter()
+        .find(|s| s.is_default)
+        .filter(|s| s.volume_known)
+        .map(|s| {
+            (
+                s.id,
+                Volume {
+                    linear: s.volume,
+                    muted: s.muted,
+                },
+            )
+        })
+}
+
 fn render_volume(v: Volume) -> State {
     let icon = volume_icon(&v);
     // Boosted volume can exceed 100%; show the true value in the label
@@ -716,23 +751,22 @@ fn render_volume(v: Volume) -> State {
     }
 }
 
-fn render_mic(source: Option<&Source>) -> Option<State> {
-    let s = source?;
-    let icon = mic_icon(s);
-    let pct = pct(s.volume);
-    let value = if s.muted {
+fn render_mic(v: Volume) -> State {
+    let icon = mic_icon(&v);
+    let pct = pct(v.linear);
+    let value = if v.muted {
         "Muted".to_string()
     } else {
         format!("{pct}%")
     };
-    Some(State {
+    State {
         kind: Kind::Mic,
         icon: icon.to_owned(),
-        fraction: clamp01(s.volume),
+        fraction: clamp01(v.linear),
         label: "Microphone".to_owned(),
         value,
-        muted: s.muted,
-    })
+        muted: v.muted,
+    }
 }
 
 fn render_brightness(b: Brightness) -> State {
@@ -874,17 +908,6 @@ mod tests {
         Volume { linear, muted }
     }
 
-    fn src(volume: f64, muted: bool) -> Source {
-        Source {
-            id: 0,
-            name: String::new(),
-            description: String::new(),
-            volume,
-            muted,
-            is_default: false,
-        }
-    }
-
     #[test]
     fn volume_icon_muted() {
         assert_eq!(volume_icon(&vol(0.5, true)), "audio-volume-muted-symbolic");
@@ -917,7 +940,7 @@ mod tests {
     #[test]
     fn mic_icon_muted() {
         assert_eq!(
-            mic_icon(&src(0.5, true)),
+            mic_icon(&vol(0.5, true)),
             "microphone-sensitivity-muted-symbolic"
         );
     }
@@ -925,11 +948,11 @@ mod tests {
     #[test]
     fn mic_icon_high_band() {
         assert_eq!(
-            mic_icon(&src(0.5, false)),
+            mic_icon(&vol(0.5, false)),
             "microphone-sensitivity-high-symbolic"
         );
         assert_eq!(
-            mic_icon(&src(1.0, false)),
+            mic_icon(&vol(1.0, false)),
             "microphone-sensitivity-high-symbolic"
         );
     }
@@ -937,13 +960,31 @@ mod tests {
     #[test]
     fn mic_icon_medium_band() {
         assert_eq!(
-            mic_icon(&src(0.0, false)),
+            mic_icon(&vol(0.0, false)),
             "microphone-sensitivity-medium-symbolic"
         );
         assert_eq!(
-            mic_icon(&src(0.49, false)),
+            mic_icon(&vol(0.49, false)),
             "microphone-sensitivity-medium-symbolic"
         );
+    }
+
+    /// The microphone OSD's readout is the mic's own level and mute, as
+    /// before it went through [`VolumeGate`]: the percent clamped to 100,
+    /// "Muted" over a muted level.
+    #[test]
+    fn render_mic_reads_the_level_and_the_mute() {
+        let shown = render_mic(vol(0.42, false));
+        assert!(matches!(shown.kind, Kind::Mic));
+        assert_eq!(shown.label, "Microphone");
+        assert_eq!(shown.value, "42%");
+        assert!((shown.fraction - 0.42).abs() < 1e-9);
+        assert!(!shown.muted);
+        assert_eq!(render_mic(vol(1.3, false)).value, "100%");
+        let muted = render_mic(vol(0.42, true));
+        assert_eq!(muted.value, "Muted");
+        assert!(muted.muted);
+        assert_eq!(muted.icon, "microphone-sensitivity-muted-symbolic");
     }
 
     fn batt(percentage: f64, state: BatteryState) -> Battery {
@@ -1256,6 +1297,178 @@ mod tests {
             shown,
             vec![None, None, None, None, Some(vol(0.65, false))],
             "only the volume key shows",
+        );
+    }
+
+    // ── The microphone gate ──────────────────────────────────────────────
+
+    /// A source in a source list: `id`, level, default or not, and whether it
+    /// has reported its volume. Muted only where a test says so.
+    fn mic(id: u32, name: &str, volume: f64, is_default: bool, volume_known: bool) -> Source {
+        Source {
+            id,
+            name: name.to_owned(),
+            description: String::new(),
+            volume,
+            muted: false,
+            is_default,
+            volume_known,
+        }
+    }
+
+    /// What the microphone OSD shows for each source list, in order: each
+    /// list goes through `default_source_volume` and one [`VolumeGate`], the
+    /// two steps the subscription takes.
+    fn mic_osd(steps: &[Vec<Source>]) -> Vec<Option<Volume>> {
+        let mut gate = VolumeGate::default();
+        steps
+            .iter()
+            .map(|sources| gate.admit(default_source_volume(sources)))
+            .collect()
+    }
+
+    /// The reading the mic OSD takes is the default source's own: its id,
+    /// level and mute. No default, the empty list a fresh handle starts from
+    /// included, is no reading, and neither is a default that has not
+    /// reported its volume yet (its `0.0` is a placeholder). A known default
+    /// at a real 0 % is a reading.
+    #[test]
+    fn default_source_volume_is_none_until_a_known_source_is_the_default() {
+        assert_eq!(default_source_volume(&[]), None, "the startup placeholder");
+        assert_eq!(
+            default_source_volume(&[mic(51, "laptop", 0.4, false, true)]),
+            None,
+            "no default",
+        );
+        assert_eq!(
+            default_source_volume(&[mic(52, "usb", 0.0, true, false)]),
+            None,
+            "an unreported default is no reading",
+        );
+        let muted = Source {
+            muted: true,
+            ..mic(52, "usb", 0.7, true, true)
+        };
+        assert_eq!(
+            default_source_volume(&[mic(51, "laptop", 0.4, false, true), muted]),
+            Some((52, vol(0.7, true))),
+        );
+        assert_eq!(
+            default_source_volume(&[mic(53, "silent", 0.0, true, true)]),
+            Some((53, vol(0.0, false))),
+            "a real 0 % default source is a reading",
+        );
+    }
+
+    /// #1700: switching the default between two present, known sources at
+    /// different levels is no mic level change, so it seeds silently. The
+    /// whole-value dedupe this replaced showed one OSD on every such switch,
+    /// because the default's value changed. A change on the new default right
+    /// after still shows, and switching back is silent too.
+    ///
+    /// **Falsification:** key `default_source_volume` on a constant id
+    /// instead of the source's own and the switch shows 80 %.
+    #[test]
+    fn a_default_source_switch_seeds_silently_and_a_change_after_it_shows() {
+        let laptop_default = vec![
+            mic(51, "laptop", 0.3, true, true),
+            mic(52, "headset", 0.8, false, true),
+        ];
+        let headset_default = vec![
+            mic(51, "laptop", 0.3, false, true),
+            mic(52, "headset", 0.8, true, true),
+        ];
+        let headset_up = vec![
+            mic(51, "laptop", 0.3, false, true),
+            mic(52, "headset", 0.9, true, true),
+        ];
+        assert_eq!(
+            mic_osd(&[
+                laptop_default.clone(), // first reading seeds
+                headset_default,        // switch to the headset: silent
+                headset_up,             // its level moves: shows
+                laptop_default,         // switch back: silent
+            ]),
+            vec![None, None, Some(vol(0.9, false)), None],
+        );
+    }
+
+    /// A real change on the same default source still shows: its level, and
+    /// a mute toggle, each with no other source in the list moving. A list
+    /// change that leaves the default's reading alone, such as another mic
+    /// plugged in or another source's level moving, shows nothing, which is
+    /// what the `dedupe_cloned` this replaced was there for.
+    ///
+    /// **Falsification:** have `VolumeGate::admit` never admit (`None` on
+    /// every arm) and the two real changes stop showing.
+    #[test]
+    fn a_mic_level_change_on_the_same_default_shows() {
+        let laptop = |volume, muted| Source {
+            muted,
+            ..mic(51, "laptop", volume, true, true)
+        };
+        assert_eq!(
+            mic_osd(&[
+                vec![laptop(0.5, false)], // seeds
+                // A USB mic plugged in, not the default: nothing.
+                vec![laptop(0.5, false), mic(52, "usb", 0.0, false, false)],
+                // It reports: still nothing, the default did not move.
+                vec![laptop(0.5, false), mic(52, "usb", 0.7, false, true)],
+                // The default's level moves: shows.
+                vec![laptop(0.6, false), mic(52, "usb", 0.7, false, true)],
+                // A mute toggle on it: shows.
+                vec![laptop(0.6, true), mic(52, "usb", 0.7, false, true)],
+                // The other mic's level moves: nothing.
+                vec![laptop(0.6, true), mic(52, "usb", 0.2, false, true)],
+            ]),
+            vec![
+                None,
+                None,
+                None,
+                Some(vol(0.6, false)),
+                Some(vol(0.6, true)),
+                None,
+            ],
+        );
+    }
+
+    /// #1700: a hot-plugged mic that the session manager makes the default
+    /// before it has reported its volume is listed at the backend's `0.0`
+    /// placeholder with `volume_known: false`. That is no reading, so its
+    /// first real level seeds silently. The rule this replaced showed one OSD
+    /// at the placeholder (the default's value changed) and another at the
+    /// first real level. A change after the first report still shows.
+    ///
+    /// **Falsification:** drop the `volume_known` filter from
+    /// `default_source_volume` and the fourth step shows 60 %.
+    #[test]
+    fn a_hot_plugged_default_mic_seeds_on_its_first_report_not_its_placeholder() {
+        assert_eq!(
+            mic_osd(&[
+                vec![mic(51, "laptop", 0.5, true, true)],
+                // Announced, not the default yet.
+                vec![
+                    mic(51, "laptop", 0.5, true, true),
+                    mic(52, "usb", 0.0, false, false),
+                ],
+                // The session manager makes it the default before it reports.
+                vec![
+                    mic(51, "laptop", 0.5, false, true),
+                    mic(52, "usb", 0.0, true, false),
+                ],
+                // Its first report.
+                vec![
+                    mic(51, "laptop", 0.5, false, true),
+                    mic(52, "usb", 0.6, true, true),
+                ],
+                // A mic volume key.
+                vec![
+                    mic(51, "laptop", 0.5, false, true),
+                    mic(52, "usb", 0.65, true, true),
+                ],
+            ]),
+            vec![None, None, None, None, Some(vol(0.65, false))],
+            "only the mic volume key shows",
         );
     }
 

@@ -4210,6 +4210,73 @@ mod tests {
         assert_eq!(pending_drop_records(), 0);
     }
 
+    /// A connection end whose id owes `owed` records of its own while a global
+    /// count is pending. `DropBudgets::flush` offers the global count on its
+    /// own only for an id that owes nothing. An id that owes a count sends it
+    /// through `through_global`, which folds the global count into the same
+    /// line. So the end writes one `plugin=*` line carrying both, and nothing
+    /// is left pending.
+    ///
+    /// The setup is [`refused_closing_count`]'s, then a second id drops its
+    /// whole burst and `owed` more at the same instant. The global bucket is
+    /// still empty, so its burst lines are refused into the global count too,
+    /// and `owed` is left as its own count. Its connection ends ten seconds
+    /// later, with two global tokens back.
+    fn closing_count_while_a_global_count_is_pending(owed: u64) {
+        const ID: &str = "audit-refused-then-owing";
+        const OWING: &str = "audit-owing-at-its-end";
+        let effect = Effect::OpenPage(Page::PowerMenu);
+        let (t0, _) = refused_closing_count(ID);
+        let ((), lines) = capture_audit(|| {
+            for _ in 0..u64::from(AUDIT_DROP_BURST) + owed {
+                record_audit_at(OWING, &effect, AuditDecision::DroppedUngranted, None, t0);
+            }
+        });
+        assert!(lines.is_empty(), "the global bucket is still empty: {lines:?}");
+        assert_eq!(super::pending_drop_audit(OWING), Some(owed));
+        let global = with_drop_budgets(|budgets| budgets.global_suppressed);
+        assert_eq!(
+            global,
+            REFUSED_OWED + u64::from(AUDIT_DROP_BURST),
+            "the refused closing count, and the burst lines the empty bucket refused",
+        );
+
+        let ((), lines) =
+            capture_audit(|| flush_drop_audit_at(OWING, t0 + Duration::from_secs(10)));
+        assert_eq!(lines.len(), 1, "one line for both counts: {lines:?}");
+        assert!(
+            lines[0].ends_with(&format!(
+                " plugin=* effect=* decision=dropped suppressed={}",
+                global + owed
+            )),
+            "the global count and the id's own count of {owed}: {}",
+            lines[0],
+        );
+        assert_eq!(pending_drop_records(), 0, "nothing is left pending");
+    }
+
+    /// [`closing_count_while_a_global_count_is_pending`] with a count of
+    /// several records.
+    ///
+    /// **Falsified** by `if owed == 0 || self.global_suppressed > 0 {` in
+    /// `DropBudgets::flush`, which takes the id's count and then writes only
+    /// the global one: the line is four records short.
+    #[test]
+    fn a_closing_count_owed_while_a_global_count_is_pending_is_written_with_it() {
+        closing_count_while_a_global_count_is_pending(REFUSED_OWED);
+    }
+
+    /// [`closing_count_while_a_global_count_is_pending`] with a count of one
+    /// record, the edge an off-by-one in `DropBudgets::flush` loses.
+    ///
+    /// **Falsified** by `if owed <= 1 {` in `DropBudgets::flush`, and by
+    /// `if owed == 0 || self.global_suppressed > 0 {`: either way the line is
+    /// one record short.
+    #[test]
+    fn a_closing_count_of_one_owed_while_a_global_count_is_pending_is_written_with_it() {
+        closing_count_while_a_global_count_is_pending(1);
+    }
+
     /// **The bounded queue.** A line that meets a full queue is counted, not
     /// queued, and the writer reports the count in one `decision=lost` line
     /// right after the next line it drains, when there is room again. Before,

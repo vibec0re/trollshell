@@ -60,3 +60,8 @@ pub mod wifi;
 pub mod wifi_backend;
 pub mod wifi_nm;
 pub mod wifiscan;
+
+// #1685 spike: chrono/chrono-tz vs jiff differential tests for the calendar and
+// tasks time-zone paths. Test-only; never part of a build.
+#[cfg(test)]
+mod jiff_spike;

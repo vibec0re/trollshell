@@ -896,7 +896,10 @@ fn dpt_to_local(dpt: DatePerhapsTime) -> Option<(DateTime<Local>, bool)> {
 ///   resolves like the plain one (#1590).
 ///
 /// `None` only when the instant is outside chrono's range.
-fn dpt_to_zone<Tz: TimeZone>(dpt: DatePerhapsTime, tz: &Tz) -> Option<(DateTime<Tz>, bool)> {
+pub(crate) fn dpt_to_zone<Tz: TimeZone>(
+    dpt: DatePerhapsTime,
+    tz: &Tz,
+) -> Option<(DateTime<Tz>, bool)> {
     match dpt {
         DatePerhapsTime::Date(d) => Some((crate::calendar::local_midnight(d, tz), true)),
         DatePerhapsTime::DateTime(cdt) => match cdt {
@@ -930,7 +933,7 @@ fn dpt_to_zone<Tz: TimeZone>(dpt: DatePerhapsTime, tz: &Tz) -> Option<(DateTime<
 /// transition. The other `/…/` strings in that binary (`/citadel.org/`) belong
 /// to other generators, not libical's builtin table. Any other `TZID` is
 /// returned unchanged.
-fn bare_tzid(tzid: &str) -> &str {
+pub(crate) fn bare_tzid(tzid: &str) -> &str {
     tzid.strip_prefix("/freeassociation.sourceforge.net/")
         .map_or(tzid, |rest| rest.strip_prefix("Tzfile/").unwrap_or(rest))
 }

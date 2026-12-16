@@ -139,3 +139,6 @@ tokio = { workspace = true, features = [
   "test-util",
 ] }
 tracing-subscriber = { workspace = true, features = ["registry"] }
+# #1685 spike only: the jiff side of `jiff_spike`'s differential tests against
+# the chrono/chrono-tz calendar and tasks time-zone paths.
+jiff.workspace = true

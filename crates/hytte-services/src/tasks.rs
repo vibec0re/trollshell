@@ -537,6 +537,12 @@ impl Worker {
     }
 
     fn scan_all(&mut self) -> (Vec<Task>, Vec<TaskList>) {
+        // The viewer's zone as the host has it now, read once for the whole
+        // pass and handed to every task (see `fresh_system_zone`): reread, so a
+        // host time-zone change reaches the next pass, and read once, so a
+        // reset of jiff's process-wide cache elsewhere cannot split the pass
+        // across two zones.
+        let viewer = crate::calendar::fresh_system_zone();
         // Re-read the source list each refresh — a user adding/removing
         // an account at runtime is rare, but cheap to handle.
         let sources = self.registry.task_lists();
@@ -569,7 +575,7 @@ impl Worker {
                 }
             };
             for body in objects {
-                if let Some(t) = parse_one(&body, &list_uid, &list_name) {
+                if let Some(t) = parse_one(&body, &list_uid, &list_name, &viewer) {
                     tasks.push(t);
                 }
             }
@@ -803,8 +809,14 @@ fn handle(
 
 /// Parse one iCalendar body that came back from libecal into a [`Task`],
 /// or `None` when the body wasn't a usable VTODO (parse error, status
-/// = COMPLETED/CANCELLED, or PERCENT-COMPLETE = 100).
-fn parse_one(body: &str, list_uid: &str, list_name: &str) -> Option<Task> {
+/// = COMPLETED/CANCELLED, or PERCENT-COMPLETE = 100). Its `DUE` is read in
+/// `viewer`, the zone the pass read once ([`dpt_to_local`]).
+fn parse_one(
+    body: &str,
+    list_uid: &str,
+    list_name: &str,
+    viewer: &jiff::tz::TimeZone,
+) -> Option<Task> {
     let parsed: Calendar = body.parse().ok().or_else(|| {
         // libecal hands us bare VTODO without VCALENDAR wrapper sometimes —
         // wrap it ourselves before retrying.
@@ -829,7 +841,7 @@ fn parse_one(body: &str, list_uid: &str, list_name: &str) -> Option<Task> {
 
     let (due, due_all_day) = todo
         .get_due()
-        .and_then(dpt_to_local)
+        .and_then(|due| dpt_to_local(due, viewer))
         .map_or((None, false), |(dt, all_day)| (Some(dt), all_day));
     let uid = todo
         .get_uid()
@@ -865,13 +877,21 @@ fn sort_tasks(a: &Task, b: &Task) -> std::cmp::Ordering {
     }
 }
 
-/// A task's `DUE` in the viewer's zone (jiff's
-/// [`TimeZone::system`](jiff::tz::TimeZone::system)) by [`dpt_to_zone`], as
-/// the chrono `DateTime<Local>` [`Task`] still holds until #1696: a plain UTC
-/// → local reading of the instant, with no DST choice left to make
+/// A task's `DUE` in the viewer's zone `viewer` by [`dpt_to_zone`], as the
+/// chrono `DateTime<Local>` [`Task`] still holds until #1696: a plain UTC →
+/// local reading of the instant, with no DST choice left to make
 /// ([`local_datetime`](crate::calendar::local_datetime)).
-fn dpt_to_local(dpt: DatePerhapsTime) -> Option<(DateTime<Local>, bool)> {
-    let (due, all_day) = dpt_to_zone(dpt, &jiff::tz::TimeZone::system())?;
+///
+/// `viewer` is the system zone the pass read once
+/// ([`fresh_system_zone`](crate::calendar::fresh_system_zone)) and hands to
+/// every task. Each due used to read jiff's system zone itself, whose
+/// process-wide cache another thread can reset between two tasks, so one pass
+/// could read two zones across a host time-zone change (#1703 review).
+fn dpt_to_local(
+    dpt: DatePerhapsTime,
+    viewer: &jiff::tz::TimeZone,
+) -> Option<(DateTime<Local>, bool)> {
+    let (due, all_day) = dpt_to_zone(dpt, viewer)?;
     Some((crate::calendar::local_datetime(due)?, all_day))
 }
 
@@ -1155,7 +1175,7 @@ mod tests {
         let body = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//\r\n\
                     BEGIN:VTODO\r\nUID:a\r\nSUMMARY:Done\r\nSTATUS:COMPLETED\r\nEND:VTODO\r\n\
                     END:VCALENDAR\r\n";
-        assert!(parse_one(body, "l", "L").is_none());
+        assert!(parse_one(body, "l", "L", &jiff::tz::TimeZone::UTC).is_none());
     }
 
     #[test]
@@ -1163,7 +1183,7 @@ mod tests {
         let body = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//\r\n\
                     BEGIN:VTODO\r\nUID:a\r\nSUMMARY:Live\r\nSTATUS:NEEDS-ACTION\r\nEND:VTODO\r\n\
                     END:VCALENDAR\r\n";
-        let t = parse_one(body, "l", "L").unwrap();
+        let t = parse_one(body, "l", "L", &jiff::tz::TimeZone::UTC).unwrap();
         assert_eq!(t.uid, "a");
         assert_eq!(t.summary, "Live");
         assert_eq!(t.status, TaskStatus::NeedsAction);
@@ -1174,7 +1194,7 @@ mod tests {
         let body = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//\r\n\
                     BEGIN:VTODO\r\nUID:a\r\nSUMMARY:Hidden\r\nPERCENT-COMPLETE:100\r\nEND:VTODO\r\n\
                     END:VCALENDAR\r\n";
-        assert!(parse_one(body, "l", "L").is_none());
+        assert!(parse_one(body, "l", "L", &jiff::tz::TimeZone::UTC).is_none());
     }
 
     #[test]
@@ -1182,7 +1202,7 @@ mod tests {
         let body = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//\r\n\
                     BEGIN:VTODO\r\nUID:a\r\nSUMMARY:Task\r\nDESCRIPTION:Some note\r\nEND:VTODO\r\n\
                     END:VCALENDAR\r\n";
-        let t = parse_one(body, "l", "L").unwrap();
+        let t = parse_one(body, "l", "L", &jiff::tz::TimeZone::UTC).unwrap();
         assert_eq!(t.description, Some("Some note".to_string()));
     }
 
@@ -1191,7 +1211,7 @@ mod tests {
         let body = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//\r\n\
                     BEGIN:VTODO\r\nUID:a\r\nSUMMARY:Task\r\nEND:VTODO\r\n\
                     END:VCALENDAR\r\n";
-        let t = parse_one(body, "l", "L").unwrap();
+        let t = parse_one(body, "l", "L", &jiff::tz::TimeZone::UTC).unwrap();
         assert_eq!(t.description, None);
     }
 
@@ -1200,8 +1220,44 @@ mod tests {
         let body = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//\r\n\
                     BEGIN:VTODO\r\nUID:a\r\nSUMMARY:Task\r\nDESCRIPTION:   \r\nEND:VTODO\r\n\
                     END:VCALENDAR\r\n";
-        let t = parse_one(body, "l", "L").unwrap();
+        let t = parse_one(body, "l", "L", &jiff::tz::TimeZone::UTC).unwrap();
         assert_eq!(t.description, None);
+    }
+
+    /// Every due of one pass is read in the zone the pass was handed
+    /// ([`fresh_system_zone`](crate::calendar::fresh_system_zone)), not in the
+    /// system zone (#1703 review): a floating `DUE` and a date-only one land
+    /// at their wall clock and their midnight in +03:17, a zone the test
+    /// process is not in. Each due used to read jiff's system zone itself,
+    /// whose process-wide cache another thread can reset between two tasks,
+    /// so one pass could read two zones.
+    #[test]
+    fn every_due_of_a_pass_is_read_in_the_zone_it_was_handed() {
+        let handed = jiff::tz::Offset::from_seconds(3 * 3_600 + 17 * 60)
+            .unwrap()
+            .to_time_zone();
+        let at_in = |tz: &jiff::tz::TimeZone, hour: i8| {
+            tz.to_timestamp(jiff::civil::date(2026, 7, 22).at(hour, 0, 0, 0))
+                .unwrap()
+                .as_second()
+        };
+        assert_ne!(
+            at_in(&jiff::tz::TimeZone::system(), 9),
+            at_in(&handed, 9),
+            "fixture: the system zone reads 09:00 at another instant"
+        );
+        let due = |line: &str| {
+            let body = format!(
+                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//\r\n\
+                 BEGIN:VTODO\r\nUID:a\r\nSUMMARY:Task\r\n{line}\r\nEND:VTODO\r\n\
+                 END:VCALENDAR\r\n"
+            );
+            parse_one(&body, "l", "L", &handed)
+                .and_then(|t| t.due)
+                .map(|due| due.timestamp())
+        };
+        assert_eq!(due("DUE:20260722T090000"), Some(at_in(&handed, 9)));
+        assert_eq!(due("DUE;VALUE=DATE:20260722"), Some(at_in(&handed, 0)));
     }
 
     #[test]
@@ -1546,7 +1602,8 @@ mod tests {
             "unknown-tzid" => (with_tzid("W. Europe Standard Time", at), false),
             other => panic!("unknown kind {other}"),
         };
-        let (due, got_all_day) = dpt_to_local(dpt).expect("the due date is kept");
+        let (due, got_all_day) =
+            dpt_to_local(dpt, &jiff::tz::TimeZone::system()).expect("the due date is kept");
         assert_eq!(
             due.with_timezone(&chrono::Utc).to_rfc3339(),
             want,
@@ -1970,7 +2027,8 @@ mod tests {
             panic!("`<tzid> <wall clock> <want>`: {arg}");
         };
         let at: NaiveDateTime = at.parse().expect("a wall clock");
-        let (due, all_day) = dpt_to_local(with_tzid(tzid, at)).expect("the due date is kept");
+        let (due, all_day) = dpt_to_local(with_tzid(tzid, at), &jiff::tz::TimeZone::system())
+            .expect("the due date is kept");
         assert_eq!(
             due.with_timezone(&chrono::Utc).to_rfc3339(),
             want,

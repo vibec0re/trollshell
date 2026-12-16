@@ -772,7 +772,21 @@ impl CalClient {
     /// component stands in for it at its own time — shown iff that time
     /// overlaps the window, whichever side of the window the original
     /// occurrence was on. See `expand_components`.
-    pub fn generate_instances(&self, start_unix: i64, end_unix: i64) -> Result<Vec<EventInstance>> {
+    ///
+    /// **The viewer's zone.** A floating time (and a `TZID` libical cannot
+    /// resolve) is read in `viewer`, the zone the caller read once for the
+    /// whole expansion: `hytte-services`' calendar pass hands down the system
+    /// zone it read at the start of the pass. Each time used to read jiff's
+    /// [`TimeZone::system`](jiff::tz::TimeZone::system) itself, and that
+    /// cache is process-wide: another thread's reset of it, or its 5-minute
+    /// expiry, could land between two times, so one expansion could read two
+    /// zones across a host time-zone change (#1703 review).
+    pub fn generate_instances(
+        &self,
+        start_unix: i64,
+        end_unix: i64,
+        viewer: &jiff::tz::TimeZone,
+    ) -> Result<Vec<EventInstance>> {
         // Fetch every component, masters and detached instances alike. We
         // need the live `ICalComponent*` (not the iCal string) to expand, so
         // we walk the GSList ourselves rather than going through
@@ -816,7 +830,7 @@ impl CalClient {
         // `ICalComponent*`s — each is a non-null element of the list we own,
         // alive until the free below, and the callee frees nothing it does
         // not itself create.
-        unsafe { expand_components(&comps, start_unix, end_unix, &mut out) }
+        unsafe { expand_components(&comps, start_unix, end_unix, viewer, &mut out) }
 
         // Free the list AND each ICalComponent — list_sync transferred
         // ownership of every element to us.
@@ -1104,6 +1118,7 @@ unsafe fn expand_component(
     start_unix: i64,
     end_unix: i64,
     overrides: Option<&SeriesOverrides>,
+    viewer: &jiff::tz::TimeZone,
     out: &mut Vec<EventInstance>,
 ) {
     // DTSTART (owned). No DTSTART ⇒ undatable ⇒ skip.
@@ -1114,7 +1129,7 @@ unsafe fn expand_component(
     let dtstart = unsafe { sys::i_cal_component_get_dtstart(comp) };
     // SAFETY: `ical_time_to_unix` accepts null or a live borrowed `ICalTime*`
     // — `dtstart` is exactly that, and is not freed until below.
-    let Some(dtstart_unix) = (unsafe { ical_time_to_unix(dtstart) }) else {
+    let Some(dtstart_unix) = (unsafe { ical_time_to_unix(dtstart, viewer) }) else {
         if !dtstart.is_null() {
             // SAFETY: the new ref taken above, released exactly once on this
             // early-return path.
@@ -1127,7 +1142,7 @@ unsafe fn expand_component(
     let all_day = unsafe { ical_time_is_date(dtstart) };
     // SAFETY: `comp` is live by this function's contract, which is all
     // `component_duration` asks.
-    let duration = unsafe { component_duration(comp, dtstart_unix) };
+    let duration = unsafe { component_duration(comp, dtstart_unix, viewer) };
 
     // The component's iCal serialisation (metadata: UID/SUMMARY/LOCATION/…),
     // identical across a series' occurrences — so it is materialised **once**
@@ -1150,13 +1165,13 @@ unsafe fn expand_component(
     // declaration), and `is_rdate = false` matches it, so the value is read
     // through the accessor for the type it actually has.
     let exdates: HashSet<i64> =
-        unsafe { collect_property_times(comp, sys::I_CAL_EXDATE_PROPERTY, false) }
+        unsafe { collect_property_times(comp, sys::I_CAL_EXDATE_PROPERTY, false, viewer) }
             .into_iter()
             .collect();
     // SAFETY: as the EXDATE call above, with the other half of the pairing —
     // `I_CAL_RDATE_PROPERTY` is libical's RDATE discriminant and `is_rdate =
     // true` selects the `ICalDatetimeperiod` accessor an RDATE value needs.
-    let rdates = unsafe { collect_property_times(comp, sys::I_CAL_RDATE_PROPERTY, true) };
+    let rdates = unsafe { collect_property_times(comp, sys::I_CAL_RDATE_PROPERTY, true, viewer) };
 
     // The recurrence ids to expand over: the window, widened by however far
     // a `THISANDFUTURE` override moves occurrences, so one rescheduled into
@@ -1255,7 +1270,7 @@ unsafe fn expand_component(
                         // below before the next step.
                         let occ = unsafe { sys::i_cal_recur_iterator_next(iter) };
                         // SAFETY: null or a live borrow of the ref just taken.
-                        let Some(occ_unix) = (unsafe { ical_time_to_unix(occ) }) else {
+                        let Some(occ_unix) = (unsafe { ical_time_to_unix(occ, viewer) }) else {
                             // null-time ⇒ series exhausted.
                             if !occ.is_null() {
                                 // SAFETY: the new ref from this step, released
@@ -1578,13 +1593,14 @@ unsafe fn expand_components(
     comps: &[*mut sys::ICalComponent],
     start_unix: i64,
     end_unix: i64,
+    viewer: &jiff::tz::TimeZone,
     out: &mut Vec<EventInstance>,
 ) {
     let detached: Vec<Option<Detached>> = comps
         .iter()
         // SAFETY: each `comp` is live and borrowed for this call (this
         // function's contract), which is all `read_detached` asks.
-        .map(|&comp| unsafe { read_detached(comp) })
+        .map(|&comp| unsafe { read_detached(comp, viewer) })
         .collect();
 
     let mut series: HashMap<&str, SeriesOverrides> = HashMap::new();
@@ -1619,7 +1635,7 @@ unsafe fn expand_components(
             // SAFETY: `comp` is a live, borrowed VEVENT — exactly
             // `expand_component`'s contract — and that callee frees nothing it
             // did not create.
-            unsafe { expand_component(comp, start_unix, end_unix, overrides, out) }
+            unsafe { expand_component(comp, start_unix, end_unix, overrides, viewer, out) }
         }
     }
 }
@@ -1649,7 +1665,10 @@ fn emit_detached(d: &Detached, start_unix: i64, end_unix: i64, out: &mut Vec<Eve
 ///
 /// `comp` must be a live `ICalComponent*`. Borrowed — never freed here. Every
 /// libical object this creates is released before it returns.
-unsafe fn read_detached(comp: *mut sys::ICalComponent) -> Option<Detached> {
+unsafe fn read_detached(
+    comp: *mut sys::ICalComponent,
+    viewer: &jiff::tz::TimeZone,
+) -> Option<Detached> {
     // SAFETY: `comp` is live (this function's contract) and
     // `I_CAL_RECURRENCEID_PROPERTY` is libical's discriminant for the
     // property; a **new** property ref (or null), released below.
@@ -1667,7 +1686,7 @@ unsafe fn read_detached(comp: *mut sys::ICalComponent) -> Option<Detached> {
     // a **new** ref (or null), released below.
     let rid_time = unsafe { sys::i_cal_property_get_datetime_with_component(prop, comp) };
     // SAFETY: null or a live borrow of the ref just taken.
-    let recurrence_id = unsafe { ical_time_to_unix(rid_time) };
+    let recurrence_id = unsafe { ical_time_to_unix(rid_time, viewer) };
     if !rid_time.is_null() {
         // SAFETY: that new ref, released exactly once; only the `i64` read out
         // of it is used afterwards.
@@ -1697,7 +1716,7 @@ unsafe fn read_detached(comp: *mut sys::ICalComponent) -> Option<Detached> {
     // below.
     let dtstart = unsafe { sys::i_cal_component_get_dtstart(comp) };
     // SAFETY: null or a live borrow of the ref just taken.
-    let start = unsafe { ical_time_to_unix(dtstart) };
+    let start = unsafe { ical_time_to_unix(dtstart, viewer) };
     // SAFETY: as above.
     let all_day = unsafe { ical_time_is_date(dtstart) };
     if !dtstart.is_null() {
@@ -1705,7 +1724,7 @@ unsafe fn read_detached(comp: *mut sys::ICalComponent) -> Option<Detached> {
         unsafe { sys::g_object_unref(dtstart) }
     }
     // SAFETY: `comp` is live, which is all `component_duration` asks.
-    let duration = start.map_or(0, |s| unsafe { component_duration(comp, s) });
+    let duration = start.map_or(0, |s| unsafe { component_duration(comp, s, viewer) });
 
     Some(Detached {
         // SAFETY: `comp` is live; the UID is copied out.
@@ -1730,12 +1749,16 @@ unsafe fn read_detached(comp: *mut sys::ICalComponent) -> Option<Detached> {
 /// # Safety
 ///
 /// `comp` must be a live `ICalComponent*`. Borrowed — never freed here.
-unsafe fn component_duration(comp: *mut sys::ICalComponent, dtstart_unix: i64) -> i64 {
+unsafe fn component_duration(
+    comp: *mut sys::ICalComponent,
+    dtstart_unix: i64,
+    viewer: &jiff::tz::TimeZone,
+) -> i64 {
     // SAFETY: `comp` is live (this function's contract); this returns a new
     // `ICalTime` ref (or null), released below.
     let dtend = unsafe { sys::i_cal_component_get_dtend(comp) };
     // SAFETY: null or a live borrow of the ref just taken.
-    let duration = match unsafe { ical_time_to_unix(dtend) } {
+    let duration = match unsafe { ical_time_to_unix(dtend, viewer) } {
         Some(e) if e >= dtstart_unix => e - dtstart_unix,
         _ => 0,
     };
@@ -1791,6 +1814,7 @@ unsafe fn collect_property_times(
     comp: *mut sys::ICalComponent,
     kind: c_int,
     is_rdate: bool,
+    viewer: &jiff::tz::TimeZone,
 ) -> Vec<i64> {
     let mut times = Vec::new();
     // SAFETY: `comp` is live (this function's contract) and `kind` is an
@@ -1802,13 +1826,13 @@ unsafe fn collect_property_times(
             // SAFETY: `prop` is the non-null property ref we hold, and the
             // caller passed `is_rdate` for an RDATE `kind` — so it really is
             // an RDATE property, which is what this callee requires.
-            unsafe { rdate_property_to_unix(prop) }
+            unsafe { rdate_property_to_unix(prop, viewer) }
         } else {
             // SAFETY: `prop` is a live EXDATE property (the `is_rdate = false`
             // arm); reading its value yields a new `ICalTime` ref or null.
             let tt = unsafe { sys::i_cal_property_get_exdate(prop) };
             // SAFETY: null or a live borrow of the ref just taken.
-            let u = unsafe { ical_time_to_unix(tt) };
+            let u = unsafe { ical_time_to_unix(tt, viewer) };
             if !tt.is_null() {
                 // SAFETY: that new ref, released exactly once; only the `i64`
                 // read out of it is used afterwards.
@@ -1838,7 +1862,10 @@ unsafe fn collect_property_times(
 /// # Safety
 ///
 /// `prop` must be a live RDATE `ICalProperty*`. Borrowed — never freed here.
-unsafe fn rdate_property_to_unix(prop: *mut sys::ICalProperty) -> Option<i64> {
+unsafe fn rdate_property_to_unix(
+    prop: *mut sys::ICalProperty,
+    viewer: &jiff::tz::TimeZone,
+) -> Option<i64> {
     // SAFETY: `prop` is a live RDATE property by this function's contract;
     // reading its value yields a **new** `ICalDatetimeperiod` ref (or null),
     // released at the end.
@@ -1851,7 +1878,7 @@ unsafe fn rdate_property_to_unix(prop: *mut sys::ICalProperty) -> Option<i64> {
     // `ICalTime` ref (or null) released two lines down.
     let tt = unsafe { sys::i_cal_datetimeperiod_get_time(dtp) };
     // SAFETY: null or a live borrow of the ref just taken.
-    let mut result = unsafe { ical_time_to_unix(tt) };
+    let mut result = unsafe { ical_time_to_unix(tt, viewer) };
     if !tt.is_null() {
         // SAFETY: that new ref, released exactly once.
         unsafe { sys::g_object_unref(tt) }
@@ -1866,7 +1893,7 @@ unsafe fn rdate_property_to_unix(prop: *mut sys::ICalProperty) -> Option<i64> {
             // new `ICalTime` ref (or null), released below.
             let start = unsafe { sys::i_cal_period_get_start(period) };
             // SAFETY: null or a live borrow of the ref just taken.
-            result = unsafe { ical_time_to_unix(start) };
+            result = unsafe { ical_time_to_unix(start, viewer) };
             if !start.is_null() {
                 // SAFETY: that new ref, released exactly once.
                 unsafe { sys::g_object_unref(start) }
@@ -1888,17 +1915,36 @@ unsafe fn rdate_property_to_unix(prop: *mut sys::ICalProperty) -> Option<i64> {
 /// expands the first VEVENT it finds, and returns the occurrences. For a
 /// calendar whose VEVENTs must be expanded together (a master and its
 /// detached instances), use [`expand_calendar_for_test`].
+///
+/// Floating times are read in jiff's
+/// [`TimeZone::system`](jiff::tz::TimeZone::system), read once for the
+/// whole expansion, as a calendar pass hands it to
+/// [`CalClient::generate_instances`]. [`expand_ical_in_for_test`] takes the
+/// zone instead.
 pub fn expand_ical_for_test(
     ical: &str,
     start_unix: i64,
     end_unix: i64,
+) -> Result<Vec<EventInstance>> {
+    expand_ical_in_for_test(ical, start_unix, end_unix, &jiff::tz::TimeZone::system())
+}
+
+/// [`expand_ical_for_test`] with floating times read in `viewer`, the zone
+/// [`CalClient::generate_instances`] takes: a test can hand it a zone the
+/// process is not in, and see that every time of the expansion is read in
+/// that one zone.
+pub fn expand_ical_in_for_test(
+    ical: &str,
+    start_unix: i64,
+    end_unix: i64,
+    viewer: &jiff::tz::TimeZone,
 ) -> Result<Vec<EventInstance>> {
     let comp = parse_vevent(ical)?;
     let mut out = Vec::new();
     // SAFETY: `comp.raw` is the live VEVENT `parse_vevent` just produced and
     // this scope owns until the `drop` below — exactly the borrowed, live
     // `ICalComponent*` `expand_components` requires of each element.
-    unsafe { expand_components(&[comp.raw], start_unix, end_unix, &mut out) }
+    unsafe { expand_components(&[comp.raw], start_unix, end_unix, viewer, &mut out) }
     drop(comp);
     Ok(out)
 }
@@ -1908,7 +1954,9 @@ pub fn expand_ical_for_test(
 /// [`CalClient::generate_instances`] applies to the components EDS hands
 /// back — so a recurring master and its detached instances (same `UID`, one
 /// carrying `RECURRENCE-ID`) come out as a calendar shows them, not each on
-/// its own. A bare VEVENT is a calendar of one.
+/// its own. A bare VEVENT is a calendar of one. Floating times are read in
+/// jiff's [`TimeZone::system`](jiff::tz::TimeZone::system), read once for
+/// the whole expansion.
 pub fn expand_calendar_for_test(
     ical: &str,
     start_unix: i64,
@@ -1917,10 +1965,11 @@ pub fn expand_calendar_for_test(
     let calendar = parse_vevents(ical)?;
     let comps: Vec<*mut sys::ICalComponent> = calendar.events.iter().map(|c| c.raw).collect();
     let mut out = Vec::new();
+    let viewer = jiff::tz::TimeZone::system();
     // SAFETY: every element is the `raw` of a `Component` `calendar` owns
     // until the `drop` below — live, borrowed `ICalComponent*`s, which is
     // `expand_components`' contract.
-    unsafe { expand_components(&comps, start_unix, end_unix, &mut out) }
+    unsafe { expand_components(&comps, start_unix, end_unix, &viewer, &mut out) }
     drop(calendar);
     Ok(out)
 }
@@ -1961,7 +2010,7 @@ unsafe fn component_ical_string(comp: *mut sys::ICalComponent) -> String {
 /// the `TZID` case stayed broken (#522). We split by what `tt` actually is:
 ///
 /// - **DATE (all-day):** keep the UTC anchor — the display side (`calendar`'s
-///   `unix_to_local`) reinterprets the resulting midnight-UTC `time_t` as a
+///   `unix_to_zone`) reinterprets the resulting midnight-UTC `time_t` as a
 ///   local calendar date, so this must stay midnight-UTC or the day would
 ///   drift. The zone argument is immaterial for a DATE.
 /// - **UTC (`…Z`):** already absolute; libical converts it with the UTC
@@ -1980,8 +2029,10 @@ unsafe fn component_ical_string(comp: *mut sys::ICalComponent) -> String {
 ///   all (a zone with an offset a day or more off UTC, which only a malformed
 ///   `VTIMEZONE` spells).
 /// - **Genuinely floating DATE-TIME:** interpret the wall-clock fields in the
-///   **local** system zone, jiff's `TimeZone::system()` (DST-correct), not
-///   UTC (#388).
+///   **viewer's** zone, `viewer` (DST-correct), not UTC (#388): the system
+///   zone the caller read once for the whole expansion
+///   ([`CalClient::generate_instances`]), so every time in it is read in one
+///   zone even across a host time-zone change (#1703 review).
 ///   A wall clock inside a DST fold or gap still names one instant, by RFC
 ///   5545 §3.3.5's rule (see [`WallClock::to_unix_in`]).
 ///   This also covers a `TZID`'d time whose `VTIMEZONE` libical could not
@@ -1991,7 +2042,7 @@ unsafe fn component_ical_string(comp: *mut sys::ICalComponent) -> String {
 /// # Safety
 ///
 /// `tt` must be null or a valid `ICalTime*` borrowed from libical.
-unsafe fn ical_time_to_unix(tt: *mut sys::ICalTime) -> Option<i64> {
+unsafe fn ical_time_to_unix(tt: *mut sys::ICalTime, viewer: &jiff::tz::TimeZone) -> Option<i64> {
     if tt.is_null() {
         return None;
     }
@@ -2017,7 +2068,7 @@ unsafe fn ical_time_to_unix(tt: *mut sys::ICalTime) -> Option<i64> {
 
     if is_date {
         // DATE anchors to midnight-UTC by design: the display side
-        // (`calendar`'s `unix_to_local`) reinterprets the resulting
+        // (`calendar`'s `unix_to_zone`) reinterprets the resulting
         // midnight-UTC `time_t` as a *local* calendar date, so this must stay
         // midnight-UTC or the day would drift. The zone argument is irrelevant
         // for a DATE (no time-of-day to shift) — pass the UTC singleton.
@@ -2081,13 +2132,13 @@ unsafe fn ical_time_to_unix(tt: *mut sys::ICalTime) -> Option<i64> {
     }
 
     // Genuinely floating DATE-TIME (no zone, not UTC): resolve its wall-clock
-    // fields in the local zone rather than assuming UTC (issue #388). Also
+    // fields in the viewer's zone rather than assuming UTC (issue #388). Also
     // covers a `TZID`'d time whose `VTIMEZONE` libical could not resolve (it
     // then reports the time as floating) — the local zone is the right
     // fallback for the viewer.
     // SAFETY: `WallClock::from_ical` requires a non-null live `ICalTime*`;
     // `tt` is non-null (checked at the top) and live for this borrow.
-    unsafe { WallClock::from_ical(tt) }.to_local_unix()
+    unsafe { WallClock::from_ical(tt) }.to_unix_in(offset_map(viewer))
 }
 
 /// The broken-down wall-clock fields of an `ICalTime` (no timezone attached).
@@ -2140,20 +2191,12 @@ impl WallClock {
         }
     }
 
-    /// Interpret these fields as a wall-clock time in the viewer's zone and
-    /// return POSIX UTC seconds: [`to_unix_in`](Self::to_unix_in) over the
-    /// UTC → offset map ([`offset_map`]) of jiff's
-    /// [`TimeZone::system`](jiff::tz::TimeZone::system), which reads `TZ`,
-    /// else `/etc/localtime`.
-    fn to_local_unix(self) -> Option<i64> {
-        self.to_unix_in(offset_map(&jiff::tz::TimeZone::system()))
-    }
-
     /// Interpret these fields as a wall-clock time in the zone whose UTC →
     /// offset map is `offset_at`, and return POSIX UTC seconds, by
     /// [`wall_clock_to_unix`]. Parameterised over the map so the DST edges
     /// below are testable without touching the process's `TZ`; production
-    /// passes the viewer's ([`to_local_unix`](Self::to_local_unix)) and a
+    /// passes the viewer's zone the expansion was handed
+    /// ([`CalClient::generate_instances`], through [`offset_map`]) and a
     /// resolved `TZID`'s libical zone ([`IcalZone::offset_at`]).
     ///
     /// A wall clock that falls on a DST transition still names exactly one
@@ -3203,7 +3246,9 @@ mod tests {
             minute: 30,
             second: 0,
         };
-        let unix = wall.to_local_unix().expect("valid local instant");
+        let unix = wall
+            .to_unix_in(super::offset_map(&jiff::tz::TimeZone::system()))
+            .expect("valid local instant");
         let back = jiff::Timestamp::from_second(unix)
             .unwrap()
             .to_zoned_datetime(jiff::tz::TimeZone::system());
@@ -3221,9 +3266,9 @@ mod tests {
 
     // ── Floating times on a DST transition ────────────────────────────────
     //
-    // `WallClock::to_unix_in` is the zone-parameterised half of
-    // `to_local_unix`, so these drive it with a hermetic zone instead of the
-    // system zone: the process's `TZ` is shared by every test thread, so
+    // `WallClock::to_unix_in` takes the zone, as the viewer's zone an
+    // expansion is handed reaches it, so these drive it with a hermetic zone
+    // instead of the system zone: the process's `TZ` is shared by every test thread, so
     // pinning `Europe/Berlin` there would race the rest of the suite (the
     // reason #1472's calendar tests do not do it either). Since #1694 a zone
     // reaches the rule as its UTC → offset map and nothing else, so the model
@@ -3673,7 +3718,7 @@ mod tests {
             second: i32::from(naive.second()),
         };
         let got = w
-            .to_local_unix()
+            .to_unix_in(super::offset_map(&jiff::tz::TimeZone::system()))
             .and_then(|unix| jiff::Timestamp::from_second(unix).ok())
             .expect("a floating time always resolves");
         assert_eq!(got.to_string(), want, "{naive}");
@@ -3710,6 +3755,45 @@ mod tests {
             (11, 30),
             "floating 11:30 must land at 11:30 local (issue #388), not 11:30 UTC",
         );
+    }
+
+    /// Every floating time of one expansion is read in the zone the expansion
+    /// was handed, not in the system zone: a daily series' `DTSTART`, each
+    /// occurrence, its `DTEND` and its `EXDATE`, expanded in +03:17, a zone the
+    /// test process is not in, land at their wall clocks there. Each time used
+    /// to read jiff's system zone itself, whose process-wide cache another
+    /// thread can reset between two of them, so one calendar pass could read
+    /// two zones across a host time-zone change (#1703 review).
+    #[test]
+    fn every_floating_time_of_an_expansion_is_read_in_the_zone_it_was_handed() {
+        let handed = jiff::tz::Offset::from_seconds(3 * 3_600 + 17 * 60)
+            .unwrap()
+            .to_time_zone();
+        let ical = "BEGIN:VEVENT\r\nUID:handed\r\nDTSTAMP:20260722T090000Z\r\n\
+                     DTSTART:20260722T113000\r\nDTEND:20260722T123000\r\n\
+                     RRULE:FREQ=DAILY;COUNT=3\r\nEXDATE:20260723T113000\r\n\
+                     SUMMARY:Lunch\r\nEND:VEVENT\r\n";
+        let at = |day: i8| {
+            handed
+                .to_timestamp(jiff::civil::date(2026, 7, day).at(11, 30, 0, 0))
+                .unwrap()
+        };
+        assert_ne!(
+            jiff::tz::TimeZone::system().to_offset(at(22)),
+            handed.to_offset(at(22)),
+            "fixture: the system zone reads these wall clocks elsewhere"
+        );
+        let mut got: Vec<(i64, i64)> =
+            super::expand_ical_in_for_test(ical, Y2026_START, Y2026_END, &handed)
+                .unwrap()
+                .iter()
+                .map(|i| (i.start_unix, i.end_unix))
+                .collect();
+        got.sort_unstable();
+        let want: Vec<(i64, i64)> = [22, 24]
+            .map(|day| (at(day).as_second(), at(day).as_second() + 3_600))
+            .to_vec();
+        assert_eq!(got, want, "11:30 to 12:30 in +03:17, without the 23rd");
     }
 
     // ── `TZID` times on a DST transition (#1590 item 4) ───────────────────

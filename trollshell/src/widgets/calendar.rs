@@ -1181,7 +1181,9 @@ fn flash_row_highlight_for(row: &gtk::Widget, duration: std::time::Duration) {
 
 /// Zones for the DST tests here and in `widgets::tasks` (#1554, #1694): the
 /// host tzdb's as jiff reads it (`TZDIR`, else the standard zoneinfo
-/// directories), and Havana's 2026 rules as a POSIX string.
+/// directories), and Havana's 2026 rules as a POSIX string. Plus a
+/// fixed-offset `TZif` file, for a test that changes the system zone under a
+/// running process (#1703).
 #[cfg(test)]
 pub(super) mod tz_fixtures {
     use jiff::tz::TimeZone;
@@ -1217,6 +1219,24 @@ pub(super) mod tz_fixtures {
                 None
             }
         }
+    }
+
+    /// A `TZif` file (RFC 8536, version 1) for a zone `utoff` seconds east of
+    /// UTC all year: no transitions, one local time type. What a re-exec'd
+    /// child's `TZ` names, so the system zone can change under a running
+    /// process without any tzdata.
+    pub(in crate::widgets) fn fixed_offset_tzif(utoff: i32) -> Vec<u8> {
+        let mut tzif = b"TZif".to_vec();
+        tzif.push(0); // version 1
+        tzif.extend_from_slice(&[0; 15]);
+        // isutcnt, isstdcnt, leapcnt, timecnt, typecnt, charcnt
+        for count in [0_u32, 0, 0, 0, 1, 4] {
+            tzif.extend_from_slice(&count.to_be_bytes());
+        }
+        tzif.extend_from_slice(&utoff.to_be_bytes());
+        tzif.extend_from_slice(&[0, 0]); // isdst, designation index
+        tzif.extend_from_slice(b"TST\0");
+        tzif
     }
 
     /// The instant `y-m-d h:00` UTC.

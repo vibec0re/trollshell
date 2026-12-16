@@ -18,10 +18,10 @@ use chrono::{DateTime, Datelike, Local, NaiveDate};
 use hytte::adw::{self, prelude::*};
 use hytte::gtk::{self, glib};
 use hytte::prelude::*;
-use hytte::services::calendar::local_midnight;
+use hytte::services::calendar::{fresh_system_zone, local_midnight};
 use hytte::services::tasks::{self, Task, TaskList};
 
-use super::calendar::{civil_date, local_of, zoned_now};
+use super::calendar::{civil_date, local_of};
 
 /// Build the sidebar tasks widget. Owns its own subscription to
 /// `tasks::tasks()`; refreshes on each sidebar open like the calendar
@@ -744,6 +744,25 @@ fn due_value(
     Some(local_midnight(date, now.time_zone()))
 }
 
+/// [`DuePicker::value`] without the widget: the due instant `mode` (and, in
+/// "Pick" mode, `selected`) stands for, by [`due_value`], with today and the
+/// day's start read in the viewer's zone as of this call.
+///
+/// The zone is [`fresh_system_zone`], read once and used for the whole
+/// answer. Reread: jiff keeps the system zone for up to 5 minutes, while the
+/// chrono `Local` the answer is shown and stored through rereads it about once
+/// a second, so just after a host time-zone change a "Today" would be today's
+/// start in the old zone: the #1703 review moved a running shell from Berlin
+/// to New York at 20:00 on 2026-12-15 and the picker wrote
+/// `DUE:20261215T230000Z`, 18:00 that day in New York, already overdue. Read
+/// once: today and the day's start come from the same zone even if another
+/// thread resets jiff's process-wide cache in between. Once per read, which is
+/// once per save, not per task row.
+fn picked_due(mode: DueMode, selected: Option<NaiveDate>) -> Option<DateTime<Local>> {
+    let now = jiff::Timestamp::now().to_zoned_datetime(fresh_system_zone());
+    local_of(due_value(mode, selected.and_then(civil_date), &now)?.timestamp())
+}
+
 impl DuePicker {
     fn new() -> Self {
         let container = gtk::Box::new(gtk::Orientation::Vertical, 6);
@@ -931,14 +950,11 @@ impl DuePicker {
 
     /// Current value as the start of the chosen day, in local time. Returns
     /// `None` when the picker is in "No date" mode, or in "Pick" mode with no
-    /// date selected yet. See [`due_value`]. The day starts in jiff (#1694)
+    /// date selected yet. See [`picked_due`]. The day starts in jiff (#1694)
     /// and reaches `tasks::create_task`/`edit_task` as the chrono instant
     /// they still take until #1696.
     fn value(&self) -> Option<DateTime<Local>> {
-        let mode = *self.mode.borrow();
-        let selected = (*self.selected.borrow()).and_then(civil_date);
-        let now = zoned_now(Local::now())?;
-        local_of(due_value(mode, selected, &now)?.timestamp())
+        picked_due(*self.mode.borrow(), *self.selected.borrow())
     }
 
     /// Seed the picker from an existing task. Picks "Today"/"Tomorrow" when
@@ -1046,8 +1062,10 @@ fn month(m: u32) -> &'static str {
 /// `TROLLSHELL_REQUIRE_TZDATA=1` (#1595).
 #[cfg(test)]
 mod due_value_tests {
-    use super::super::calendar::tz_fixtures::{havana, tzdb_zone_or_skip, utc, zoned};
-    use super::{DueMode, due_value};
+    use super::super::calendar::tz_fixtures::{
+        fixed_offset_tzif, havana, tzdb_zone_or_skip, utc, zoned,
+    };
+    use super::{DueMode, due_value, picked_due};
 
     /// [`due_value`] in `now`'s zone, as the instant it names.
     fn due(
@@ -1096,6 +1114,70 @@ mod due_value_tests {
             None
         );
         assert_eq!(due(DueMode::Pick, None, &now), None);
+    }
+
+    const PICKER_CHILD: &str = "TROLLSHELL_1703_DUE_PICKER_CHILD";
+    const PICKER_CHILD_OK: &str = "trollshell-1703-due-picker-child-reached-the-end";
+
+    /// A due picked just after a host time-zone change starts its day in the
+    /// new zone, not in the one jiff cached up to 5 minutes earlier
+    /// ([`picked_due`], #1703 review). The child runs with `TZ` naming a
+    /// scratch `TZif` file, as `/etc/localtime` names the host's: one pick in
+    /// +01:00, then the file becomes a −05:00 zone, and the next pick must be
+    /// −05:00's midnight. jiff still holds +01:00 at that point (the child
+    /// checks it), so what is measured is the picker's own reread.
+    #[test]
+    fn a_due_picked_after_a_zone_change_starts_in_the_new_zone() {
+        let dir = tempfile::tempdir().expect("a scratch dir");
+        let zone = dir.path().join("localtime");
+        std::fs::write(&zone, fixed_offset_tzif(3_600)).expect("write the zone");
+        let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+                "widgets::tasks::due_value_tests::due_picker_child",
+            ])
+            .env("TZ", &zone)
+            .env(PICKER_CHILD, &zone)
+            .output()
+            .expect("re-exec the test binary");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains(PICKER_CHILD_OK),
+            "--- stdout ---\n{stdout}\n--- stderr ---\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// The child half of the test above; a no-op outside its child.
+    #[test]
+    fn due_picker_child() {
+        let Some(zone) = std::env::var_os(PICKER_CHILD) else {
+            return;
+        };
+        let zone = std::path::Path::new(&zone);
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 6, 15);
+        let pick = || picked_due(DueMode::Pick, day).map(|due| due.timestamp());
+        assert_eq!(
+            pick(),
+            Some(utc(2026, 6, 14, 23).as_second()),
+            "a pick in +01:00"
+        );
+        let next = zone.with_extension("next");
+        std::fs::write(&next, fixed_offset_tzif(-5 * 3_600)).expect("write the next zone");
+        std::fs::rename(&next, zone).expect("switch the zone");
+        assert_eq!(
+            jiff::tz::TimeZone::system().to_offset(jiff::Timestamp::now()),
+            jiff::tz::Offset::from_seconds(3_600).unwrap(),
+            "fixture: jiff still holds the zone the last pick read"
+        );
+        assert_eq!(
+            pick(),
+            Some(utc(2026, 6, 15, 5).as_second()),
+            "the next pick, in -05:00"
+        );
+        println!("{PICKER_CHILD_OK}");
     }
 }
 

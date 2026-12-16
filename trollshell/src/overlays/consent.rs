@@ -48,7 +48,7 @@
 //! agent permanent access. `Esc` dismisses either card, sending nothing, and
 //! the buttons stay focusable, so `Tab` reaches them for a keyboard user who
 //! means to answer ("I'd prefer to tab to the button"). See
-//! [`keyboard_default`].
+//! `keyboard_default`.
 //!
 //! **Bounded (60 s).** Every prompt tears down after `PROMPT_TIMEOUT`, so a
 //! wedged UI never leaves a card on screen; that teardown sends nothing (the

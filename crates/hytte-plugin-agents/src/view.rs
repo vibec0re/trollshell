@@ -1073,9 +1073,10 @@ pub fn age(now_unix: i64, then_unix: i64) -> String {
 /// it is absent or unparseable — one missing age label, never a lost row.
 #[must_use]
 pub fn parse_set_at(raw: &str) -> Option<i64> {
-    chrono::DateTime::parse_from_rfc3339(raw)
+    // Whole seconds, floored (a fraction before 1970 must not round toward 0).
+    raw.parse::<jiff::Timestamp>()
         .ok()
-        .map(|dt| dt.timestamp())
+        .map(|t| t.as_second() - i64::from(t.subsec_nanosecond() < 0))
 }
 
 /// The hive-level section every panel carries: reachability, the swarm in
@@ -1468,6 +1469,21 @@ mod tests {
         );
         assert_eq!(parse_set_at("not a timestamp"), None);
         assert_eq!(parse_set_at("1757239200"), None);
+        // A fraction truncates to the whole second; a bare local time has no
+        // offset and is refused.
+        assert_eq!(
+            parse_set_at("2026-09-07T10:00:00.999Z"),
+            Some(1_788_775_200)
+        );
+        assert_eq!(parse_set_at("2026-09-07T10:00:00"), None);
+        // Whole seconds are floored, as chrono did: .5 s before 1970 is -1, and
+        // a whole second there is exact.
+        assert_eq!(parse_set_at("1969-12-31T23:59:59.5Z"), Some(-1));
+        assert_eq!(parse_set_at("1969-12-31T23:59:59Z"), Some(-1));
+        assert_eq!(parse_set_at("1969-12-31T23:59:58Z"), Some(-2));
+        // Deliberate P1 change: jiff reads at most 9 fraction digits (chrono
+        // took more); no producer writes them.
+        assert_eq!(parse_set_at("2026-09-07T10:00:00.1234567891Z"), None);
     }
 
     /// **Line 2 is exactly one line, at every status length** — the property

@@ -48,7 +48,6 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use chrono::Utc;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot};
@@ -669,7 +668,7 @@ impl DenyToastLimiter {
 
 /// The current wall clock in unix seconds.
 fn now_unix() -> i64 {
-    Utc::now().timestamp()
+    jiff::Timestamp::now().as_second()
 }
 
 impl BrokerState {
@@ -2305,6 +2304,24 @@ mod tests {
     use super::*;
     use crate::grants::Grant;
     use tokio::io::AsyncReadExt as _;
+
+    /// `now_unix` is the plain Unix-epoch second count (what `Utc::now()
+    /// .timestamp()` was): checked against `std`'s own epoch clock, which shares
+    /// no code with the time crate, with a few seconds' slack for the two reads.
+    #[test]
+    fn now_unix_is_std_epoch_seconds() {
+        let std_secs = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("after the epoch")
+                .as_secs(),
+        )
+        .expect("fits");
+        let ours = now_unix();
+        assert!((ours - std_secs).abs() <= 2, "{ours} vs {std_secs}");
+        // A sanity floor in literal seconds: this is 2025 or later.
+        assert!(ours > 1_735_689_600, "{ours}");
+    }
 
     fn store(grants: Vec<Grant>) -> GrantStore {
         GrantStore::from_grants(grants)

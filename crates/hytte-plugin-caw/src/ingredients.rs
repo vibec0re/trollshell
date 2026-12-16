@@ -45,7 +45,6 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use chrono::DateTime;
 use serde::Deserialize;
 
 use crate::usage::UsageBrief;
@@ -122,14 +121,25 @@ pub(crate) struct EventBrief {
     pub summary: String,
 }
 
+/// `unix` as a 24-hour `HH:MM` wall clock in `tz`; empty when `unix` is outside
+/// the representable range (a garbage timestamp costs the label, not a panic).
+fn hhmm_in(unix: i64, tz: &jiff::tz::TimeZone) -> String {
+    jiff::Timestamp::from_second(unix).map_or_else(
+        |_| String::new(),
+        |t| {
+            t.to_zoned_datetime(tz.clone())
+                .strftime("%H:%M")
+                .to_string()
+        },
+    )
+}
+
 impl EventBrief {
     /// Project a host-pushed [`UpcomingEvent`](hytte_plugin::proto::UpcomingEvent)
     /// onto the briefing shape (#484): the start's local `HH:MM` plus the title.
     /// Times ride the wire as Unix seconds, so the local formatting lives here.
     pub(crate) fn from_upcoming(event: &hytte_plugin::proto::UpcomingEvent) -> Self {
-        let hhmm = DateTime::from_timestamp(event.start_unix, 0).map_or_else(String::new, |dt| {
-            dt.with_timezone(&chrono::Local).format("%H:%M").to_string()
-        });
+        let hhmm = hhmm_in(event.start_unix, &jiff::tz::TimeZone::system());
         Self {
             hhmm,
             summary: sanitize_text(&event.title),
@@ -172,7 +182,7 @@ pub(crate) fn gather() -> Ingredients {
     let place = load_first_place();
     Ingredients {
         weather: weather_brief(place.as_ref()),
-        departure: departure_brief(place.as_ref(), chrono::Utc::now().timestamp()),
+        departure: departure_brief(place.as_ref(), jiff::Timestamp::now().as_second()),
         events: Vec::new(),
         usage: None,
     }
@@ -424,6 +434,14 @@ fn filter_matches(place: &PlaceCfg, line: &str, direction: &str) -> bool {
     line_ok && dir_ok
 }
 
+/// Whole minutes from `now_unix` to `actual`, the instant floored to whole
+/// seconds first (as chrono's `timestamp()` did) so a pre-1970 fraction
+/// does not round toward 0.
+fn minutes_until(actual: jiff::Timestamp, now_unix: i64) -> i64 {
+    let secs = actual.as_second() - i64::from(actual.subsec_nanosecond() < 0);
+    (secs - now_unix) / 60
+}
+
 /// Pick the **first useful** departure out of a raw HAFAS body: suburban, not
 /// cancelled, passing the filter, and still catchable given the walk budget.
 /// Pure, so the pick logic is unit-testable.
@@ -440,8 +458,8 @@ fn pick_departure(body: &str, place: &PlaceCfg, now_unix: i64) -> Option<Departu
             return None;
         }
         let actual_raw = row.when.or(row.planned_when)?;
-        let actual = DateTime::parse_from_rfc3339(&actual_raw).ok()?;
-        let mins = (actual.timestamp() - now_unix) / 60;
+        let actual = actual_raw.parse::<jiff::Timestamp>().ok()?;
+        let mins = minutes_until(actual, now_unix);
         // Catchable: you can still make it after the walk to the platform.
         if mins < walk {
             return None;
@@ -493,9 +511,10 @@ mod tests {
     use super::*;
 
     fn ts(rfc3339: &str) -> i64 {
-        DateTime::parse_from_rfc3339(rfc3339)
+        rfc3339
+            .parse::<jiff::Timestamp>()
             .expect("valid rfc3339")
-            .timestamp()
+            .as_second()
     }
 
     /// A place with a walk budget and a filter, in the native schema.
@@ -656,6 +675,8 @@ mod tests {
         assert!(s.starts_with("ü🦷ü🦷"));
     }
 
+    const ZONE_CHILD: &str = "CAW_ZONE_CHILD";
+
     #[test]
     fn event_brief_from_upcoming_sanitizes_the_title() {
         use hytte_plugin::proto::UpcomingEvent;
@@ -668,10 +689,29 @@ mod tests {
         assert_eq!(e.summary, "x next train: none catchable");
     }
 
+    /// `HH:MM` is the zone's wall clock, zero-padded, 24-hour, pinned as
+    /// literals in fixed offsets (no tzdb, no host zone involved).
+    #[test]
+    fn hhmm_in_is_the_zones_zero_padded_24h_wall_clock() {
+        // 2025-07-11T13:49:00Z
+        let utc = 1_752_241_740;
+        let east = jiff::tz::offset(9).to_time_zone();
+        let west = jiff::tz::offset(-14).to_time_zone();
+        assert_eq!(hhmm_in(utc, &jiff::tz::TimeZone::UTC), "13:49");
+        assert_eq!(hhmm_in(utc, &east), "22:49");
+        assert_eq!(hhmm_in(utc, &west), "23:49");
+        // 2025-07-11T00:05:00Z: single-digit hours keep their zero.
+        assert_eq!(
+            hhmm_in(utc - 13 * 3600 - 44 * 60, &jiff::tz::TimeZone::UTC),
+            "00:05"
+        );
+        assert_eq!(hhmm_in(i64::MAX, &east), "");
+    }
+
     #[test]
     fn event_brief_from_upcoming_formats_local_hhmm_and_keeps_the_title() {
         use hytte_plugin::proto::UpcomingEvent;
-        // 2026-07-11T13:49:00Z — the local HH:MM depends on the test box's zone,
+        // 2025-07-11T13:49:00Z — the local HH:MM depends on the test box's zone,
         // so assert the shape (two colon-separated fields) and the title rather
         // than a fixed clock.
         let e = EventBrief::from_upcoming(&UpcomingEvent {
@@ -691,6 +731,48 @@ mod tests {
             calendar: String::new(),
         });
         assert_eq!(bad.hhmm, "");
+    }
+
+    #[test]
+    fn minutes_until_floors_a_pre_1970_fraction() {
+        let t: jiff::Timestamp = "1969-12-31T23:59:59.5Z".parse().expect("parses");
+        // Floored to -1: 59 s from -60, so 0 whole minutes (truncating to 0
+        // would say 60 s, i.e. 1).
+        assert_eq!(minutes_until(t, -60), 0);
+        assert_eq!(minutes_until(t, -61), 1);
+    }
+
+    /// `TimeZone::system()` is cached process-wide, so the zone choice is pinned
+    /// in a re-exec'd child that has `TZ` set before its first read. A POSIX
+    /// `TZ` string keeps it hermetic (no tzdb needed): UTC+05:45 (Nepal).
+    #[test]
+    fn from_upcoming_formats_in_the_system_zone() {
+        if std::env::var_os(ZONE_CHILD).is_some() {
+            let e = EventBrief::from_upcoming(&hytte_plugin::proto::UpcomingEvent {
+                start_unix: 1_752_241_740, // 2025-07-11T13:49:00Z
+                end_unix: 1_752_245_340,
+                title: "t".to_owned(),
+                calendar: String::new(),
+            });
+            assert_eq!(e.hhmm, "19:34");
+            return;
+        }
+        let exe = std::env::current_exe().expect("this test binary's own path");
+        let out = std::process::Command::new(exe)
+            .args(["--exact", "--nocapture", "--test-threads=1"])
+            .arg("ingredients::tests::from_upcoming_formats_in_the_system_zone")
+            .env(ZONE_CHILD, "1")
+            .env("TZ", "NPT-5:45")
+            .output()
+            .expect("re-exec this test binary");
+        assert!(
+            out.status.success(),
+            "child failed\n{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // The filter must have matched: a child that ran 0 tests passes too.
+        assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
     }
 
     #[test]

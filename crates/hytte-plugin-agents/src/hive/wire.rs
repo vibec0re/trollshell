@@ -532,7 +532,7 @@ pub struct AgentStatusRow {
     /// (`hive-sh4re/src/container.rs:82-85`), `None` exactly when
     /// `status_text` is.
     ///
-    /// Kept as the **raw string** rather than a `chrono::DateTime`, and
+    /// Kept as the **raw string** rather than a `jiff::Timestamp`, and
     /// parsed at render time: a timestamp this build cannot parse should cost
     /// one age label, not the whole roster, and a strongly-typed field would
     /// fail the entire `agent_statuses` decode on one malformed value.

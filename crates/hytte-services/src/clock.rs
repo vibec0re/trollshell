@@ -174,9 +174,7 @@ mod tests {
 
             // The service's first value is read after the reset in `start`.
             let handles = glib::MainContext::default()
-                .with_thread_default(|| {
-                    ClockService.start(hytte_reactive::runtime::handle())
-                })
+                .with_thread_default(|| ClockService.start(hytte_reactive::runtime::handle()))
                 .expect("acquire the main context");
             assert_eq!(offset(&handles.now.get_cloned()), WEST, "start");
 

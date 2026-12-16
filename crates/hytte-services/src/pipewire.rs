@@ -74,6 +74,18 @@ pub struct Sink {
     /// `true` if this sink matches the current `default.audio.sink`
     /// metadata.
     pub is_default: bool,
+    /// Whether the sink has reported its own volume and mute yet: its first
+    /// `Props` from `PipeWire`. The registry announces a node before the node
+    /// reports, so a new sink is listed with this `false` and `volume` and
+    /// `muted` at the placeholders `0.0` and `false`, which are not a reading.
+    /// It turns `true` on that first report and never goes back; a node
+    /// re-created under a new id is a new sink and starts at `false` again.
+    ///
+    /// Only a consumer that diffs readings needs it. The shell's volume OSD
+    /// reads a default sink with this `false` as no reading, so a hot-plugged
+    /// sink that becomes the default before it reports seeds the OSD
+    /// silently instead of popping it at its real volume (#1552).
+    pub volume_known: bool,
 }
 
 /// One audio input device. Same shape as [`Sink`]; `PipeWire` treats the
@@ -152,7 +164,8 @@ impl Default for PipewireHandles {
 /// backend's first report included — which is indistinguishable from a real
 /// 0 % sink here. A consumer that must tell the two apart (the shell's OSD,
 /// which must not take the first real reading for a change) derives the
-/// default sink from [`sinks`] instead, where that state is an absent entry.
+/// default sink from [`sinks`] instead, where that state is an absent entry
+/// (or a default sink whose [`Sink::volume_known`] is still `false`).
 pub fn default_sink() -> impl Signal<Item = Volume> {
     registry::with(|r| {
         r.get::<PipewireHandles>()

@@ -421,14 +421,7 @@ pub(super) fn run_once(
 
                     state_add.borrow_mut().nodes.insert(
                         obj.id,
-                        NodeEntry {
-                            role,
-                            name,
-                            description,
-                            app_name,
-                            channel_volumes: Vec::new(),
-                            mute: false,
-                        },
+                        NodeEntry::announced(role, name, description, app_name),
                     );
 
                     // Bind a proxy so we can receive param events for
@@ -448,9 +441,10 @@ pub(super) fn run_once(
                     }
 
                     // Emit a snapshot so subscribers see the new node
-                    // even before the first param event lands (with
-                    // placeholder volume = 0). The next param event
-                    // will overwrite with real values.
+                    // even before the first param event lands, with
+                    // placeholder volume 0 — a sink says so with
+                    // `volume_known: false` (#1552). The first param event
+                    // overwrites them with real values.
                     emit_snapshots(&mut state_add.borrow_mut());
                 }
                 ObjectType::Metadata => {
@@ -596,23 +590,10 @@ fn bind_node_for_params(
                 return;
             };
             let mut s = state.borrow_mut();
-            if let Some(entry) = s.nodes.get_mut(&id) {
-                let mut changed = false;
-                if let Some(cv) = channel_volumes
-                    && cv != entry.channel_volumes
-                {
-                    entry.channel_volumes = cv;
-                    changed = true;
-                }
-                if let Some(m) = mute
-                    && m != entry.mute
-                {
-                    entry.mute = m;
-                    changed = true;
-                }
-                if changed {
-                    emit_snapshots(&mut s);
-                }
+            if let Some(entry) = s.nodes.get_mut(&id)
+                && entry.apply_props(channel_volumes, mute)
+            {
+                emit_snapshots(&mut s);
             }
         })
         .register();
@@ -992,6 +973,7 @@ pub(super) fn emit_snapshots(state: &mut AudioState) {
                 volume,
                 muted: entry.mute,
                 is_default: default_sink_name == Some(entry.name.as_str()),
+                volume_known: entry.props_known,
             }),
             AudioRole::Source => sources.push(Source {
                 id: *id,
@@ -1204,9 +1186,10 @@ pub(super) fn send_command(cmd: Command) {
 #[cfg(test)]
 mod tests {
     use super::{
-        COMMAND_TX, Command, DEFAULT_VALUE_TYPE, PW_INIT, SessionEnd, default_value_json,
-        initial_slot, parse_default_name, pw, reconnect_after, run_sessions_with, send_command,
-        session_receiver, supervise_sessions,
+        AudioRole, AudioState, COMMAND_TX, Command, DEFAULT_VALUE_TYPE, NodeEntry, PW_INIT,
+        PipewireHandles, SessionEnd, Sink, default_value_json, emit_snapshots, initial_slot,
+        parse_default_name, pw, reconnect_after, run_sessions_with, send_command, session_receiver,
+        supervise_sessions,
     };
     use crate::retry;
     use hytte_reactive::test_lock::TEST_LOCK;
@@ -1216,6 +1199,81 @@ mod tests {
     use std::sync::{Arc, Mutex, PoisonError};
     use std::thread;
     use std::time::{Duration, Instant};
+
+    /// #1552: a hot-plugged sink that the session manager makes the default
+    /// before its first `Props` is published as the default with
+    /// `volume_known: false`, because its `0.0` is a placeholder. Saying so is
+    /// what lets the shell's volume OSD seed on the real value instead of
+    /// popping at it. On that first `Props` it turns known, at its real
+    /// volume. A sink that already reported is published exactly as before.
+    ///
+    /// Takes the steps the registry walker, the metadata listener and the
+    /// `Props` listener take (`NodeEntry::announced`, the default's name,
+    /// `NodeEntry::apply_props`), each followed by the `emit_snapshots` they
+    /// call. The callbacks themselves need a live `PipeWire`.
+    ///
+    /// Falsify with `props_known: true` in `NodeEntry::announced`, or
+    /// `volume_known: true` in `emit_snapshots`: either reds.
+    #[test]
+    fn a_hot_plugged_default_is_published_volume_unknown_until_its_first_props() {
+        let mut state = AudioState::new(PipewireHandles::default());
+        let sink = |name: &str| {
+            NodeEntry::announced(AudioRole::Sink, name.to_owned(), name.to_owned(), None)
+        };
+        let published = |state: &AudioState, id: u32| {
+            state
+                .handles
+                .sinks
+                .get_cloned()
+                .into_iter()
+                .find(|s| s.id == id)
+        };
+        let report = |state: &mut AudioState, id: u32, gain: f32| {
+            let entry = state.nodes.get_mut(&id).expect("an announced node");
+            assert!(entry.apply_props(Some(vec![gain, gain]), Some(false)));
+            emit_snapshots(state);
+        };
+
+        // The analog sink is announced, reports, and is the default.
+        state.nodes.insert(41, sink("analog"));
+        state.default_sink_name = Some("analog".to_owned());
+        emit_snapshots(&mut state);
+        assert_eq!(
+            published(&state, 41).map(|s| s.volume_known),
+            Some(false),
+            "announced, not yet reported",
+        );
+        report(&mut state, 41, 0.5);
+        let analog = published(&state, 41).expect("analog listed");
+        assert!(analog.volume_known && analog.is_default, "{analog:?}");
+
+        // Hot-plug: the USB sink is announced, then made the default before
+        // it reports.
+        state.nodes.insert(42, sink("usb"));
+        emit_snapshots(&mut state);
+        state.default_sink_name = Some("usb".to_owned());
+        emit_snapshots(&mut state);
+        let usb = published(&state, 42).expect("listed as soon as it is announced");
+        assert!(usb.is_default, "{usb:?}");
+        assert!(
+            !usb.volume_known,
+            "a placeholder published as a reading: {usb:?}"
+        );
+        assert_eq!(
+            published(&state, 41),
+            Some(Sink {
+                is_default: false,
+                ..analog
+            }),
+            "the sink that reported is published as before",
+        );
+
+        // Its first `Props`.
+        report(&mut state, 42, 0.6);
+        let usb = published(&state, 42).expect("usb listed");
+        assert!(usb.volume_known && usb.is_default, "{usb:?}");
+        assert!((usb.volume - 0.6).abs() < 1e-6, "{usb:?}");
+    }
 
     /// The value a default pick writes is the one the reader takes back off the
     /// effective key — `{"name": …}` tagged `Spa:String:JSON`, what `wpctl

@@ -456,6 +456,7 @@ mod tests {
             volume: 0.0,
             muted: false,
             is_default,
+            volume_known: true,
         }
     }
 

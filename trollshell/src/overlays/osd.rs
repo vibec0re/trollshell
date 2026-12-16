@@ -351,7 +351,9 @@ fn install_subscriptions() {
     // change from re-firing it. The default sink's *id* rides along with the
     // value: switching the default between two present sinks changes the
     // value without the user touching a volume key, so [`VolumeGate`] seeds
-    // silently on an id change and only shows a change on the same sink.
+    // silently on an id change and only shows a change on the same sink. A
+    // default sink that has not reported its volume yet reads as no reading
+    // (`default_volume`), so a hot-plugged default seeds on its real volume.
     {
         let mut gate = VolumeGate::default();
         let volume = pipewire::sinks().map(|sinks| default_volume(&sinks));
@@ -521,10 +523,12 @@ impl StartupGuard {
 /// seeds too, because a switch between two present sinks changes the value
 /// with no volume key involved. A volume change on the new sink right after
 /// the switch compares against the seeded value, so it still shows. A
-/// placeholder (`None`, no default sink) shows nothing and clears the
-/// baseline, so whatever comes back next seeds: no volume key can reach the
-/// default sink while there is none, and `PipeWire` reuses freed global ids,
-/// so a sink returning under the old id is not evidence it is the same sink.
+/// placeholder (`None`: no default sink, or one that has not reported its
+/// volume yet) shows nothing and clears the baseline, so whatever comes back
+/// next seeds: no volume key can reach the default sink while there is none,
+/// a sink's first report is not a change, and `PipeWire` reuses freed global
+/// ids, so a sink returning under the old id is not evidence it is the same
+/// sink.
 ///
 /// [`StartupGuard` documents]: StartupGuard
 #[derive(Debug, Default)]
@@ -670,16 +674,26 @@ fn detect_battery_event(prev: Option<&Battery>, curr: &Battery) -> Option<Batter
 /// sink is the default, which `default_sink()` instead reports as a
 /// real-looking `Volume::default()`. The id is what [`VolumeGate`] uses to tell
 /// a volume change from a switch of default sink.
+///
+/// Also `None` while the default sink has not reported its volume yet
+/// (`volume_known` is `false`): its `0.0` is the backend's placeholder, not a
+/// reading. A hot-plugged sink can become the default in that window, and
+/// seeding the gate on the placeholder showed its first real volume as a
+/// change (#1552). As `None` it clears the gate, so the real volume seeds.
 fn default_volume(sinks: &[Sink]) -> Option<(u32, Volume)> {
-    sinks.iter().find(|s| s.is_default).map(|s| {
-        (
-            s.id,
-            Volume {
-                linear: s.volume,
-                muted: s.muted,
-            },
-        )
-    })
+    sinks
+        .iter()
+        .find(|s| s.is_default)
+        .filter(|s| s.volume_known)
+        .map(|s| {
+            (
+                s.id,
+                Volume {
+                    linear: s.volume,
+                    muted: s.muted,
+                },
+            )
+        })
 }
 
 fn render_volume(v: Volume) -> State {
@@ -1072,6 +1086,7 @@ mod tests {
             volume,
             muted,
             is_default,
+            volume_known: true,
         }
     }
 
@@ -1182,6 +1197,65 @@ mod tests {
             gate.admit(default_volume(&hdmi)),
             None,
             "a switch is not a volume change"
+        );
+    }
+
+    /// #1552: a hot-plugged sink that becomes the default before it has
+    /// reported its volume is listed at the backend's `0.0` placeholder with
+    /// `volume_known: false`. That is no reading, so its first real volume
+    /// seeds silently. Seeding on the placeholder showed the real volume as a
+    /// change: one OSD on every such hot-plug, with no key pressed. A change
+    /// after the first report still shows, and a reported default is read
+    /// exactly as before.
+    ///
+    /// **Falsification:** drop the `volume_known` filter from
+    /// `default_volume` and the fourth step shows 60 %.
+    #[test]
+    fn a_hot_plugged_default_seeds_on_its_first_report_not_its_placeholder() {
+        let at = |id, name: &str, volume, is_default, volume_known| Sink {
+            id,
+            volume_known,
+            ..sink(name, volume, false, is_default)
+        };
+        let unreported_default = [
+            at(41, "analog", 0.5, false, true),
+            at(42, "usb", 0.0, true, false),
+        ];
+        assert_eq!(
+            default_volume(&unreported_default),
+            None,
+            "an unreported default is no reading"
+        );
+
+        let steps = [
+            vec![at(41, "analog", 0.5, true, true)],
+            // Announced, not the default yet.
+            vec![
+                at(41, "analog", 0.5, true, true),
+                at(42, "usb", 0.0, false, false),
+            ],
+            // The session manager makes it the default before it reports.
+            unreported_default.to_vec(),
+            // Its first report.
+            vec![
+                at(41, "analog", 0.5, false, true),
+                at(42, "usb", 0.6, true, true),
+            ],
+            // A volume key.
+            vec![
+                at(41, "analog", 0.5, false, true),
+                at(42, "usb", 0.65, true, true),
+            ],
+        ];
+        let mut gate = VolumeGate::default();
+        let shown: Vec<Option<Volume>> = steps
+            .iter()
+            .map(|sinks| gate.admit(default_volume(sinks)))
+            .collect();
+        assert_eq!(
+            shown,
+            vec![None, None, None, None, Some(vol(0.65, false))],
+            "only the volume key shows",
         );
     }
 

@@ -460,7 +460,10 @@ async fn start_recording(
         ));
         return;
     }
-    let path = dir.join(recording_file_name_now()).to_string_lossy().into_owned();
+    let path = dir
+        .join(recording_file_name_now())
+        .to_string_lossy()
+        .into_owned();
 
     let args = recorder_args(&path, Some(&geometry), audio.get());
     match launch_unit(&path, &args).await {

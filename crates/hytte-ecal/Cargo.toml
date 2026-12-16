@@ -9,9 +9,11 @@ description = "Minimal hand-written FFI for evolution-data-server's libecal-2.0 
 
 [dependencies]
 anyhow.workspace = true
-# `clock` pulls in the local-timezone lookup we need to resolve a floating
-# (zone-less) DTSTART in the viewer's zone rather than assuming UTC (#388).
-chrono.workspace = true
+# The viewer's zone (`TimeZone::system()`) a floating (zone-less) time is read
+# in, rather than UTC (#388), and the civil wall clock `wall_clock_to_unix` takes
+# (#1694). No arithmetic on a zone happens here: the DST rule runs over a UTC ->
+# offset map, which libical supplies for its own zones.
+jiff.workspace = true
 tracing.workspace = true
 
 [build-dependencies]

@@ -27,12 +27,6 @@ anyhow.workspace = true
 # resolves a package. `hytte-sensors` takes the baseline alone.
 nix = { workspace = true, features = ["signal", "poll"] }
 chrono.workspace = true
-# Resolves a task due's `TZID` to its own zone, so a wall clock inside that
-# zone's DST fold or gap is read there and not in the viewer's (#1588; see
-# `tasks::dpt_to_zone`). Also the IANA zones `calendar::local_midnight`'s DST
-# tests pin against (#1554). The same crate and features as `icalendar`'s
-# `chrono-tz` edge, so it adds no resolved package and changes no feature set.
-chrono-tz.workspace = true
 futures-channel.workspace = true
 futures-signals.workspace = true
 futures-util = { workspace = true, features = ["std"] }
@@ -51,8 +45,10 @@ hytte-reactive = { path = "../hytte-reactive" }
 # actual `/proc` and `/sys` reads. See the crate's own doc comment.
 hytte-sensors = { workspace = true }
 # The clock service's ticking time (`clock::now()`, #1695): a `ZonedDateTime` in
-# the system zone, whose 5-minute zone cache the tick drops once a minute.
-# Feature set and rationale on the workspace entry.
+# the system zone, whose 5-minute zone cache the tick drops once a minute. And
+# the calendar/tasks time-zone core (#1694): a task due's `TZID` resolves
+# against the host tzdb (`jiff::tz::TimeZone::get`), and a calendar day starts at
+# `Date::to_zoned_datetime`. Feature set and rationale on the workspace entry.
 jiff.workspace = true
 niri-ipc.workspace = true
 # Native PipeWire client. libpipewire-sys / libspa-sys discover the C
@@ -79,7 +75,6 @@ tokio = { workspace = true, features = [
 tracing.workspace = true
 icalendar = { version = "0.17", default-features = false, features = [
   "parser",
-  "chrono-tz",
 ] }
 # Direct zbus dep retained for the wire data types (`zbus::{OwnedVariant,
 # Variant, ObjectPath, OwnedObjectPath, …}`, at the crate root since zbus 6

@@ -29,7 +29,10 @@ chrono.workspace = true
 # struct in `main.rs`.
 clap = { workspace = true, features = ["derive"] }
 # `hytte_services::clock::now()`'s time (#1695): the bar clock's label and the
-# plugins' `ClockState` are formatted from a jiff `ZonedDateTime`.
+# plugins' `ClockState` are formatted from a jiff `ZonedDateTime`. And the due
+# picker's and the calendar browse cutoff's day starts
+# (`hytte_services::calendar::local_midnight`, #1694), and the host-tzdb zones
+# their DST tests pin against.
 jiff.workspace = true
 clap_complete.workspace = true
 hytte = { path = "../crates/hytte" }
@@ -149,5 +152,3 @@ tokio = { workspace = true, features = [
 # The `socket_in_use` single-instancing probe test (#436) binds a real
 # `UnixListener` in a scratch dir; tempfile gives it (and cleans it up).
 tempfile.workspace = true
-# Real IANA zones for the calendar/tasks widgets' local-midnight tests (#1554).
-chrono-tz.workspace = true

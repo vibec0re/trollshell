@@ -5460,22 +5460,66 @@ color-scheme` → `'prefer-light'`), open the Settings drawer: the "Dark
      `systemctl restart systemd-networkd` keeps the panel on networkd.
 
 - [ ] **(#1688)** systemd's own `.network` files do not make networkd the
-      link source. Use a NixOS box on NetworkManager with a container that
-      has `privateNetwork = true` running, and start networkd
-      (`sudo systemctl start systemd-networkd`). `networkctl list` shows the
-      container's `ve-<name>` link `configured` and every other link
-      `unmanaged`, and `networkctl status ve-<name>` names a Network File
-      under the systemd package's own
-      `/nix/store/…-systemd-…/lib/systemd/network/`. With
-      `journalctl --user -fu trollshell` open:
+      link source. This runs on a NixOS box on NetworkManager whose config
+      does not enable networkd, so `systemd-networkd.service` does not exist
+      there (`LoadState=not-found`) until the precondition below adds it.
+
+  **Warning: this takes running containers offline.** While networkd runs,
+  it configures every container's `ve-<name>` link with systemd's own
+  `80-container-ve.network`, and `KeepConfiguration=` defaults to `no`. So
+  networkd drops the addresses and routes that the `container@<name>` unit
+  put on the link (its `hostAddress` and the route to its `localAddress`),
+  and every running container loses host connectivity. Each one stays cut
+  off until networkd is stopped and the container is restarted (the restore
+  step at the end). Run this when that is acceptable.
+
+  **Precondition:** add networkd and a throwaway container to the host
+  config. The container sets its own `hostAddress`/`localAddress`, because
+  `privateNetwork = true` alone creates no `ve-` link: NixOS passes
+  `--network-veth` only when those are set.
+
+  ```nix
+  systemd.network.enable = true;
+  containers.lv1688 = {
+    privateNetwork = true;
+    hostAddress = "10.250.88.1";
+    localAddress = "10.250.88.2";
+    config.system.stateVersion = "26.05";
+  };
+  ```
+
+  Apply it with `sudo nixos-rebuild test`, which starts networkd and adds no
+  boot entry, then `sudo systemctl start container@lv1688`.
+  `networkctl list` shows `ve-lv1688` `configured` and every link but the
+  containers' `ve-` links `unmanaged`. `networkctl status ve-lv1688` names a
+  Network File under the systemd package's own
+  `/nix/store/…-systemd-…/lib/systemd/network/`. With
+  `journalctl --user -fu trollshell` open:
   1. `systemctl --user restart trollshell`. The probe logs "networkd
      manages none of its links; checking NetworkManager", and the panel's
      links come from NetworkManager.
-  2. Copy that file to `/run/systemd/network/` and run
-     `sudo networkctl reload`. `networkctl status ve-<name>` now names the
+  2. Copy that file to `/run/systemd/network/`, which does not exist on
+     NixOS until something creates it:
+     `sudo mkdir -p /run/systemd/network`, then
+     `sudo cp <the Network File> /run/systemd/network/` and
+     `sudo networkctl reload`. `networkctl status ve-lv1688` now names the
      `/run` copy, which is the operator's. Restart the shell: there is no
      "checking NetworkManager" line, and the panel's links are networkd's.
-     Remove the copy and run `sudo networkctl reload` again afterwards.
+
+  **Restore**, in this order:
+  1. `sudo rm /run/systemd/network/80-container-ve.network`.
+  2. For every container that was running before, run
+     `sudo systemctl stop systemd-networkd.socket systemd-networkd && sudo systemctl restart container@<name>`.
+     The restart puts back the addresses and routes the container's unit
+     adds. Stop `systemd-networkd.socket` too: networkd is socket-activated
+     by netlink link changes, so with the socket still listening the
+     container's new `ve-` link starts networkd again, and it drops them
+     again.
+  3. Revert the config and run `sudo nixos-rebuild test` again, or reboot.
+     This removes the throwaway container and `systemd-networkd.service`.
+     Then restart the shell so the panel is back on NetworkManager. A
+     session does not switch from networkd back to NetworkManager, which is
+     still open on #1688.
 
 ## Wi-Fi (NetworkManager)
 

@@ -957,7 +957,13 @@ async fn register_until_accepted<R, RF, H, HF>(
             other => other,
         };
         let verdict = policy.step(&outcome, attempt);
-        log_registration(&outcome, latch.record(outcome.is_ok()), attempt, verdict, pass);
+        log_registration(
+            &outcome,
+            latch.record(outcome.is_ok()),
+            attempt,
+            verdict,
+            pass,
+        );
         match verdict {
             retry::Step::Retry { after } => {
                 tokio::time::sleep(after).await;
@@ -2312,7 +2318,11 @@ mod registration_tests {
             tokio::time::sleep(Duration::from_millis(1)).await;
             assert_eq!(script.made(), 2, "no re-check once the rule was in");
             tokio::time::sleep(Duration::from_secs(30)).await;
-            assert_eq!(script.made(), 2, "the re-check's no-owner answer was retried");
+            assert_eq!(
+                script.made(),
+                2,
+                "the re-check's no-owner answer was retried"
+            );
             tx.unbounded_send(noc_item("org.bluez", "", ":1.7"))
                 .expect("loop is listening");
             tokio::time::sleep(Duration::from_millis(1)).await;

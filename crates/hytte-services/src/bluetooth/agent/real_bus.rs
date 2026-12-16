@@ -502,9 +502,10 @@ async fn a_bluetoothd_that_starts_after_the_owner_rule_is_registered_on_its_owne
 
     // bluetoothd starts.
     let fake = fake_bluez(&address, false).await;
-    until("the registration its owner change asked for answered", || {
-        answered.load(Ordering::SeqCst) >= 2
-    })
+    until(
+        "the registration its owner change asked for answered",
+        || answered.load(Ordering::SeqCst) >= 2,
+    )
     .await;
     assert_eq!(
         fake.calls(),

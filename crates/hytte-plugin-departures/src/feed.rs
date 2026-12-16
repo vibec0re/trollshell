@@ -653,6 +653,62 @@ mod tests {
         assert!(into_row(nth_wire_row(0), now_after()).is_none());
     }
 
+    /// A wire row for a suburban S9 whose only timestamp is `when`.
+    fn row_planned(when: &str) -> ApiDeparture {
+        let mut wire = nth_wire_row(0);
+        wire.when = None;
+        wire.planned_when = Some(when.to_owned());
+        wire
+    }
+
+    /// The `plannedWhen` strings the board keeps, as unix seconds, and the ones
+    /// it refuses. Ported from the retired native
+    /// `parse_local_accepts_exactly_the_plugins_strings`: it is the only test
+    /// pinning which feed timestamps `into_row` accepts.
+    #[test]
+    fn into_row_accepts_exactly_these_timestamp_strings() {
+        let accepted = [
+            ("2030-01-01T17:00:00+01:00", 1_893_513_600),
+            ("2030-01-01T16:00:00Z", 1_893_513_600),
+            ("2030-01-01T16:00:00z", 1_893_513_600),
+            ("2030-01-01t16:00:00Z", 1_893_513_600),
+            ("2030-01-01 16:00:00Z", 1_893_513_600),
+            ("2030-01-01T16:00:00+00:00", 1_893_513_600),
+            ("2030-01-01T16:00:00.123456789Z", 1_893_513_600),
+            ("2030-01-01T16:00:00.5Z", 1_893_513_600),
+            ("2030-01-01T16:00:00+0100", 1_893_513_600 - 3600),
+            ("2030-01-01T16:00:00+01", 1_893_513_600 - 3600),
+            ("2030-01-01T16:00:00-03:30", 1_893_513_600 + 12_600),
+        ];
+        let now = ts("2030-01-01T15:00:00Z");
+        for (raw, unix) in accepted {
+            let r = into_row(row_planned(raw), now)
+                .unwrap_or_else(|| panic!("{raw} must be kept"));
+            assert_eq!(r.actual_unix, unix, "{raw}");
+        }
+        for raw in [
+            "",
+            "2030-01-01T16:00:00",
+            "2030-01-01T16:00:00\u{2212}03:30",
+            "2030-01-01",
+            "not a time",
+        ] {
+            assert!(
+                into_row(row_planned(raw), now).is_none(),
+                "{raw:?} must be dropped"
+            );
+        }
+    }
+
+    /// A space-separated `plannedWhen` is kept; a zoneless one is dropped
+    /// (ported from the native `into_departure_keeps_a_space_separated_row…`).
+    #[test]
+    fn into_row_keeps_a_space_separated_row_and_drops_a_zoneless_one() {
+        let now = ts("2030-01-01T15:00:00Z");
+        assert!(into_row(row_planned("2030-01-01 17:00:00+01:00"), now).is_some());
+        assert!(into_row(row_planned("2030-01-01T17:00:00"), now).is_none());
+    }
+
     #[test]
     fn empty_trip_id_gets_a_stable_unique_synthetic_id() {
         let mut a = nth_wire_row(0);

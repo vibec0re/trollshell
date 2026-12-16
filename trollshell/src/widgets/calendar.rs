@@ -19,6 +19,7 @@ use chrono::{
     DateTime, Datelike, Duration as ChronoDuration, Local, NaiveDate, TimeZone, Timelike,
 };
 use hytte::adw::{self, prelude::*};
+use hytte::futures_signals::signal::Signal;
 use hytte::gtk::{self, gio, glib};
 use hytte::prelude::*;
 use hytte::services::calendar::{self, CalendarEvent};
@@ -203,7 +204,14 @@ fn build_block() -> gtk::Box {
 
     wire_day_clicks(&state, &group, &rows_track, &placeholder_track);
     wire_events_bind(&state, &group, &rows_track, &placeholder_track);
-    wire_clock_bind(&state, &column, &group, &rows_track, &placeholder_track);
+    wire_clock_bind(
+        hytte::services::clock::now(),
+        &state,
+        &column,
+        &group,
+        &rows_track,
+        &placeholder_track,
+    );
 
     // Inform the service of the initial viewed month so the first scan
     // covers the current month's past days (issue #100).
@@ -615,19 +623,27 @@ fn build_empty_day_row(day: NaiveDate, today: NaiveDate) -> adw::ActionRow {
 /// lingering until some unrelated re-render (#389). `clock::now()` ticks
 /// every second; the manual minute-key check below collapses the other
 /// 59/60 ticks to no-ops.
-fn wire_clock_bind(
+fn wire_clock_bind<S>(
+    tick: S,
     state: &State,
     anchor: &gtk::Box,
     group: &adw::PreferencesGroup,
     rows_track: &Rc<RefCell<Vec<(NaiveDate, gtk::Widget)>>>,
     placeholder_track: &Rc<RefCell<Option<adw::ActionRow>>>,
-) {
+) where
+    S: Signal + 'static,
+    S::Item: 'static,
+{
     let state = state.clone();
     let group = group.clone();
     let rows_track = rows_track.clone();
     let placeholder_track = placeholder_track.clone();
     let last_minute: Rc<Cell<Option<(NaiveDate, u32)>>> = Rc::new(Cell::new(None));
-    bind(hytte::services::clock::now(), anchor, move |_, now| {
+    bind(tick, anchor, move |_, _tick| {
+        // The clock ticks a jiff time since #1695, and this drawer's dates are
+        // chrono's until #1696, so the tick reads chrono's `Local` clock: the
+        // one `state.today` and the Upcoming list were read on.
+        let now = Local::now();
         let minute_key = (now.date_naive(), now.hour() * 60 + now.minute());
         if last_minute.replace(Some(minute_key)) == Some(minute_key) {
             return;
@@ -1908,16 +1924,16 @@ mod lifetime_tests {
     use hytte::adw::{self, prelude::*};
     use hytte::gtk::{self, glib};
 
-    use chrono::{DateTime, NaiveDate, Timelike as _};
+    use chrono::NaiveDate;
     use hytte::futures_signals::signal::Mutable;
     use hytte::prelude::bind;
     use hytte::services::calendar::CalendarEvent;
 
-    use super::wire_day_clicks;
     use super::{
         DayCell, State, build_day_cell, build_day_grid, build_day_names_row, build_grid_header,
         flash_row_highlight_for, refresh_upcoming_list, render,
     };
+    use super::{wire_clock_bind, wire_day_clicks};
 
     /// Run the GTK main loop until it has nothing left to dispatch.
     fn pump() {
@@ -1940,14 +1956,15 @@ mod lifetime_tests {
     /// Everything `build_block` wires, so the teardown this test measures is
     /// the one the shell actually performs.
     ///
-    /// The two service binds are **stand-ins**: `bind` reaches the thread-local
-    /// `Registry` through `calendar::events()` / `clock::now()`, which
-    /// `.expect()` a registered service, so the real wirings cannot be called
-    /// here. What matters for the cycle is what each apply closure *captures*,
-    /// and each stand-in captures exactly what its original does —
-    /// `wire_events_bind`: a `bind` on `group` owning a strong `State` and both
-    /// tracks; `wire_clock_bind`: a `bind` on `column` owning a strong `State`
-    /// **and** a strong `group`.
+    /// The events bind is a **stand-in**: `bind` reaches the thread-local
+    /// `Registry` through `calendar::events()`, which `.expect()`s a registered
+    /// service, so the real wiring cannot be called here. What matters for the
+    /// cycle is what the apply closure *captures*, and the stand-in captures
+    /// exactly what `wire_events_bind` does: a `bind` on `group` owning a
+    /// strong `State` and both tracks. The clock bind is the real
+    /// `wire_clock_bind`, which takes its tick signal as an argument for this
+    /// reason: a `bind` on `column` owning a strong `State` **and** a strong
+    /// `group`.
     ///
     /// The `Mutable`s are handed back to the caller rather than dropped here,
     /// and that is load-bearing: dropping a `Mutable` ends its signal, which
@@ -1968,7 +1985,7 @@ mod lifetime_tests {
         gtk::Box,
         Vec<glib::WeakRef<gtk::Button>>,
         glib::WeakRef<adw::PreferencesGroup>,
-        (Mutable<Vec<CalendarEvent>>, Mutable<DateTime<Local>>),
+        (Mutable<Vec<CalendarEvent>>, Mutable<u8>),
     ) {
         let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
         let state = fresh_state();
@@ -2001,28 +2018,20 @@ mod lifetime_tests {
             });
         }
 
-        let now: Mutable<DateTime<Local>> = Mutable::new(Local::now());
-        {
-            let state = state.clone();
-            let group = group.clone();
-            let rows_track = Rc::clone(&rows_track);
-            let placeholder_track = Rc::clone(&placeholder_track);
-            let last_minute: Rc<Cell<Option<(NaiveDate, u32)>>> = Rc::new(Cell::new(None));
-            bind(now.signal(), &column, move |_, now| {
-                let minute_key = (now.date_naive(), now.hour() * 60 + now.minute());
-                if last_minute.replace(Some(minute_key)) == Some(minute_key) {
-                    return;
-                }
-                if minute_key.0 != state.today.get() {
-                    state.today.set(minute_key.0);
-                    render(&state);
-                }
-                refresh_upcoming_list(&state, &group, &rows_track, &placeholder_track);
-            });
-        }
+        // The real `wire_clock_bind`, fed a signal this test owns: the shell's
+        // feeds it `clock::now()`, whose tick value it ignores.
+        let tick: Mutable<u8> = Mutable::new(0);
+        wire_clock_bind(
+            tick.signal(),
+            &state,
+            &column,
+            &group,
+            &rows_track,
+            &placeholder_track,
+        );
 
         render(&state);
-        (column, cells, weak_group, (events, now))
+        (column, cells, weak_group, (events, tick))
     }
 
     /// Falsified by restoring `let state = state.clone();` in

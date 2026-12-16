@@ -1,10 +1,9 @@
 //! Sanity check: register the clock service, read its `now()` signal once,
-//! assert we get a non-default `DateTime<Local>` (i.e. roughly "now").
+//! assert we get a `jiff::ZonedDateTime` of roughly "now".
 //!
 //! No display required — clock service relies only on glib timers, but
 //! we still drive the main context manually here.
 
-use chrono::Local;
 use futures_signals::signal::SignalExt;
 use gtk::glib;
 use hytte_reactive::{registry, runtime};
@@ -23,10 +22,10 @@ fn now_emits_a_recent_timestamp() {
 
             let ctx = glib::MainContext::default();
             let started = std::time::Instant::now();
-            let mut got: Option<chrono::DateTime<Local>> = None;
+            let mut got: Option<jiff::ZonedDateTime> = None;
             let _rt_guard = runtime::handle().enter();
-            // The clock's `Mutable` is seeded with `Local::now()` synchronously
-            // at registration time, so under normal conditions the very first
+            // The clock's `Mutable` is seeded with the time synchronously at
+            // registration time, so under normal conditions the very first
             // poll already yields it — this deadline is a ceiling for a
             // slow/cold CI runner, not an expected wait. It costs nothing when
             // healthy since the loop exits the instant a value arrives.
@@ -48,7 +47,10 @@ fn now_emits_a_recent_timestamp() {
             // sub-second accuracy — a slow/cold runner can burn several seconds
             // of the deadline above just getting scheduled, which would show up
             // here as drift despite the clock service itself being correct.
-            let drift = (Local::now() - got).num_seconds().abs();
+            let drift = jiff::Timestamp::now()
+                .duration_since(got.timestamp())
+                .as_secs()
+                .abs();
             assert!(drift <= 10, "drift {drift}s");
         })
         .unwrap();

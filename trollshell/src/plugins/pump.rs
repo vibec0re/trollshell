@@ -14,7 +14,6 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use chrono::{DateTime, Local};
 use hytte::futures_signals::map_ref;
 use hytte::futures_signals::signal::{Mutable, Signal, SignalExt};
 use hytte::gtk::{self, glib, prelude::*};
@@ -248,13 +247,66 @@ fn rgba_to_bytes(rgba: &gtk::gdk::RGBA) -> [u8; 4] {
     ]
 }
 
-/// Project `clock::now()`'s `DateTime<Local>` into the GTK-/chrono-free wire
+/// Project `clock::now()`'s system-zone time into the GTK-/jiff-free wire
 /// [`ClockState`].
-pub(super) fn to_clock_state(dt: &DateTime<Local>) -> ClockState {
+///
+/// Both fields are spelled exactly as they were when the clock was chrono's
+/// `DateTime<Local>` (#1695): `iso` as its `to_rfc3339()` (see
+/// [`rfc3339_like_chrono`]) and `unix` as its `timestamp()`, floored.
+pub(super) fn to_clock_state(dt: &jiff::ZonedDateTime) -> ClockState {
     ClockState {
-        iso: dt.to_rfc3339(),
-        unix: dt.timestamp(),
+        iso: rfc3339_like_chrono(dt),
+        unix: floor_second(dt.timestamp()),
     }
+}
+
+/// Whole unix seconds, floored as chrono's `timestamp()` did: a fraction
+/// before 1970 counts toward the second below it, where jiff's `as_second()`
+/// would round it toward 0.
+fn floor_second(t: jiff::Timestamp) -> i64 {
+    t.as_second() - i64::from(t.subsec_nanosecond() < 0)
+}
+
+/// `dt` as RFC 3339, byte for byte what chrono's `to_rfc3339()` wrote for
+/// [`ClockState::iso`], a plugin-protocol string (#1695):
+///
+/// - the fraction is absent when zero, else exactly 3, 6 or 9 digits, the
+///   shortest that is exact (`.500`, `.123450`, `.000000001`). jiff's own
+///   `%.f` trims trailing zeros instead (`.5`). The departures plugin's
+///   fallback `iso` pads the same way since #1693.
+/// - the offset is always numeric `±HH:MM` (`+00:00`, never `Z`), with any
+///   seconds rounded to the nearest minute as chrono does, where jiff's
+///   `%:z` would print them (`-00:44:30` for Monrovia's 1972 clocks).
+fn rfc3339_like_chrono(dt: &jiff::ZonedDateTime) -> String {
+    let ns = dt.subsec_nanosecond();
+    let frac = if ns == 0 {
+        String::new()
+    } else if ns % 1_000_000 == 0 {
+        format!(".{:03}", ns / 1_000_000)
+    } else if ns % 1_000 == 0 {
+        format!(".{:06}", ns / 1_000)
+    } else {
+        format!(".{ns:09}")
+    };
+    let offset = dt.offset().seconds();
+    let sign = if offset < 0 { '-' } else { '+' };
+    // chrono's `OffsetFormat` at minute precision: round half away from
+    // zero, and never up to 24:00.
+    let minutes = ((offset.abs() + 30) / 60).min(24 * 60 - 1);
+    // The year as chrono writes it: four digits, signed past that. jiff's
+    // `%Y` counts the sign in its width (`-999` for the year -999).
+    let y = dt.year();
+    let year = if (0..=9999).contains(&y) {
+        format!("{y:04}")
+    } else {
+        format!("{y:+05}")
+    };
+    format!(
+        "{year}{}{frac}{sign}{:02}:{:02}",
+        dt.strftime("-%m-%dT%H:%M:%S"),
+        minutes / 60,
+        minutes % 60
+    )
 }
 
 // ── Preem animation, on the frame clock (#883, #897) ─────────────────────────
@@ -1497,3 +1549,159 @@ pub(crate) fn reset_visibility_edges() {
 #[cfg(test)]
 #[path = "pump_tests.rs"]
 mod pump_tests;
+
+/// [`to_clock_state`]'s two fields against literal bytes (#1695): `iso` is a
+/// plugin-protocol string, so it must read exactly as chrono's `to_rfc3339()`
+/// wrote it.
+#[cfg(test)]
+mod clock_state_tests {
+    use super::*;
+
+    /// 2026-07-11T13:49:00Z.
+    const UNIX: i64 = 1_783_777_740;
+
+    const CEST: i32 = 2 * 3600;
+
+    /// `unix` plus `nanos`, on a clock `offset` seconds east of UTC.
+    fn zoned(unix: i64, nanos: i32, offset: i32) -> jiff::ZonedDateTime {
+        jiff::Timestamp::new(unix, nanos)
+            .expect("in range")
+            .to_zoned_datetime(
+                jiff::tz::Offset::from_seconds(offset)
+                    .expect("a valid offset")
+                    .to_time_zone(),
+            )
+    }
+
+    fn iso(nanos: i32, offset: i32) -> String {
+        to_clock_state(&zoned(UNIX, nanos, offset)).iso
+    }
+
+    /// The fraction is absent at zero, else the shortest of 3, 6 or 9 digits
+    /// that is exact. jiff alone writes the trimmed form (`.1`, `.12`,
+    /// `.123456`), which a plugin comparing strings would see change.
+    #[test]
+    fn iso_pads_the_fraction_to_3_6_or_9_digits_like_chrono() {
+        for (written, nanos, expected) in [
+            ("0", 0, "2026-07-11T15:49:00+02:00"),
+            (".1", 100_000_000, "2026-07-11T15:49:00.100+02:00"),
+            (".12", 120_000_000, "2026-07-11T15:49:00.120+02:00"),
+            (".120", 120_000_000, "2026-07-11T15:49:00.120+02:00"),
+            (".123", 123_000_000, "2026-07-11T15:49:00.123+02:00"),
+            (".1234", 123_400_000, "2026-07-11T15:49:00.123400+02:00"),
+            (".123456", 123_456_000, "2026-07-11T15:49:00.123456+02:00"),
+            (
+                ".123456000",
+                123_456_000,
+                "2026-07-11T15:49:00.123456+02:00",
+            ),
+            (
+                ".1234567",
+                123_456_700,
+                "2026-07-11T15:49:00.123456700+02:00",
+            ),
+            (
+                ".123456789",
+                123_456_789,
+                "2026-07-11T15:49:00.123456789+02:00",
+            ),
+            (".000000001", 1, "2026-07-11T15:49:00.000000001+02:00"),
+            // Leading zeros, at each width.
+            (".012", 12_000_000, "2026-07-11T15:49:00.012+02:00"),
+            (".000012", 12_000, "2026-07-11T15:49:00.000012+02:00"),
+            (".000000012", 12, "2026-07-11T15:49:00.000000012+02:00"),
+        ] {
+            assert_eq!(iso(nanos, CEST), expected, "fraction {written}");
+        }
+    }
+
+    /// The offset is always `±HH:MM`: UTC is `+00:00`, never `Z`; a negative
+    /// or a quarter-hour offset keeps its sign and minutes; and the wall clock
+    /// is the zone's.
+    #[test]
+    fn iso_writes_the_offset_as_signed_hours_and_minutes() {
+        assert_eq!(iso(0, 0), "2026-07-11T13:49:00+00:00");
+        // Newfoundland, standard time.
+        let newfoundland = -(3 * 3600 + 30 * 60);
+        assert_eq!(iso(0, newfoundland), "2026-07-11T10:19:00-03:30");
+        assert_eq!(
+            iso(500_000_000, newfoundland),
+            "2026-07-11T10:19:00.500-03:30"
+        );
+        // Nepal.
+        assert_eq!(iso(0, 5 * 3600 + 45 * 60), "2026-07-11T19:34:00+05:45");
+        // The extremes, a date either side.
+        assert_eq!(iso(0, 14 * 3600), "2026-07-12T03:49:00+14:00");
+        assert_eq!(iso(0, -12 * 3600), "2026-07-11T01:49:00-12:00");
+    }
+
+    /// An offset with seconds is rounded to the minute in the label, as chrono
+    /// did, while the wall clock keeps the exact offset: at Monrovia's old
+    /// −00:44:30 the clock reads 13:04:30 and the offset −00:45. A negative
+    /// offset that rounds to zero keeps its sign, as chrono's did.
+    #[test]
+    fn iso_rounds_an_offset_with_seconds_to_the_minute() {
+        assert_eq!(iso(0, -(44 * 60 + 30)), "2026-07-11T13:04:30-00:45");
+        assert_eq!(iso(0, 29), "2026-07-11T13:49:29+00:00");
+        assert_eq!(iso(0, 30), "2026-07-11T13:49:30+00:01");
+        assert_eq!(iso(0, -29), "2026-07-11T13:48:31-00:00");
+    }
+
+    #[test]
+    fn unix_is_whole_seconds_floored() {
+        assert_eq!(to_clock_state(&zoned(UNIX, 999_999_999, CEST)).unix, UNIX);
+        // 1969-12-31T23:59:59.5Z: floored to −1, where jiff's `as_second()`
+        // alone says 0.
+        let state = to_clock_state(&zoned(-1, 500_000_000, 0));
+        assert_eq!(state.unix, -1);
+        assert_eq!(state.iso, "1969-12-31T23:59:59.500+00:00");
+    }
+
+    /// Differential: the same instants through chrono's own `to_rfc3339()`
+    /// and `timestamp()`, across every quarter-hour offset from −12:00 to
+    /// +14:00, odd-second offsets either side of a rounding edge, and
+    /// fractions of each width. Goes when chrono leaves this crate (#1698);
+    /// the literal tables above stay.
+    #[test]
+    fn iso_and_unix_match_chrono_byte_for_byte() {
+        let mut offsets: Vec<i32> = (-48..=56).map(|q| q * 15 * 60).collect();
+        offsets.extend([-2670, -2669, -31, -30, -29, 29, 30, 31, 19_829]);
+        // Up to the 24:00 a rounded offset must never reach (chrono clamps).
+        offsets.extend([-86_399, -86_370, 86_370, 86_399]);
+        let fractions = [
+            0,
+            1,
+            999,
+            1_000,
+            12_000,
+            1_000_000,
+            100_000_000,
+            120_000_000,
+            123_400_000,
+            123_456_000,
+            123_456_789,
+            999_999_999,
+        ];
+        // 2000-02-29T00:00:00Z among them, for the leap day; then 0000-01-01
+        // and a year of -998, where chrono writes `-0998` (jiff cannot hold
+        // the year 10000 chrono writes `+10000`).
+        for unix in [UNIX, 951_782_400, 0, -1, -62_167_219_200, -93_660_000_000] {
+            for &offset in &offsets {
+                for nanos in fractions {
+                    let ours = to_clock_state(&zoned(unix, nanos, offset));
+                    let theirs = chrono::DateTime::from_timestamp(
+                        unix,
+                        u32::try_from(nanos).expect("non-negative"),
+                    )
+                    .expect("in range")
+                    .with_timezone(&chrono::FixedOffset::east_opt(offset).expect("in range"));
+                    assert_eq!(
+                        (ours.iso.as_str(), ours.unix),
+                        (theirs.to_rfc3339().as_str(), theirs.timestamp()),
+                        "unix {unix}, nanos {nanos}, offset {offset}"
+                    );
+                }
+            }
+        }
+    }
+}

@@ -347,7 +347,8 @@ fn wall_clock_of(now: &jiff::ZonedDateTime) -> (i64, String) {
 }
 
 /// `now` as RFC 3339 with a numeric offset, the fraction spelled the way the
-/// host's `ClockState.iso` (`chrono`'s `to_rfc3339()`) spells it: none when
+/// host's `ClockState.iso` (the shell's `rfc3339_like_chrono`, which
+/// reproduces what chrono's `to_rfc3339()` wrote) spells it: none when
 /// zero, else exactly 3, 6 or 9 digits, whichever is the shortest that is
 /// exact. jiff's own `%.f` trims trailing zeros instead (`.5` where the host
 /// prints `.500`), so the fraction is padded by hand.

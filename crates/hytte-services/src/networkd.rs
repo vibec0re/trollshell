@@ -1991,7 +1991,11 @@ mod tests {
             "a managed link settles it whatever else is pending"
         );
         assert_eq!(
-            networkd_manages(&[unmanaged("lo"), unmanaged("enp0s1"), vendor_configured("ve-web")]),
+            networkd_manages(&[
+                unmanaged("lo"),
+                unmanaged("enp0s1"),
+                vendor_configured("ve-web")
+            ]),
             Manages::No,
             "a NetworkManager box running a NixOS container: networkd configures only \
              the container's link, and only with systemd's own 80-container-ve.network"
@@ -2060,7 +2064,10 @@ mod tests {
                 "/nix/store/b5yhqk2c0mj9c4z0dp3ivzy5mxb1hv6k-my-units/lib/systemd/network/40-eth0.network",
                 false,
             ),
-            ("/nix/store/short-systemd-262.2/lib/systemd/network/x.network", false),
+            (
+                "/nix/store/short-systemd-262.2/lib/systemd/network/x.network",
+                false,
+            ),
             ("/usr/lib/systemd/network/", false),
             ("/usr/lib/systemd/network", false),
             ("/usr/lib/systemd/networkd.conf", false),

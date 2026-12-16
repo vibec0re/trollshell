@@ -2844,6 +2844,86 @@ mod registration_tests {
         }
     }
 
+    /// bluetoothd going away ends the wait for the owner rule (#1707 review,
+    /// NIT-1). The `Gone` came through the rule, so the next owner will come
+    /// through it too: nothing is repeated, on the rule or on the timer,
+    /// until a new bluetoothd starts. Two cases, one per `Gone` arm:
+    ///
+    /// - **in flight**: it arrives while the start-up registration, sent
+    ///   before the rule, still waits for its answer, and with the rule in;
+    /// - **waiting**: it arrives once that registration was taken, while the
+    ///   loop waits for the rule, which lands after it.
+    ///
+    /// A registration sent then would start nothing (`no_auto_start()`), but
+    /// it is one sent with bluetoothd gone.
+    ///
+    /// **Falsification:** leave `before_rule` set in the in-flight `Gone` arm
+    /// and the first case repeats the registration; in the waiting arm, and
+    /// the second does.
+    #[tokio::test(start_paused = true)]
+    async fn bluetoothd_going_away_before_the_owner_rule_ends_the_wait_for_it() {
+        // In flight: the start-up registration is never answered.
+        let made = Cell::new(0_u32);
+        let (installed_tx, installed_rx) = tokio::sync::watch::channel(false);
+        let rule = Gated(installed_rx);
+        let (tx, mut items) = futures_channel::mpsc::unbounded::<SignalItem>();
+        let looping = agent_loop(
+            &rule,
+            &mut items,
+            || {
+                made.set(made.get() + 1);
+                std::future::pending::<Result<(), BusError>>()
+            },
+            || async { Ok(true) },
+            TEST_RAMP,
+        );
+        let check = async {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            assert_eq!(made.get(), 1, "in flight: the start-up registration");
+            // The rule lands, and bluetoothd's exit comes through it.
+            installed_tx.send_replace(true);
+            tx.unbounded_send(noc_item("org.bluez", ":1.6", ""))
+                .expect("loop is listening");
+            tokio::time::sleep(RULE_RECHECK.then * 10).await;
+            assert_eq!(made.get(), 1, "in flight: a registration with bluetoothd gone");
+        };
+        tokio::select! {
+            () = looping => panic!("the loop never ends while its stream is open"),
+            () = check => {}
+        }
+
+        // Waiting: the start-up registration was taken before the rule.
+        let script = Script::new([Ok(())]);
+        let (installed_tx, installed_rx) = tokio::sync::watch::channel(false);
+        let rule = Gated(installed_rx);
+        let (tx, mut items) = futures_channel::mpsc::unbounded::<SignalItem>();
+        let looping = agent_loop(
+            &rule,
+            &mut items,
+            || script.register(),
+            || async { Ok(true) },
+            TEST_RAMP,
+        );
+        let check = async {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            assert_eq!(script.made(), 1, "waiting: the start-up registration");
+            tx.unbounded_send(noc_item("org.bluez", ":1.6", ""))
+                .expect("loop is listening");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            installed_tx.send_replace(true);
+            tokio::time::sleep(RULE_RECHECK.then * 10).await;
+            assert_eq!(
+                script.made(),
+                1,
+                "waiting: a registration with bluetoothd gone"
+            );
+        };
+        tokio::select! {
+            () = looping => panic!("the loop never ends while its stream is open"),
+            () = check => {}
+        }
+    }
+
     /// bluetoothd going away while a registration is retrying stops it, and
     /// its return registers again.
     ///

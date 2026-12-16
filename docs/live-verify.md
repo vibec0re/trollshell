@@ -5425,7 +5425,10 @@ color-scheme` → `'prefer-light'`), open the Settings drawer: the "Dark
   promptly, with no retry lines.
 
 - [ ] **(#1679)** networkd's 5 s poll no longer restarts a stopped networkd
-      (networkd-backed box, `journalctl --user -fu trollshell` open).
+      (networkd-backed box with no NetworkManager running,
+      `journalctl --user -fu trollshell` open; with NetworkManager running,
+      the list moves to it 10 s after the stop, see the switch-back item
+      at the end of this section).
       `sudo systemctl stop systemd-networkd`, then wait 30 s. It must stay
       inactive; before #1679 the poll restarted it. The journal shows one
       `info` line, "networkd is not running (stopped?): keeping the last link
@@ -5517,9 +5520,90 @@ color-scheme` → `'prefer-light'`), open the Settings drawer: the "Dark
      again.
   3. Revert the config and run `sudo nixos-rebuild test` again, or reboot.
      This removes the throwaway container and `systemd-networkd.service`.
-     Then restart the shell so the panel is back on NetworkManager. A
-     session does not switch from networkd back to NetworkManager, which is
-     still open on #1688.
+     The panel is back on NetworkManager by then: a session moves the link
+     list back to NetworkManager by itself 10 s after networkd stops (the
+     next item).
+
+- [ ] **(#1688)** When networkd stops mid-session, the link list moves back
+      to NetworkManager after a 10 s grace period, and a networkd restart
+      within that period does not move it at all. This runs on a NixOS box
+      on NetworkManager whose config does not enable networkd, so
+      `systemd-networkd.service` does not exist there
+      (`LoadState=not-found`) until the precondition below adds it.
+
+  **Warning: running containers.** While networkd runs, it configures every
+  running container's `ve-<name>` link with systemd's own
+  `80-container-ve.network` and drops the addresses and routes the
+  container's unit put there (the previous item's warning). Stop such
+  containers first, or restart them afterwards as that item's restore step
+  2 says.
+
+  **Precondition:** add networkd and a dummy link that only networkd
+  configures, so networkd manages a link without touching any link
+  NetworkManager manages. NetworkManager is told to leave the dummy alone.
+
+  ```nix
+  systemd.network.enable = true;
+  systemd.network.netdevs."50-lv1688".netdevConfig = {
+    Kind = "dummy";
+    Name = "lv1688";
+  };
+  systemd.network.networks."50-lv1688" = {
+    matchConfig.Name = "lv1688";
+    address = [ "10.250.89.1/32" ];
+  };
+  networking.networkmanager.unmanaged = [ "interface-name:lv1688" ];
+  ```
+
+  Apply it with `sudo nixos-rebuild test`, which starts networkd and adds no
+  boot entry. `networkctl list` shows `lv1688` `configured` and every other
+  link `unmanaged`, and `networkctl status lv1688` names
+  `/etc/systemd/network/50-lv1688.network`. With
+  `journalctl --user -fu trollshell` open:
+  1. `systemctl --user restart trollshell`. There is no "checking
+     NetworkManager" line, and the panel's links are networkd's (`lv1688`
+     among them).
+  2. **A restart does not move the list.**
+     `sudo systemctl restart systemd-networkd`. The journal has "networkd:
+     systemd-networkd has no bus name; reading NetworkManager in place of
+     it unless it is back within the grace period", then "networkd:
+     systemd-networkd is back within the grace period; keeping it as the
+     link source". There is no "sourcing the link list from NetworkManager"
+     line, and the panel shows networkd's links throughout.
+  3. **A stop moves it to NetworkManager.**
+     `sudo systemctl stop systemd-networkd.socket systemd-networkd`. Stop the
+     socket too: networkd is socket-activated by netlink link changes, so
+     with the socket still listening it can start again on its own. Within
+     5 s the journal says "networkd is not running (stopped?): keeping the
+     last link list, marked as unanswered, …" and the panel's links are
+     marked unanswered. About 10 s after the stop it says "networkd:
+     systemd-networkd has stopped and NetworkManager answers; sourcing the
+     link list from NetworkManager until systemd-networkd manages a link
+     again", and the panel's links are NetworkManager's. The list never
+     empties on the way. `systemctl status NetworkManager` is as it was:
+     nothing started or restarted it.
+  4. **networkd coming back takes it over again.**
+     `sudo systemctl start systemd-networkd.socket systemd-networkd`. Within
+     10 s (at once, or at the watch's 10 s re-read if networkd's first
+     answer still lists `lv1688` `pending`) the journal has "networkd:
+     systemd-networkd is running; sourcing the link list from it from now
+     on", and the panel's links are networkd's again.
+
+  The same stop on a box with no NetworkManager keeps networkd's last links,
+  marked unanswered, and starts no NetworkManager; that, and a
+  NetworkManager that starts afterwards taking the list, are pinned by
+  `networkd::real_bus`'s n9 rather than run here, since stopping
+  NetworkManager can take a box off the network.
+
+  **Restore**, in this order:
+  1. `sudo systemctl stop systemd-networkd.socket systemd-networkd`. The
+     panel moves to NetworkManager 10 s later, as in step 3.
+  2. `sudo ip link delete lv1688`. Stopping networkd leaves the dummy link
+     it created in place.
+  3. Revert the config and run `sudo nixos-rebuild test` again, or reboot.
+     This removes `systemd-networkd.service` and the dummy's files. Restart
+     any container that was running before, as the previous item's restore
+     step 2 says.
 
 ## Wi-Fi (NetworkManager)
 

@@ -103,12 +103,25 @@ fn prop_object_path(props: &HashMap<String, OwnedVariant>, key: &str) -> Option<
 }
 
 // ── NM D-Bus calls ────────────────────────────────────────────────────────────
+//
+// Every call is sent `no_auto_start()`, as networkd's are (#1652), so no
+// read of the shell's own starts a `NetworkManager` that is not running: the
+// watcher's 5 s poll, and since #1688 the read `crate::networkd` makes when
+// systemd-networkd stops mid-session to decide whether `NetworkManager` can
+// take its place (`read_links`). With the flag the bus answers a call to the
+// name with no owner `NameHasNoOwner` (`BusError::is_no_owner`), which is
+// how that read tells `NetworkManager` is not running. `NetworkManager`
+// 1.58.1 installs no activation file for its own name (only
+// `org.freedesktop.nm_dispatcher` and `org.freedesktop.nm_priv_helper`), so
+// on such a host the flag changes no answer but that error's name; it is
+// there for one that does.
 
 async fn get_devices() -> Result<Vec<OwnedObjectPath>, hytte_bus::BusError> {
     hytte_bus::call(BusKind::System, NM_NAME)
         .at_path(NM_PATH)
         .iface(NM_IFACE)
         .method("GetDevices")
+        .no_auto_start()
         .args(())
         .send::<Vec<OwnedObjectPath>>()
         .await
@@ -122,6 +135,7 @@ async fn get_all(
         .at_path(path.to_string())
         .iface(PROPS_IFACE)
         .method("GetAll")
+        .no_auto_start()
         .args((iface.to_string(),))
         .send::<HashMap<String, OwnedVariant>>()
         .await
@@ -258,6 +272,18 @@ async fn read_nm_links() -> Result<NmSnapshot, hytte_bus::BusError> {
     })
 }
 
+/// Read `NetworkManager`'s links once, without publishing them: the reading
+/// `crate::networkd` decides on when systemd-networkd stops mid-session, and
+/// then publishes with [`publish`] in place of networkd's (#1688).
+///
+/// # Errors
+///
+/// A failed `GetDevices`, as [`read_nm_links`]: the bus's no-owner answer
+/// when `NetworkManager` is not running, since the read starts nothing.
+pub(crate) async fn read_links() -> Result<Vec<Link>, hytte_bus::BusError> {
+    read_nm_links().await.map(|snapshot| snapshot.links)
+}
+
 /// Recompute the primary link (highest operational priority) the same way the
 /// networkd path does.
 fn pick_primary(links: &[Link]) -> Option<Link> {
@@ -266,6 +292,23 @@ fn pick_primary(links: &[Link]) -> Option<Link> {
         .max_by_key(|l| l.operational.priority())
         .filter(|l| l.operational.priority() > 0)
         .cloned()
+}
+
+/// Publish one reading `NetworkManager` answered: the links, the primary link
+/// picked from them, and [`LinkSource::NetworkManager`], in that order and
+/// with nothing awaited in between. [`refresh`] and the switch from a
+/// networkd that stopped (`crate::networkd`, #1688) both publish through
+/// here.
+pub(crate) fn publish(
+    links: Vec<Link>,
+    links_out: &Mutable<Vec<Link>>,
+    primary_out: &Mutable<Option<Link>>,
+    source_out: &Mutable<LinkSource>,
+) {
+    let primary = pick_primary(&links);
+    links_out.set(links);
+    primary_out.set(primary);
+    source_out.set_neq(LinkSource::NetworkManager);
 }
 
 /// Snapshot all NM links and push them to the shared mutables, including whether
@@ -290,10 +333,7 @@ async fn refresh(
 ) -> Option<Vec<String>> {
     match read_nm_links().await {
         Ok(snapshot) => {
-            let primary = pick_primary(&snapshot.links);
-            links_out.set(snapshot.links);
-            primary_out.set(primary);
-            source_out.set_neq(LinkSource::NetworkManager);
+            publish(snapshot.links, links_out, primary_out, source_out);
             Some(snapshot.devices)
         }
         Err(e) => {

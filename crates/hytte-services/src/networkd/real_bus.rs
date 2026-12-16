@@ -12,7 +12,11 @@
 //! `.network` file and a link configured only by systemd's own `.network`
 //! file (the scripted `Describe` carries `NetworkFile`). A
 //! `BecomeMonitor` connection ([`monitor`]) shows the calls the bus answers
-//! itself.
+//! itself. Since #1688's switch back, also a networkd that stops mid-session:
+//! the link list moves to a running `NetworkManager` after the grace period
+//! and back to networkd once it manages a link again (N8), stays
+//! networkd's while no `NetworkManager` runs, without starting one (N9),
+//! and stays networkd's through a restart within the grace period (N10).
 //!
 //! Each test re-execs this test binary with `DBUS_SYSTEM_BUS_ADDRESS` set to
 //! a fresh broker, for the reason and in the shape `bluetooth::devices`'
@@ -31,8 +35,8 @@
 //! ```
 
 use super::{
-    Link, LinkBackend, LinkSource, NETWORKD_NAME, OperationalState, networkd_not_running,
-    probe_link_backend, read_networkd_links, refresh,
+    Link, LinkBackend, LinkSource, NETWORKD_NAME, NETWORKD_STOP_GRACE, OperationalState,
+    networkd_not_running, probe_link_backend, read_networkd_links, refresh,
 };
 use futures_signals::signal::Mutable;
 use futures_util::StreamExt;
@@ -50,6 +54,11 @@ const CHILD_ENV: &str = "HYTTE_NETWORKD_REAL_BUS_CHILD";
 /// Set on a child to the file its broker's `org.freedesktop.network1`
 /// activation appends a line to ([`activations`]).
 const ACTIVATIONS_ENV: &str = "HYTTE_NETWORKD_REAL_BUS_ACTIVATIONS";
+
+/// Set on a child to the file its broker's `org.freedesktop.NetworkManager`
+/// activation appends a line to, when it has one ([`nm_activations`],
+/// [`NmActivation`]).
+const NM_ACTIVATIONS_ENV: &str = "HYTTE_NETWORKD_REAL_BUS_NM_ACTIVATIONS";
 
 /// Printed by a child that got to the end of its test, so the parent can
 /// tell a pass from a filter that matched nothing.
@@ -87,9 +96,28 @@ fn activations_file(tmp: &TempDir) -> std::path::PathBuf {
     tmp.path().join("activations")
 }
 
+/// The file a broker's `NetworkManager` activation appends to, in its
+/// tempdir.
+fn nm_activations_file(tmp: &TempDir) -> std::path::PathBuf {
+    tmp.path().join("nm-activations")
+}
+
+/// Whether a broker can start `org.freedesktop.NetworkManager` too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NmActivation {
+    /// It has no activation file for the name, as on a host whose
+    /// `NetworkManager` installs none (1.58.1 measured): the default, since
+    /// the start-up probe counts an activatable name as present.
+    None,
+    /// It has one that counts its starts, as [`broker`] does for networkd's
+    /// name: a start, and one that fails, so the name stays unowned (#1688).
+    Counted,
+}
+
 /// A fresh `dbus-daemon` with a counting `org.freedesktop.network1`
-/// activation file.
-async fn broker() -> Broker {
+/// activation file, and with `nm` a counting
+/// `org.freedesktop.NetworkManager` one too.
+async fn broker(nm: NmActivation) -> Broker {
     let tmp = TempDir::new().expect("a tempdir for dbus-daemon");
     let address = format!("unix:path={}", tmp.path().join("bus").display());
     let services = tmp.path().join("services");
@@ -102,6 +130,16 @@ async fn broker() -> Broker {
         ),
     )
     .expect("write the network1 activation file");
+    if nm == NmActivation::Counted {
+        std::fs::write(
+            services.join(format!("{NM_NAME}.service")),
+            format!(
+                "[D-BUS Service]\nName={NM_NAME}\nExec=/bin/sh -c \"echo activated >> {}; exit 1\"\n",
+                nm_activations_file(&tmp).display()
+            ),
+        )
+        .expect("write the NetworkManager activation file");
+    }
     let config = tmp.path().join("bus.conf");
     std::fs::write(
         &config,
@@ -167,8 +205,13 @@ fn in_child(test: &str) -> Option<String> {
 
 /// Run `test` in a re-exec'd child whose system bus is a fresh broker.
 async fn run_in_child(test: &str) {
+    run_in_child_on(test, NmActivation::None).await;
+}
+
+/// [`run_in_child`] on a broker that can start `NetworkManager` as `nm` says.
+async fn run_in_child_on(test: &str, nm: NmActivation) {
     let name = test_name(test);
-    let bus = broker().await;
+    let bus = broker(nm).await;
     let no_session = format!("unix:path={}", bus.tmp.path().join("no-session").display());
     let out = tokio::time::timeout(
         CHILD_BUDGET,
@@ -176,6 +219,7 @@ async fn run_in_child(test: &str) {
             .args(["--exact", "--nocapture", "--test-threads=1", &name])
             .env(CHILD_ENV, &name)
             .env(ACTIVATIONS_ENV, activations_file(&bus.tmp))
+            .env(NM_ACTIVATIONS_ENV, nm_activations_file(&bus.tmp))
             .env("DBUS_SYSTEM_BUS_ADDRESS", &bus.address)
             .env("DBUS_SESSION_BUS_ADDRESS", &no_session)
             .kill_on_drop(true)
@@ -199,6 +243,13 @@ fn activations() -> usize {
     std::fs::read_to_string(file).map_or(0, |s| s.lines().count())
 }
 
+/// In a child: how many times its broker has started `NetworkManager` so
+/// far. Always 0 on a broker that cannot ([`NmActivation::None`]).
+fn nm_activations() -> usize {
+    let file = std::env::var(NM_ACTIVATIONS_ENV).expect("the NM activation file's path");
+    std::fs::read_to_string(file).map_or(0, |s| s.lines().count())
+}
+
 /// The positive control of the activation counts: `ListLinks`, sent
 /// **plain**, which the broker counts as a start while nothing owns
 /// networkd's name. So a zero beside it is a zero.
@@ -207,6 +258,20 @@ async fn plain_list_links() -> Result<Vec<(i32, String, OwnedObjectPath)>, hytte
         .at_path(super::MANAGER_PATH)
         .iface(super::MANAGER_IFACE)
         .method("ListLinks")
+        .args(())
+        .send()
+        .await
+}
+
+/// The positive control of the `NetworkManager` activation counts:
+/// `GetDevices`, sent **plain**, which a broker that can start
+/// `NetworkManager` ([`NmActivation::Counted`]) counts as a start while
+/// nothing owns its name.
+async fn plain_get_devices() -> Result<Vec<OwnedObjectPath>, hytte_bus::BusError> {
+    hytte_bus::call(hytte_bus::BusKind::System, NM_NAME)
+        .at_path(NM_PATH)
+        .iface(NM_NAME)
+        .method("GetDevices")
         .args(())
         .send()
         .await
@@ -1313,6 +1378,304 @@ async fn n7_the_probe_prefers_networkd_only_when_it_manages_a_link() {
     }
     assert_eq!(activations(), 0, "the probe started networkd");
 
+    networkd
+        .conn
+        .release_name(NETWORKD_NAME)
+        .await
+        .expect("release org.freedesktop.network1");
+    let plain = plain_list_links().await;
+    assert_eq!(
+        activations(),
+        1,
+        "the control: a plain ListLinks starts networkd ({:?})",
+        plain.err()
+    );
+    println!("{CHILD_OK} {}", test_name(TEST));
+}
+
+// ── #1688: a networkd that stops mid-session ────────────────────────────────
+
+/// The stop watch asking the bus whether networkd's name has an owner, as
+/// [`monitor`] records it. The watch asks once its rule is in place, so a
+/// networkd that loses its name after this is seen doing so.
+const NETWORKD_HAS_OWNER: &str = "org.freedesktop.DBus NameHasOwner org.freedesktop.network1";
+
+/// `GetDevices` to `NetworkManager`'s name, as [`monitor`] records it: the
+/// first call of every read of its links.
+const NM_GET_DEVICES: &str = "org.freedesktop.NetworkManager GetDevices";
+
+/// Whether a recorded link list is `NetworkManager`'s (`nm0`) and whether it
+/// is networkd's (`eth0`, `wlan0`).
+fn whose(links: &[String]) -> (bool, bool) {
+    (
+        links.iter().any(|l| l == "nm0"),
+        links.iter().any(|l| l == "eth0" || l == "wlan0"),
+    )
+}
+
+/// The shell starts on a networkd that manages its links, with
+/// `NetworkManager` running too, so the probe picks networkd. networkd stops
+/// (gives its name up). For the grace period the panel keeps networkd's
+/// links and `NetworkManager` is not read; then the link list moves to
+/// `NetworkManager`: `nm0` from `NetworkManager`, where until #1688
+/// networkd's links stayed, marked unanswered, until the shell restarted.
+/// networkd comes back managing its links and takes the list over again, as
+/// from a probe that picked `NetworkManager` (#1680). Nothing starts
+/// networkd.
+///
+/// Everything the service published from just before the stop on is
+/// recorded. No recorded list is empty or mixes the two sources' links,
+/// `nm0` is never labelled `Networkd`, and up to networkd's return
+/// networkd's links are never labelled `NetworkManager`. (The switch to
+/// networkd writes its list before its label, as it always has, so a
+/// recorder can catch networkd's list beside the `NetworkManager` label for
+/// the length of those writes; n3 holds that switch to what it promises.)
+///
+/// **Falsification:** never switch back (the stop watch replaced by
+/// `pending`) and the list stays networkd's; read `NetworkManager` at the
+/// loss (no grace period) and it is read before half the grace period is
+/// out; publish `LinkSource::NetworkManager` before `NetworkManager`'s list
+/// (300 ms before `fall_back`) and networkd's links are recorded labelled
+/// `NetworkManager`.
+#[tokio::test(flavor = "multi_thread")]
+async fn n8_a_networkd_that_stops_falls_back_to_networkmanager() {
+    const TEST: &str = "n8_a_networkd_that_stops_falls_back_to_networkmanager";
+    let Some(address) = in_child(TEST) else {
+        return run_in_child(TEST).await;
+    };
+    let seen = monitor(&address).await;
+    let (_nm, nm_calls) = fake_networkmanager(&address).await;
+    let networkd = scripted_networkd(&address, TWO_LINKS, None).await;
+    let service = spawn_service();
+    wait_published(&service, LinkSource::Networkd, &["eth0", "wlan0"]).await;
+    wait_seen(&seen, NETWORKD_HAS_OWNER, 1).await;
+    let published = record(&service);
+
+    // networkd stops.
+    let stopped = tokio::time::Instant::now();
+    networkd
+        .conn
+        .release_name(NETWORKD_NAME)
+        .await
+        .expect("release org.freedesktop.network1");
+    tokio::time::sleep(NETWORKD_STOP_GRACE / 2).await;
+    assert_eq!(
+        count(&seen, NM_GET_DEVICES),
+        0,
+        "NetworkManager was read before the grace period was out"
+    );
+    assert_eq!(
+        link_names(&service.links),
+        ["eth0", "wlan0"],
+        "networkd's links were replaced before the grace period was out"
+    );
+    wait_published(&service, LinkSource::NetworkManager, &["nm0"]).await;
+    assert!(
+        stopped.elapsed() >= NETWORKD_STOP_GRACE,
+        "the list moved {:?} after networkd stopped",
+        stopped.elapsed()
+    );
+    let to_networkmanager = published.lock().expect("published").clone();
+
+    // networkd comes back, managing its links: it takes over again.
+    assert!(
+        !nm_calls.lock().expect("calls").is_empty(),
+        "the scripted NetworkManager was never read"
+    );
+    networkd
+        .conn
+        .request_name(NETWORKD_NAME)
+        .await
+        .expect("own org.freedesktop.network1 again");
+    wait_published(&service, LinkSource::Networkd, &["eth0", "wlan0"]).await;
+
+    for (links, source) in &to_networkmanager {
+        let (_, networkd_links) = whose(links);
+        assert!(
+            !(networkd_links && *source == LinkSource::NetworkManager),
+            "networkd's list was published labelled NetworkManager: {to_networkmanager:?}"
+        );
+    }
+    assert!(
+        to_networkmanager
+            .iter()
+            .any(|(links, source)| links == &["eth0", "wlan0"] && *source == LinkSource::Unknown),
+        "the recorder never saw networkd's links marked unanswered: {to_networkmanager:?}"
+    );
+    let published = published.lock().expect("published").clone();
+    for (links, source) in &published {
+        let (nm_links, networkd_links) = whose(links);
+        assert!(
+            !links.is_empty(),
+            "an empty list was published: {published:?}"
+        );
+        assert!(
+            !(nm_links && networkd_links),
+            "a list mixing both sources was published: {published:?}"
+        );
+        assert!(
+            !(nm_links && *source == LinkSource::Networkd),
+            "NetworkManager's list was published labelled Networkd: {published:?}"
+        );
+    }
+    assert!(
+        published
+            .iter()
+            .any(|(links, source)| links == &["nm0"] && *source == LinkSource::NetworkManager),
+        "the recorder never saw the NetworkManager reading: {published:?}"
+    );
+    assert_eq!(activations(), 0, "networkd was started on the way");
+
+    service.task.abort();
+    networkd
+        .conn
+        .release_name(NETWORKD_NAME)
+        .await
+        .expect("release org.freedesktop.network1");
+    let plain = plain_list_links().await;
+    assert_eq!(
+        activations(),
+        1,
+        "the control: a plain ListLinks starts networkd ({:?})",
+        plain.err()
+    );
+    println!("{CHILD_OK} {}", test_name(TEST));
+}
+
+/// The shell starts on a networkd that manages its links, and no
+/// `NetworkManager` runs, though the broker can start one
+/// ([`NmActivation::Counted`]). networkd stops. After the grace period the
+/// watch reads `NetworkManager`, sent `no_auto_start()`, so the bus answers
+/// that nothing owns it instead of starting it, and networkd's links stay,
+/// marked unanswered, as they did before #1688. Then a `NetworkManager`
+/// starts while networkd is still away, and the link list moves to it.
+///
+/// **Falsification:** drop `no_auto_start()` from `networkd_nm`'s
+/// `GetDevices` and the read starts `NetworkManager`; ignore
+/// `NetworkManager` gaining its name while it is absent and the list stays
+/// networkd's.
+#[tokio::test(flavor = "multi_thread")]
+async fn n9_with_no_networkmanager_a_stopped_networkds_links_stay() {
+    const TEST: &str = "n9_with_no_networkmanager_a_stopped_networkds_links_stay";
+    let Some(address) = in_child(TEST) else {
+        return run_in_child_on(TEST, NmActivation::Counted).await;
+    };
+    let seen = monitor(&address).await;
+    let networkd = scripted_networkd(&address, TWO_LINKS, None).await;
+    let service = spawn_service();
+    wait_published(&service, LinkSource::Networkd, &["eth0", "wlan0"]).await;
+    wait_seen(&seen, NETWORKD_HAS_OWNER, 1).await;
+
+    networkd
+        .conn
+        .release_name(NETWORKD_NAME)
+        .await
+        .expect("release org.freedesktop.network1");
+    // The watch reads NetworkManager once the grace period is out.
+    wait_seen(&seen, NM_GET_DEVICES, 1).await;
+    // Let the service act on the answer before looking.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(nm_activations(), 0, "the read started NetworkManager");
+    assert_eq!(
+        count(&seen, NM_GET_DEVICES),
+        1,
+        "a NetworkManager that is not running was read again with nothing to say it started"
+    );
+    assert_eq!(
+        (link_names(&service.links), service.source.get()),
+        (
+            vec!["eth0".to_owned(), "wlan0".to_owned()],
+            LinkSource::Unknown
+        ),
+        "with no NetworkManager, networkd's last links were not kept, marked unanswered"
+    );
+
+    // A NetworkManager starts while networkd is away: the list moves to it.
+    let (nm, _) = fake_networkmanager(&address).await;
+    wait_published(&service, LinkSource::NetworkManager, &["nm0"]).await;
+    assert_eq!(nm_activations(), 0, "NetworkManager was started on the way");
+    assert_eq!(activations(), 0, "networkd was started on the way");
+
+    service.task.abort();
+    nm.release_name(NM_NAME)
+        .await
+        .expect("release org.freedesktop.NetworkManager");
+    let plain = plain_get_devices().await;
+    assert_eq!(
+        nm_activations(),
+        1,
+        "the control: a plain GetDevices starts NetworkManager ({:?})",
+        plain.err()
+    );
+    let plain = plain_list_links().await;
+    assert_eq!(
+        activations(),
+        1,
+        "the control: a plain ListLinks starts networkd ({:?})",
+        plain.err()
+    );
+    println!("{CHILD_OK} {}", test_name(TEST));
+}
+
+/// The shell starts on a networkd that manages its links, with
+/// `NetworkManager` running too. networkd restarts: it gives its name up and
+/// takes it back a second later, well within the grace period. The panel
+/// stays on networkd: `NetworkManager` is never read, its list is never
+/// published, and once the grace period is out the list is networkd's,
+/// labelled `Networkd`.
+///
+/// **Falsification:** read `NetworkManager` at the loss (no grace period),
+/// or let networkd's owner not end the grace period, and `NetworkManager` is
+/// read and `nm0` published.
+#[tokio::test(flavor = "multi_thread")]
+async fn n10_a_networkd_restarted_within_the_grace_period_is_kept() {
+    const TEST: &str = "n10_a_networkd_restarted_within_the_grace_period_is_kept";
+    let Some(address) = in_child(TEST) else {
+        return run_in_child(TEST).await;
+    };
+    let seen = monitor(&address).await;
+    let (_nm, nm_calls) = fake_networkmanager(&address).await;
+    let networkd = scripted_networkd(&address, TWO_LINKS, None).await;
+    let service = spawn_service();
+    wait_published(&service, LinkSource::Networkd, &["eth0", "wlan0"]).await;
+    wait_seen(&seen, NETWORKD_HAS_OWNER, 1).await;
+    let published = record(&service);
+
+    let stopped = tokio::time::Instant::now();
+    networkd
+        .conn
+        .release_name(NETWORKD_NAME)
+        .await
+        .expect("release org.freedesktop.network1");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    networkd
+        .conn
+        .request_name(NETWORKD_NAME)
+        .await
+        .expect("own org.freedesktop.network1 again");
+
+    // Past the end of the grace period that loss started, with room.
+    tokio::time::sleep_until(stopped + NETWORKD_STOP_GRACE + Duration::from_secs(3)).await;
+    wait_published(&service, LinkSource::Networkd, &["eth0", "wlan0"]).await;
+    assert_eq!(
+        count(&seen, NM_GET_DEVICES),
+        0,
+        "NetworkManager was read for a networkd that restarted"
+    );
+    assert!(
+        nm_calls.lock().expect("calls").is_empty(),
+        "the scripted NetworkManager was asked something"
+    );
+    let published = published.lock().expect("published").clone();
+    assert!(
+        published
+            .iter()
+            .all(|(links, _)| links == &["eth0", "wlan0"]),
+        "the panel left networkd's links for a restart: {published:?}"
+    );
+    assert_eq!(activations(), 0, "networkd was started on the way");
+
+    service.task.abort();
     networkd
         .conn
         .release_name(NETWORKD_NAME)

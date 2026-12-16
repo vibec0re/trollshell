@@ -12,16 +12,24 @@
 //! one wait and nothing else may go on meanwhile: `bluetooth`'s `listen` (its
 //! owner subscription, then the snapshot) and its `wait_for_bluez` (the owner
 //! subscription, then `NameHasOwner`). `wifi`'s `open_discovery` has an
-//! extra step between the receivers and the wait, so it orders its own. Two
+//! extra step between the receivers and the wait, so it orders its own. Three
 //! sites must go on meanwhile, so they wait beside their work rather than
-//! before it: the iwd station's subscription is waited for by `wifi`'s event
-//! pump, as one of its arms, so the network read and the agent registration
-//! do not wait on it (#1647 review); and `bluetooth`'s fold reads bluetoothd's
-//! owner while it waits for its three top-level rules, then arms its resync
-//! (`arm_once_subscribed`), so a rule the bus refuses cannot hide
-//! bluetoothd's exit (#1647 second review). That wait is the one with a
-//! deadline: past it the resync is armed without the missing rule, and once
-//! more when the rule lands (#1651 review).
+//! before it:
+//!
+//! - the iwd station's subscription is waited for by `wifi`'s event pump, as
+//!   one of its arms, so the network read and the agent registration do not
+//!   wait on it (#1647 review);
+//! - `bluetooth`'s pairing agent registers with bluetoothd at once and waits
+//!   for its owner subscription beside the owner stream (`agent_loop`), so a
+//!   rule the bus refuses cannot keep a running bluetoothd without an agent
+//!   (#1680). A registration that went out before the rule was in is made
+//!   again once it is, and on a timer while it is not (#1707 review);
+//! - `bluetooth`'s fold reads bluetoothd's owner while it waits for its three
+//!   top-level rules, then arms its resync (`arm_once_subscribed`), so a rule
+//!   the bus refuses cannot hide bluetoothd's exit (#1647 second review).
+//!   That wait is the one with a deadline: past it the resync is armed
+//!   without the missing rule, and once more when the rule lands (#1651
+//!   review).
 
 use hytte_bus::SignalSubscription;
 

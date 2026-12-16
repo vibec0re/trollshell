@@ -70,10 +70,14 @@ fn activations_file(tmp: &TempDir) -> std::path::PathBuf {
     tmp.path().join("activations")
 }
 
-/// A fresh `dbus-daemon` with a counting `org.bluez` activation file.
-async fn broker() -> Broker {
+/// A fresh `dbus-daemon` with a counting `org.bluez` activation file, which
+/// refuses match rules past `match_limit` per connection when it is `Some`.
+async fn broker(match_limit: Option<u32>) -> Broker {
     let tmp = TempDir::new().expect("a tempdir for dbus-daemon");
     let address = format!("unix:path={}", tmp.path().join("bus").display());
+    let limit = match_limit.map_or_else(String::new, |n| {
+        format!(r#"<limit name="max_match_rules_per_connection">{n}</limit>"#)
+    });
     let services = tmp.path().join("services");
     std::fs::create_dir(&services).expect("create the service directory");
     std::fs::write(
@@ -95,6 +99,7 @@ async fn broker() -> Broker {
   <type>session</type>
   <listen>{address}</listen>
   <auth>EXTERNAL</auth>
+  {limit}
   <servicedir>{}</servicedir>
   <policy context="default">
     <allow send_destination="*" eavesdrop="true"/>
@@ -147,10 +152,11 @@ fn in_child(test: &str) -> Option<String> {
         .then(|| std::env::var("DBUS_SYSTEM_BUS_ADDRESS").expect("the broker's address"))
 }
 
-/// Run `test` in a re-exec'd child whose system bus is a fresh broker.
-async fn run_in_child(test: &str) {
+/// Run `test` in a re-exec'd child whose system bus is a fresh broker, set up
+/// with `match_limit` ([`broker`]).
+async fn run_in_child(test: &str, match_limit: Option<u32>) {
     let name = test_name(test);
-    let bus = broker().await;
+    let bus = broker(match_limit).await;
     let no_session = format!("unix:path={}", bus.tmp.path().join("no-session").display());
     let out = tokio::time::timeout(
         CHILD_BUDGET,
@@ -205,11 +211,48 @@ fn no_owner(answer: &Result<(), hytte_bus::BusError>) -> bool {
 /// it answers it: bluetoothd exiting between the agent's two calls.
 struct FakeBluez {
     conn: zbus::Connection,
-    /// The `AgentManager1` members it was sent, in order.
-    calls: Arc<Mutex<Vec<String>>>,
+    /// The `AgentManager1` members it was sent, in order, each with the
+    /// unique name that sent it.
+    calls: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 async fn fake_bluez(address: &str, leave_on_register: bool) -> FakeBluez {
+    let fake = serve_agent_manager(address, leave_on_register).await;
+    fake.conn
+        .request_name("org.bluez")
+        .await
+        .expect("own org.bluez");
+    fake
+}
+
+/// [`fake_bluez`] for a broker that refuses every match rule. zbus's
+/// `request_name` adds two (`NameAcquired`, `NameLost`) before it asks, so
+/// there it fails; this takes `org.bluez` with a bare `RequestName` instead.
+/// zbus's `release_name` gives up only what `request_name` took, so this one
+/// owns `org.bluez` until its connection goes.
+async fn fake_bluez_without_rules(address: &str) -> FakeBluez {
+    /// `DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER`.
+    const PRIMARY_OWNER: u32 = 1;
+    let fake = serve_agent_manager(address, false).await;
+    let reply = fake
+        .conn
+        .call_method(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus"),
+            "RequestName",
+            &("org.bluez", 0_u32),
+        )
+        .await
+        .expect("RequestName org.bluez");
+    let reply: u32 = reply.body().deserialize().expect("RequestName's reply");
+    assert_eq!(reply, PRIMARY_OWNER, "the scripted bluez owns org.bluez");
+    fake
+}
+
+/// A connection that answers `AgentManager1`'s two calls, as [`fake_bluez`]
+/// describes, and owns nothing yet. Its responder adds no match rule.
+async fn serve_agent_manager(address: &str, leave_on_register: bool) -> FakeBluez {
     let conn = zbus::connection::Builder::address(address)
         .build()
         .await
@@ -231,20 +274,48 @@ async fn fake_bluez(address: &str, leave_on_register: bool) -> FakeBluez {
                     .await;
                 continue;
             }
-            task_calls.lock().expect("calls").push(member.clone());
+            let sender = hdr.sender().map(ToString::to_string).unwrap_or_default();
+            task_calls
+                .lock()
+                .expect("calls")
+                .push((member.clone(), sender));
             if leave_on_register && member == "RegisterAgent" {
                 let _ = task_conn.release_name("org.bluez").await;
             }
             let _ = task_conn.reply(&hdr, &()).await;
         }
     });
-    conn.request_name("org.bluez").await.expect("own org.bluez");
     FakeBluez { conn, calls }
 }
 
 impl FakeBluez {
+    /// The `AgentManager1` members it was sent, in order.
     fn calls(&self) -> Vec<String> {
-        self.calls.lock().expect("calls").clone()
+        self.calls
+            .lock()
+            .expect("calls")
+            .iter()
+            .map(|(member, _)| member.clone())
+            .collect()
+    }
+
+    /// The unique names that registered, in the order they finished: each
+    /// sent a `RegisterAgent` and a `RequestDefaultAgent`, which the agent
+    /// sends only after a `RegisterAgent` that was taken.
+    fn registered_from(&self) -> Vec<String> {
+        let calls = self.calls.lock().expect("calls");
+        let mut senders: Vec<String> = Vec::new();
+        for (member, sender) in calls.iter() {
+            if member == "RequestDefaultAgent"
+                && !senders.contains(sender)
+                && calls
+                    .iter()
+                    .any(|(m, s)| m == "RegisterAgent" && s == sender)
+            {
+                senders.push(sender.clone());
+            }
+        }
+        senders
     }
 }
 
@@ -278,7 +349,7 @@ async fn until(what: &str, done: impl Fn() -> bool) {
 async fn the_registration_never_starts_bluetoothd() {
     const TEST: &str = "the_registration_never_starts_bluetoothd";
     let Some(address) = in_child(TEST) else {
-        return run_in_child(TEST).await;
+        return run_in_child(TEST, None).await;
     };
 
     let unowned = super::register_agent_once().await;
@@ -330,15 +401,24 @@ async fn the_registration_never_starts_bluetoothd() {
 /// it starts bluetoothd. The positive control is a plain call to
 /// `org.bluez` once bluetoothd has left again ([`plain_call_to_bluez`]).
 ///
+/// Since #1680 the start-up registration does not wait for the owner rule,
+/// and on this fresh broker the bluetoothd started after its answer is
+/// there before the rule is: its `NameOwnerChanged` reaches nobody, and it
+/// is the loop's repeat of the start-up registration, once the rule is in,
+/// that registers with it (8 of 8 runs with the repeat dropped never
+/// registered). Which of the two registers is down to how fast the rule
+/// lands, so this test takes either; the `NameOwnerChanged` path alone is
+/// `a_bluetoothd_that_starts_after_the_owner_rule_is_registered_on_its_owner_change`'s.
+///
 /// **Falsification:** drop `no_auto_start()` from `RegisterAgent` in
 /// `register_agent_once` and the start-up registration starts bluetoothd;
-/// stop a new owner from waking the loop (`agent_wake`'s `Register` arm) and
-/// the bluetoothd that starts is never registered with.
+/// drop the repeat (`agent_loop`'s `rule.subscribed()` arm owes no
+/// `Pass::Repeat`) and the bluetoothd that starts is never registered with.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_agent_registers_with_a_bluetoothd_that_starts_later() {
     const TEST: &str = "the_agent_registers_with_a_bluetoothd_that_starts_later";
     let Some(address) = in_child(TEST) else {
-        return run_in_child(TEST).await;
+        return run_in_child(TEST, None).await;
     };
 
     let answered = Arc::new(AtomicU32::new(0));
@@ -374,10 +454,13 @@ async fn the_agent_registers_with_a_bluetoothd_that_starts_later() {
         "the start-up registration started bluetoothd"
     );
 
-    // bluetoothd starts.
+    // bluetoothd starts. The loop's repeat registers with it, or its
+    // `NameOwnerChanged` does, or both, so there can be more than one
+    // `RegisterAgent`. Registered means a `RequestDefaultAgent`, which only
+    // follows a `RegisterAgent` that was taken.
     let fake = fake_bluez(&address, false).await;
     until("the agent registered with the new bluetoothd", || {
-        fake.calls() == ["RegisterAgent", "RequestDefaultAgent"]
+        fake.calls().last().map(String::as_str) == Some("RequestDefaultAgent")
     })
     .await;
     assert_eq!(activations(), 0, "nothing was started on the way");
@@ -394,6 +477,277 @@ async fn the_agent_registers_with_a_bluetoothd_that_starts_later() {
         "the control: a plain call starts bluetoothd ({:?})",
         plain.err()
     );
+    registering.abort();
+    println!("{CHILD_OK} {}", test_name(TEST));
+}
+
+/// With the owner rule installed before the start-up registration goes out,
+/// a bluetoothd that starts later is registered with by its
+/// `NameOwnerChanged` (#1652), and nothing is repeated: the registration
+/// went out with the rule in (#1680). The test waits for the rule before it
+/// starts the loop, which is how every registration after the start-up one
+/// goes out, since the wakes come through the rule.
+///
+/// **Falsification:** let a new owner not wake the waiting loop (its
+/// `AgentWake::Register` arm sets nothing) and the bluetoothd that starts is
+/// never registered with.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bluetoothd_that_starts_after_the_owner_rule_is_registered_on_its_owner_change() {
+    const TEST: &str =
+        "a_bluetoothd_that_starts_after_the_owner_rule_is_registered_on_its_owner_change";
+    let Some(address) = in_child(TEST) else {
+        return run_in_child(TEST, None).await;
+    };
+
+    let owner_sub = crate::bluetooth::devices::name_owner_changed();
+    let mut owner_items = owner_sub.items();
+    tokio::time::timeout(BUDGET, owner_sub.subscribed())
+        .await
+        .expect("the broker installs the owner rule");
+    let answered = Arc::new(AtomicU32::new(0));
+    let registering = {
+        let answered = answered.clone();
+        tokio::spawn(async move {
+            super::agent_loop(
+                &owner_sub,
+                &mut owner_items,
+                || {
+                    let answered = answered.clone();
+                    async move {
+                        let answer = super::register_agent_once().await;
+                        answered.fetch_add(1, Ordering::SeqCst);
+                        answer
+                    }
+                },
+                crate::bluetooth::devices::bluez_has_owner,
+                crate::wifi::nm_registrar::REGISTER_RETRY,
+            )
+            .await;
+        })
+    };
+    until("the start-up registration answered", || {
+        answered.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+
+    // bluetoothd starts.
+    let fake = fake_bluez(&address, false).await;
+    until(
+        "the registration its owner change asked for answered",
+        || answered.load(Ordering::SeqCst) >= 2,
+    )
+    .await;
+    assert_eq!(
+        fake.calls(),
+        ["RegisterAgent", "RequestDefaultAgent"],
+        "the agent registered with the new bluetoothd once"
+    );
+    assert_eq!(activations(), 0, "nothing was started on the way");
+    registering.abort();
+    println!("{CHILD_OK} {}", test_name(TEST));
+}
+
+/// On a bus that refuses the owner subscription's match rule, the agent
+/// still registers with a running bluetoothd (#1680). The broker allows no
+/// match rule at all (`max_match_rules_per_connection` 0), so the rule
+/// `agent_loop` follows bluetoothd by is never installed; the test checks
+/// that. From #1652 until #1680 the start-up registration waited for that
+/// rule, with no deadline, so the agent was never registered. Nothing more
+/// goes out before the first re-check (`RULE_RECHECK`), which the next two
+/// tests are about.
+///
+/// The loop runs on `run_agent`'s own pieces, as in
+/// `the_agent_registers_with_a_bluetoothd_that_starts_later`.
+///
+/// **Falsification:** put `rule.subscribed().await` back in front of the
+/// start-up registration and the agent never registers.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_agent_registers_on_a_bus_that_refuses_the_owner_rule() {
+    const TEST: &str = "the_agent_registers_on_a_bus_that_refuses_the_owner_rule";
+    let Some(address) = in_child(TEST) else {
+        return run_in_child(TEST, Some(0)).await;
+    };
+
+    // bluetoothd is running when the shell starts.
+    let fake = fake_bluez_without_rules(&address).await;
+    let owner_sub = crate::bluetooth::devices::name_owner_changed();
+    let registering = {
+        let owner_sub = owner_sub.clone();
+        tokio::spawn(async move {
+            let mut owner_items = owner_sub.items();
+            super::agent_loop(
+                &owner_sub,
+                &mut owner_items,
+                super::register_agent_once,
+                crate::bluetooth::devices::bluez_has_owner,
+                crate::wifi::nm_registrar::REGISTER_RETRY,
+            )
+            .await;
+        })
+    };
+    until("the agent registered with the running bluetoothd", || {
+        fake.calls() == ["RegisterAgent", "RequestDefaultAgent"]
+    })
+    .await;
+
+    // The control: the broker refused the rule, so the registration above
+    // did not wait for it.
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), owner_sub.subscribed())
+            .await
+            .is_err(),
+        "the broker installed the owner rule, so this test shows nothing"
+    );
+    assert_eq!(
+        fake.calls(),
+        ["RegisterAgent", "RequestDefaultAgent"],
+        "the agent registered more than once before the first re-check"
+    );
+    assert_eq!(activations(), 0, "nothing was started on the way");
+    registering.abort();
+    println!("{CHILD_OK} {}", test_name(TEST));
+}
+
+/// The control both refused-rule tests below share: the broker really
+/// refused the owner rule, so nothing reached the agent through it.
+async fn assert_the_rule_was_refused(owner_sub: &hytte_bus::SignalSubscription) {
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), owner_sub.subscribed())
+            .await
+            .is_err(),
+        "the broker installed the owner rule, so this test shows nothing"
+    );
+}
+
+/// On a bus that refuses the owner rule, a bluetoothd that starts half a
+/// second after the shell, so after the start-up registration met no owner,
+/// is registered with within the first re-check period (#1707 review,
+/// LOW-2). No `NameOwnerChanged` reaches the agent there, so before the
+/// re-check it waited for the rule for good: the review measured no call in
+/// 10 s.
+///
+/// **Falsification:** remove the timer arm from `agent_loop`'s wait for the
+/// rule and the bluetoothd is never registered with.
+#[tokio::test(flavor = "multi_thread")]
+async fn on_a_bus_that_refuses_the_owner_rule_a_bluetoothd_that_starts_later_is_registered_with() {
+    const TEST: &str =
+        "on_a_bus_that_refuses_the_owner_rule_a_bluetoothd_that_starts_later_is_registered_with";
+    let Some(address) = in_child(TEST) else {
+        return run_in_child(TEST, Some(0)).await;
+    };
+
+    let started = tokio::time::Instant::now();
+    let owner_sub = crate::bluetooth::devices::name_owner_changed();
+    let answered = Arc::new(AtomicU32::new(0));
+    let registering = {
+        let (owner_sub, answered) = (owner_sub.clone(), answered.clone());
+        tokio::spawn(async move {
+            let mut owner_items = owner_sub.items();
+            super::agent_loop(
+                &owner_sub,
+                &mut owner_items,
+                || {
+                    let answered = answered.clone();
+                    async move {
+                        let answer = super::register_agent_once().await;
+                        answered.fetch_add(1, Ordering::SeqCst);
+                        answer
+                    }
+                },
+                crate::bluetooth::devices::bluez_has_owner,
+                crate::wifi::nm_registrar::REGISTER_RETRY,
+            )
+            .await;
+        })
+    };
+    until("the start-up registration answered", || {
+        answered.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+    assert_eq!(
+        activations(),
+        0,
+        "the start-up registration started bluetoothd"
+    );
+
+    // bluetoothd starts half a second after the shell.
+    tokio::time::sleep_until(started + Duration::from_millis(500)).await;
+    let fake = fake_bluez_without_rules(&address).await;
+    until(
+        "the agent registered with the bluetoothd that started",
+        || !fake.registered_from().is_empty(),
+    )
+    .await;
+    let took = started.elapsed();
+    assert!(
+        took < super::RULE_RECHECK.first + Duration::from_secs(5),
+        "registered {took:?} in: not at the first re-check"
+    );
+    assert_the_rule_was_refused(&owner_sub).await;
+    assert_eq!(activations(), 0, "nothing was started on the way");
+    registering.abort();
+    println!("{CHILD_OK} {}", test_name(TEST));
+}
+
+/// On a bus that refuses the owner rule, a reconnect of the shell's own
+/// system-bus connection does not lose the agent for good (#1707 review,
+/// LOW-2). bluetoothd keys agents by the caller's unique name and drops one
+/// whose connection goes, and the reconnect brings a new name. On a bus with
+/// the rule, the rebuilt subscription's `Resubscribed` marker registers again;
+/// with the rule refused no marker ever comes, and before the re-check the
+/// agent stayed registered under the old name only. Here the scripted
+/// bluetoothd keeps every caller, so the test asks for a registration from a
+/// unique name other than the first.
+///
+/// **Falsification:** remove the timer arm from `agent_loop`'s wait for the
+/// rule and only the first unique name ever registers.
+#[tokio::test(flavor = "multi_thread")]
+async fn on_a_bus_that_refuses_the_owner_rule_a_reconnect_registers_the_agent_again() {
+    const TEST: &str = "on_a_bus_that_refuses_the_owner_rule_a_reconnect_registers_the_agent_again";
+    let Some(address) = in_child(TEST) else {
+        return run_in_child(TEST, Some(0)).await;
+    };
+
+    // bluetoothd is running when the shell starts.
+    let fake = fake_bluez_without_rules(&address).await;
+    let owner_sub = crate::bluetooth::devices::name_owner_changed();
+    let registering = {
+        let owner_sub = owner_sub.clone();
+        tokio::spawn(async move {
+            let mut owner_items = owner_sub.items();
+            super::agent_loop(
+                &owner_sub,
+                &mut owner_items,
+                super::register_agent_once,
+                crate::bluetooth::devices::bluez_has_owner,
+                crate::wifi::nm_registrar::REGISTER_RETRY,
+            )
+            .await;
+        })
+    };
+    until("the agent registered with the running bluetoothd", || {
+        fake.calls() == ["RegisterAgent", "RequestDefaultAgent"]
+    })
+    .await;
+    let first = fake.registered_from();
+    assert_eq!(first.len(), 1, "one unique name registered: {first:?}");
+
+    // The shell's system-bus connection is replaced.
+    let reconnected = tokio::time::Instant::now();
+    hytte_bus::test_support::pooled(hytte_bus::BusKind::System)
+        .reconnect_for_test()
+        .await;
+    until("the agent registered again from the new connection", || {
+        fake.registered_from().iter().any(|name| *name != first[0])
+    })
+    .await;
+    let took = reconnected.elapsed();
+    assert!(
+        took < super::RULE_RECHECK.first + Duration::from_secs(5),
+        "registered again {took:?} after the reconnect: not at the first re-check"
+    );
+    assert_the_rule_was_refused(&owner_sub).await;
+    assert_eq!(activations(), 0, "nothing was started on the way");
     registering.abort();
     println!("{CHILD_OK} {}", test_name(TEST));
 }

@@ -8,9 +8,9 @@
 //! networkd that lists only links it leaves alone is held to the rule that
 //! it manages nothing: at the start-up probe (N7) and mid-session (N3), with
 //! the watch's own subscription's markers pinned too (N6). N7 also holds the
-//! probe to a `pending` link, a refused `Describe` and a link configured
-//! only by systemd's own `.network` file (the scripted `Describe` carries
-//! `NetworkFile`). A
+//! probe to a `pending` link, a refused `Describe`, a `failed` link with no
+//! `.network` file and a link configured only by systemd's own `.network`
+//! file (the scripted `Describe` carries `NetworkFile`). A
 //! `BecomeMonitor` connection ([`monitor`]) shows the calls the bus answers
 //! itself.
 //!
@@ -301,9 +301,19 @@ const ONE_UNREAD: &[FakeLink] = &[
     (3, "wlan0", "unmanaged", None),
 ];
 
+/// [`UNMANAGED_LINKS`] with `enp0s1` `failed` before networkd looked for a
+/// `.network` file, so its `Describe` names none: networkd could not process
+/// the new link at all (#1688, the #1706 review's LOW-3).
+const ONE_FAILED_UNMATCHED: &[FakeLink] = &[
+    (1, "lo", "unmanaged", None),
+    (2, "enp0s1", "failed", None),
+    (3, "wlan0", "unmanaged", None),
+];
+
 /// A `NetworkManager` box running a `NixOS` container with
-/// `privateNetwork = true`, and a networkd (#1688): networkd configures the
-/// host side of the container's link, `ve-web`, with systemd's own
+/// `privateNetwork = true` and a host address (which is what makes its
+/// `ve-` link), and a networkd (#1688): networkd configures the host side
+/// of the container's link, `ve-web`, with systemd's own
 /// `80-container-ve.network`, and leaves every other link alone.
 const CONTAINER_HOST: &[FakeLink] = &[
     (1, "lo", "unmanaged", None),
@@ -1211,8 +1221,9 @@ async fn n6_a_hole_in_the_watch_reads_networkd_again() {
 /// it either; the mid-session watch reads it again instead. Nor is a link
 /// configured only by systemd's own `80-container-ve.network`
 /// ([`CONTAINER_HOST`]), though the same file in `/run/systemd/network`
-/// ([`CONTAINER_HOST_RUN`]) is the operator's, and is. With no
-/// `NetworkManager`, the networkd that manages nothing, or nothing yet, is
+/// ([`CONTAINER_HOST_RUN`]) is the operator's, and is. Nor is a link
+/// networkd failed before it looked for a `.network` file
+/// ([`ONE_FAILED_UNMATCHED`]). With no `NetworkManager`, the networkd that manages nothing, or nothing yet, is
 /// still picked, as before: it answered, and nothing else can. Nothing
 /// starts networkd.
 ///
@@ -1222,8 +1233,9 @@ async fn n6_a_hole_in_the_watch_reads_networkd_again() {
 /// and the second picks `NetworkManager`; return `Networkd` from the probe
 /// on `Manages::NotYet` as well as `Yes` and the pending and unread rows
 /// pick networkd; count an unread state as managed and the unread row does;
-/// drop the `NetworkFile::Systemd` test and the container host does; count
-/// every `/run` path as systemd's and its `/run` copy picks
+/// accept systemd's own files in `is_networkds_own` and the container host
+/// does; count a managed link that names no file and the failed one picks
+/// networkd; count every `/run` path as systemd's and its `/run` copy picks
 /// `NetworkManager`.
 #[tokio::test(flavor = "multi_thread")]
 async fn n7_the_probe_prefers_networkd_only_when_it_manages_a_link() {
@@ -1265,6 +1277,12 @@ async fn n7_the_probe_prefers_networkd_only_when_it_manages_a_link() {
             ONE_UNREAD,
             LinkBackend::NetworkManager,
             "a networkd whose Describe failed was preferred to NetworkManager",
+        ),
+        (
+            ONE_FAILED_UNMATCHED,
+            LinkBackend::NetworkManager,
+            "a networkd with a link failed before any .network file was preferred to \
+             NetworkManager",
         ),
         (
             CONTAINER_HOST,

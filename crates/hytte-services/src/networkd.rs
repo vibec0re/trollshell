@@ -37,11 +37,14 @@
 //! `80-container-ve.network` (`[Match] Kind=veth Name=ve-*`), which
 //! configure the host side of a container's link whoever made it. So on a
 //! `NetworkManager` box that runs a `NixOS` container with
-//! `privateNetwork = true` and a networkd, networkd has the `ve-<name>`
-//! link `configured`. That is not evidence that networkd runs the host's
-//! network. Such a link counts only when an operator's file or drop-in is
-//! involved (`NetworkFile`), and a copy of the same file in `/etc` or
-//! `/run` is an operator's.
+//! `privateNetwork = true` and a host address, and a networkd, networkd has
+//! the `ve-<name>` link `configured`. That is not evidence that networkd
+//! runs the host's network. A link counts only when its `.network` file or
+//! one of its drop-ins is an operator's (`NetworkFile`), and a copy of the
+//! same file in `/etc` or `/run` is an operator's. That also leaves out a
+//! `failed` link with no `.network` file at all: every networkd that has
+//! `Describe` names the file of a link that has one, so such a link is one
+//! networkd failed before it looked for a file.
 //!
 //! A link whose state could not be read (its `Describe` failed) is not a
 //! "no" either. It is undecided, as a `pending` link is, and the
@@ -378,7 +381,8 @@ pub(crate) enum AdministrativeState {
     /// `RTM_GETLINK` failed while networkd waited for udev
     /// (`link_getlink_handler_internal`, `:3093-3108`, from
     /// `link_initialized_handler`, `:1738-1750`) fail too. So a `failed`
-    /// link is not always one a `.network` file matched.
+    /// link is not always one a `.network` file matched, and one that no
+    /// file matched has no `NetworkFile` ([`NetworkdLink::is_networkds_own`]).
     Failed,
     /// The kernel removed the link and networkd is dropping it (`link_drop`,
     /// `networkd-link.c:1148-1189`, which removes it from the list it answers
@@ -421,10 +425,11 @@ impl AdministrativeState {
     /// managed or not, and is gone from `ListLinks` by then. An
     /// [`Self::Unknown`] state is not evidence either.
     ///
-    /// `failed` is counted although a `failed` link did not always get as
-    /// far as a `.network` file ([`Self::Failed`]): wait-online counts it,
-    /// and the other way in is one of networkd's own error paths, where it
-    /// failed to process the link at all.
+    /// `failed` is counted, as wait-online counts it, although a `failed`
+    /// link did not always get as far as a `.network` file
+    /// ([`Self::Failed`]). The state alone cannot tell the two apart; the
+    /// link's `NetworkFile` can, and [`NetworkdLink::is_networkds_own`]
+    /// requires one.
     fn is_managed(self) -> bool {
         matches!(
             self,
@@ -457,9 +462,13 @@ impl AdministrativeState {
 /// Whose `.network` file networkd applies to a link (#1688), from the
 /// `NetworkFile` and `NetworkFileDropins` keys of its `Describe` JSON.
 ///
-/// networkd writes both only for a link it has a `.network` file for
-/// (`network_append_json`, `src/network/networkd-json.c:441-460`, on
-/// `link->network`): an `unmanaged` link has none
+/// networkd writes both for every link it has a `.network` file for, and
+/// only for those (`network_append_json`, `src/network/networkd-json.c:441-460`,
+/// on `link->network`). That holds for every networkd that has `Describe`:
+/// systemd 249 added the method and wrote `NetworkFile` on the same test
+/// (`link_build_json`, `networkd-json.c` at v249, without
+/// `NetworkFileDropins` yet), and 248 has no `Describe`. An `unmanaged`
+/// link has none
 /// (`link_get_network` answers `-ENOENT` before it hands the file over, and
 /// `link_enter_unmanaged` drops it, `networkd-link.c:1391-1468`), nor does a
 /// `pending` one. Each path is the one networkd found the file at, with the
@@ -471,8 +480,10 @@ impl AdministrativeState {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum NetworkFile {
     /// `Describe` named no `.network` file: networkd applies none to the
-    /// link, or this `Describe` does not say (it failed, or the networkd
-    /// predates the key). A link with this is judged on its state alone.
+    /// link, or the `Describe` failed (and the state is unread too). A link
+    /// networkd manages with no file is one it failed before it looked for
+    /// a file ([`AdministrativeState::Failed`]), which is not networkd
+    /// running the host's network either.
     #[default]
     Unnamed,
     /// systemd's own: the file and each of its drop-ins lie where systemd
@@ -566,11 +577,21 @@ struct NetworkdLink {
 
 impl NetworkdLink {
     /// Whether this link says networkd runs the host's network: networkd
-    /// has taken it on ([`AdministrativeState::is_managed`]) and not only
-    /// with one of systemd's own `.network` files ([`NetworkFile::Systemd`]).
-    /// A link whose `Describe` names no file is judged on its state alone.
+    /// has taken it on ([`AdministrativeState::is_managed`]) with a
+    /// `.network` file or drop-in that is not systemd's own
+    /// ([`NetworkFile::Other`]).
+    ///
+    /// Both of the others leave it out. [`NetworkFile::Systemd`] is a link
+    /// only systemd's vendor files configure, such as a container's `ve-`
+    /// link. [`NetworkFile::Unnamed`] on a managed state is a `failed` link
+    /// networkd failed before it looked for a file (or that same link
+    /// `initialized` again for as long as a reconfigure waits on the kernel,
+    /// `link_reconfigure_full`, `networkd-link.c:1705-1706`): every networkd
+    /// that has `Describe` names the file of a link that has one
+    /// ([`NetworkFile`]). Counted, one such reading flipped the session off
+    /// `NetworkManager` for good, since nothing switches back (#1706 review).
     fn is_networkds_own(&self) -> bool {
-        self.administrative.is_managed() && self.network_file != NetworkFile::Systemd
+        self.administrative.is_managed() && self.network_file == NetworkFile::Other
     }
 }
 
@@ -581,7 +602,8 @@ enum Manages {
     /// At least one link is networkd's own ([`NetworkdLink::is_networkds_own`]).
     Yes,
     /// None is, and none is waiting to be decided: on a `NetworkManager` box,
-    /// every link `unmanaged`, or configured only by systemd's own files.
+    /// every link `unmanaged`, configured only by systemd's own files, or
+    /// failed before networkd looked for a file.
     No,
     /// None is, but at least one link is `pending` or could not be read
     /// ([`AdministrativeState::is_undecided`]): a later reading may say Yes.
@@ -1928,7 +1950,10 @@ mod tests {
     }
 
     /// systemd 249 (Ubuntu 22.04) spells the key `SetupState`; the values are
-    /// the same `link_state_to_string` names.
+    /// the same `link_state_to_string` names. It already writes `NetworkFile`
+    /// for a link with a `.network` file, but no `NetworkFileDropins`
+    /// (`link_build_json`, `networkd-json.c` at v249), so a configured link
+    /// there is still networkd's own.
     ///
     /// **Falsification:** drop the `alias = "SetupState"` on
     /// `DescribeLink::administrative_state` and this reads `Unknown`.
@@ -1939,10 +1964,20 @@ mod tests {
             "Name": "enp0s1",
             "SetupState": "configured",
             "OperationalState": "routable",
+            "NetworkFile": "/etc/systemd/network/40-enp0s1.network",
             "Addresses": []
         }"#;
         let parsed = parse_describe(json).expect("parse");
         assert_eq!(parsed.administrative, AdministrativeState::Configured);
+        assert_eq!(parsed.network_file, NetworkFile::Other);
+        assert_eq!(
+            networkd_manages(&[NetworkdLink {
+                link: link("enp0s1"),
+                administrative: parsed.administrative,
+                network_file: parsed.network_file,
+            }]),
+            Manages::Yes
+        );
     }
 
     #[test]
@@ -2004,17 +2039,20 @@ mod tests {
     /// The one rule the probe and the switch share, over whole readings: one
     /// managed link anywhere in the list is enough, a list of `unmanaged`
     /// links (what a networkd with no `.network` files lists, `lo` first) is
-    /// not, a link configured only by one of systemd's own files is not, and
-    /// a `pending` or unread link with none managed waits for a later
-    /// reading.
+    /// not, a link configured only by one of systemd's own files is not, a
+    /// `failed` link with no `.network` file is not, and a `pending` or
+    /// unread link with none managed waits for a later reading.
     ///
     /// **Falsification:** go back to "networkd lists a link" (`Yes` for any
     /// non-empty list) and the all-`unmanaged` row fails; ignore `pending`
     /// and the undecided row reads `No`; read an unread link as a settled
-    /// "no" (the rule until #1688's follow-up) and the last row does; drop
-    /// the `NetworkFile::Systemd` test from `is_networkds_own` and the
-    /// container host reads `Yes`; require a named file and the networkd
-    /// whose `Describe` names none reads `No`.
+    /// "no" (the rule until #1688's follow-up) and the last row does; accept
+    /// systemd's own files too (`!= NetworkFile::Unnamed` in
+    /// `is_networkds_own`) and the container host reads `Yes`; count a
+    /// managed link that names no file (`!= NetworkFile::Systemd`, the rule
+    /// until the #1706 review) and the failed-before-any-file row reads
+    /// `Yes`; drop `failed` from `is_managed` and the failed link with an
+    /// operator's file reads `No`.
     #[test]
     fn networkd_manages_the_host_when_one_link_is_its_own() {
         assert_eq!(
@@ -2057,13 +2095,20 @@ mod tests {
             Manages::NotYet
         );
         assert_eq!(
-            networkd_manages(&[listed(
-                "eth0",
-                AdministrativeState::Configured,
-                NetworkFile::Unnamed
-            )]),
+            networkd_manages(&[
+                unmanaged("lo"),
+                listed("enp0s1", AdministrativeState::Failed, NetworkFile::Unnamed)
+            ]),
+            Manages::No,
+            "a link networkd failed before it looked for a .network file is not one it manages"
+        );
+        assert_eq!(
+            networkd_manages(&[
+                unmanaged("lo"),
+                listed("enp0s1", AdministrativeState::Failed, NetworkFile::Other)
+            ]),
             Manages::Yes,
-            "a Describe that names no file (an older networkd) is judged on the state"
+            "a link an operator's file matched and networkd failed to set up is"
         );
         assert_eq!(
             networkd_manages(&[unmanaged("lo"), unread("eth0")]),

@@ -43,8 +43,43 @@ fn icon_state(source: Option<&Source>, recording: bool) -> (&'static str, bool) 
         None => ("audio-input-microphone-symbolic", false),
         Some(s) if s.muted => ("microphone-sensitivity-muted-symbolic", false),
         _ if !recording => ("audio-input-microphone-symbolic", false),
+        // Not reported yet: `volume` is the backend's 0.0 placeholder, not a
+        // level, so the "low" icon would be a lie. Show the neutral one.
+        Some(s) if !s.volume_known => ("audio-input-microphone-symbolic", true),
         Some(s) if s.volume < 0.34 => ("microphone-sensitivity-low-symbolic", true),
         Some(s) if s.volume < 0.67 => ("microphone-sensitivity-medium-symbolic", true),
         Some(_) => ("microphone-sensitivity-high-symbolic", true),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn source(volume: f64, volume_known: bool) -> Source {
+        Source {
+            id: 1,
+            name: "mic".to_owned(),
+            description: String::new(),
+            volume,
+            muted: false,
+            is_default: true,
+            volume_known,
+        }
+    }
+
+    /// A default source that has not reported its volume reads the 0.0
+    /// placeholder; while recording it shows the neutral icon, not "low".
+    #[test]
+    fn an_unreported_mic_shows_the_neutral_recording_icon() {
+        assert_eq!(
+            icon_state(Some(&source(0.0, false)), true),
+            ("audio-input-microphone-symbolic", true)
+        );
+        assert_eq!(
+            icon_state(Some(&source(0.0, true)), true),
+            ("microphone-sensitivity-low-symbolic", true),
+            "a real 0 % is a level"
+        );
     }
 }

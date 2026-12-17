@@ -1875,20 +1875,33 @@ mod tests {
 
     /// **The drawer's "today" and its cutoff come from one clock read**
     /// (#1703 re-review): [`upcoming_plan`] takes today's date, the anchor
-    /// and the cutoff all from the `now` it is handed. Handed 21:00Z in
-    /// +03:17, a zone the test process is not in, it is already 2026-07-23
-    /// there: today and the anchor are the 23rd, an event in progress since
-    /// the 22nd (in that zone) is kept under the 23rd, and one that ended a
+    /// and the cutoff all from the `now` it is handed: the instant the
+    /// system zone reads 21:00 on 2026-07-22, in a zone 3 h 17 min east of
+    /// the system zone's offset then, where it is already 00:17 on the 23rd.
+    /// Today and the anchor are the 23rd, an event in progress since the
+    /// 22nd (in that zone) is kept under the 23rd, and one that ended a
     /// second before `now` is dropped. Until #1696 "today" was chrono's
     /// `Local` and the cutoff jiff's cached zone, two reads; a plan reading
     /// today anywhere but `now` fails every row here.
+    ///
+    /// Both the instant and the zone are built from the system zone's own
+    /// clock, so the system zone reads the 22nd and the handed one the 23rd
+    /// in every host zone. They were 21:00Z and a fixed +03:17, and a host
+    /// at +03:00 or east read the 23rd too, which failed the fixture check
+    /// (#1715 review).
     #[test]
     fn the_upcoming_list_reads_today_and_its_cutoff_from_one_clock_read() {
-        let handed = jiff::tz::Offset::from_seconds(3 * 3600 + 17 * 60)
-            .unwrap()
-            .to_time_zone();
+        let system = TimeZone::system();
+        let nine_pm = system
+            .to_zoned_datetime(date(2026, 7, 22).at(21, 0, 0, 0))
+            .unwrap();
+        let handed =
+            jiff::tz::Offset::from_seconds(nine_pm.offset().seconds() + 3 * 3600 + 17 * 60)
+                .unwrap()
+                .to_time_zone();
         let at = |second: i64| {
-            utc(2026, 7, 22, 21)
+            nine_pm
+                .timestamp()
                 .checked_add(SignedDuration::from_secs(second))
                 .unwrap()
                 .to_zoned_datetime(handed.clone())
@@ -1896,9 +1909,7 @@ mod tests {
         let now = at(0);
         assert_eq!(now.date(), date(2026, 7, 23), "fixture");
         assert_ne!(
-            utc(2026, 7, 22, 21)
-                .to_zoned_datetime(TimeZone::system())
-                .date(),
+            now.timestamp().to_zoned_datetime(system).date(),
             now.date(),
             "fixture: the system zone reads another date at that instant"
         );

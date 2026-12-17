@@ -225,9 +225,11 @@ range above is a floor, not a ceiling.
      colour in **both** graphs (#1667). With one battery there is no legend
      and the line is the accent colour. If one battery has a shorter history
      (a fresh swap), its line starts where its own history does, not flat
-     back to the other's start. If UPower lists no rate history for one of
-     them, the Discharge graph still draws the other in its own colour, not
-     the accent colour.
+     back to the other's start, unless UPower logged that pack in the last
+     7 days: UPower reloads a returning pack's log, so such a pack's line
+     starts at the left edge, at the charge it was pulled at. If UPower
+     lists no rate history for one of them, the Discharge graph still draws
+     the other in its own colour, not the accent colour.
      Not seen on glass when #1667 landed: the container it was built in has
      no battery, let alone two.
   10. **An idle hour on battery is not a gap (#1720 review).** Unplug, leave

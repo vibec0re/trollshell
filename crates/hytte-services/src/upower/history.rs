@@ -151,7 +151,14 @@
 //! Each battery's lines also start where its own record does ([`assemble`]):
 //! on the shared time axis, a battery whose history is shorter than
 //! another's opens with gaps rather than being held back to the other's
-//! start.
+//! start. Its own record is all `UPower` keeps for it, though: a pack swapped
+//! back in reloads the log `UPower` kept under the battery's id
+//! (`up_history_set_id` → `up_history_load_data`, `src/up-history.c:727-742`),
+//! so a pack `UPower` logged in the last seven days ([`CHARGE_TIMESPAN`])
+//! has its newest charge row from before the swap seed the window's start,
+//! and draws from the left edge at the charge it was pulled at (#1720
+//! review, LOW-3). Only a pack new to `UPower`, or away longer than that,
+//! starts at its insertion.
 //!
 //! # A pass `UPower` did not finish
 //!

@@ -188,6 +188,10 @@ range above is a floor, not a ceiling.
      `upower -i …/battery_BAT0` lists it as `0.000 discharging` under
      `History (rate):`, and later step 10's `GetHistory` call does (without
      the `jq` filter, and with a timespan reaching back to the resume).
+     Repeat it plugging the charger in while the laptop sleeps: the graphs
+     break the same way, the Discharge graph does not draw the pre-suspend
+     rate across the night, and the resume's 0 W row reads `charging` (or
+     `fully-charged`) instead.
      A suspend shorter than about half an hour fills no whole quarter hour and
      shows no break. Suspended **on AC**, both lines stay unbroken: nothing
      UPower records marks that one. Neither does a suspend within about a

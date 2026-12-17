@@ -112,9 +112,11 @@
 //!     was off, or `UPower` stopped;
 //!   - a **resume**: on the way back from a suspend `UPower` re-reads every
 //!     battery (`UP_REFRESH_RESUME`, `src/linux/up-backend.c:857-868`) and
-//!     distrusts its rate for 10 seconds, writing a discharging 0 W row
+//!     distrusts its rate for 10 seconds, writing a 0 W row
 //!     ([`DISTRUSTED_RATE`] or less; `src/up-device-battery.c:262-265`,
-//!     `:355-358`).
+//!     `:355-358`). That row is recorded in the state the battery woke in:
+//!     discharging on battery, or charging or full if it was plugged in
+//!     while asleep, and either way the battery was not being read.
 //!
 //!   A low rate is therefore a resume only **after** a silence: a 0 W
 //!   estimate that *starts* a plateau is the row the silence follows, not
@@ -139,8 +141,9 @@
 //! - **Drawn as a break although `UPower` was reading:** a discharging rate
 //!   that held one value for more than [`MAX_HOLD`] before a suspend breaks
 //!   from [`MAX_HOLD`] after its last row rather than from the suspend; and
-//!   such a plateau that ends with an AC plug-in whose first read still says
-//!   discharging, or with a `systemctl restart upower`, breaks across it.
+//!   such a plateau that ends with an AC plug-in (whose distrusted rate is
+//!   the same 0 W a resume writes) or with a `systemctl restart upower`
+//!   breaks across it.
 //!
 //! The shell does not watch logind's `PrepareForSleep` to tell these apart
 //! (`idle_notify` does, for the relock): it sees only the sleeps that happen
@@ -253,10 +256,11 @@ const STATE_UNKNOWN: u32 = 0;
 /// `UpDeviceState`'s discharging (`up-types.h:79`).
 const STATE_DISCHARGING: u32 = 2;
 
-/// The most a discharge rate `UPower` writes on a resume can read, in watts.
-/// For 10 seconds after a resume or an AC change `UPower` distrusts the
-/// battery's rate and writes 0 W (`UP_DAEMON_DISTRUST_RATE_TIMEOUT`,
-/// `src/up-constants.h:35`; `src/up-device-battery.c:262-265`, `:355-358`).
+/// The most the rate `UPower` writes on a resume can read, in watts, in
+/// whatever state the battery woke in. For 10 seconds after a resume or an
+/// AC change `UPower` distrusts the battery's rate and writes 0 W
+/// (`UP_DAEMON_DISTRUST_RATE_TIMEOUT`, `src/up-constants.h:35`;
+/// `src/up-device-battery.c:262-265`, `:355-358`).
 /// A battery whose rate it estimates instead, having never read one above
 /// this (`:352-353`), keeps the hardware's own reading of at most this at a
 /// resume, since the resume left it no earlier read to estimate from
@@ -516,8 +520,11 @@ pub(crate) fn resample(
 
 /// Whether the read that wrote the rows at `at` shows that `UPower` had not
 /// been reading the battery before it (see the module docs' "Gaps"): it wrote
-/// a daemon-start marker, in either series, or the discharge rate `UPower`
-/// writes on a resume ([`DISTRUSTED_RATE`] or less, recorded discharging).
+/// a daemon-start marker, in either series, or the rate `UPower` writes on a
+/// resume, [`DISTRUSTED_RATE`] or less. That row is recorded in whatever
+/// state the battery wakes in: discharging on battery, but charging, full or
+/// waiting to charge if it was plugged in while asleep, and a suspend on
+/// battery is as unread either way.
 ///
 /// A read is the rows stamped in the second of `at` or the one after it:
 /// `UPower` writes a read's charge row and then its rate row, each stamped
@@ -530,9 +537,9 @@ fn shows_a_break(at: u32, rate: &[HistoryRow], charge: &[HistoryRow]) -> bool {
     rate.iter()
         .chain(charge)
         .any(|&(time, _, state)| of_the_read(time) && state == STATE_UNKNOWN)
-        || rate.iter().any(|&(time, value, state)| {
-            of_the_read(time) && state == STATE_DISCHARGING && value <= DISTRUSTED_RATE
-        })
+        || rate
+            .iter()
+            .any(|&(time, value, _)| of_the_read(time) && value <= DISTRUSTED_RATE)
 }
 
 /// The stretches `UPower` was not reading this battery, as `(from, until)`
@@ -1615,11 +1622,11 @@ mod tests {
             vec![0.0; 6],
             "0.02 W is a reading"
         );
-        let charging: Vec<HistoryRow> = vec![(0, 1.5, DISCHARGING), (3_600, 0.0, CHARGING)];
+        let charging: Vec<HistoryRow> = vec![(0, 1.5, CHARGING), (3_600, 0.0, CHARGING)];
         assert_eq!(
             unread_seconds(&charging, &[], day()),
             vec![0.0; 6],
-            "0 W charging is a plug-in, read"
+            "after a charging row a silence is a plateau, whatever ends it"
         );
         // The resume's charge row, and its rate row a second later.
         let charge: Vec<HistoryRow> = vec![(3_600, 79.0, DISCHARGING)];
@@ -1633,6 +1640,39 @@ mod tests {
                 unread_seconds(&rate, &charge, day()),
                 want,
                 "the rate row {late} s after the charge row"
+            );
+        }
+    }
+
+    /// **A suspend on battery that resumes on AC is a gap too.** Plugged in
+    /// while asleep, the battery wakes charging, full or waiting to charge,
+    /// and the resume's distrusted 0 W rate row is recorded in that state
+    /// (`src/up-device-battery.c:262-265`, `:355-358` zero the rate whatever
+    /// the state). Read as a plateau instead, the last discharge rate before
+    /// the suspend would stand across the whole night.
+    ///
+    /// **Falsified** by counting only a discharging 0 W row as a resume (the
+    /// night is read, and draws 8 W).
+    #[test]
+    fn a_suspend_that_resumes_on_ac_is_a_gap() {
+        for woke in [CHARGING, FULL, 5] {
+            let rate: Vec<HistoryRow> = vec![
+                (0, 8.0, DISCHARGING),
+                (3_600, 0.0, woke),
+                (3_615, 20.0, woke),
+            ];
+            let stretches = unread(&rate, &[]);
+            assert_eq!(stretches, [(900, 3_600)], "woke in state {woke}");
+            let not_read = unrecorded(&stretches, day());
+            assert_eq!(
+                finish(
+                    Kind::Rate,
+                    &resample(&rate, Kind::Rate, day(), &stretches),
+                    &not_read,
+                    day().bucket
+                ),
+                [Some(8.0), None, None, None, Some(0.0), Some(0.0)],
+                "woke in state {woke}"
             );
         }
     }

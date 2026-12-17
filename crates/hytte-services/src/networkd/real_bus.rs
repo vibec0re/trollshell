@@ -1491,9 +1491,21 @@ async fn n7_the_probe_prefers_networkd_only_when_it_manages_a_link() {
 // ── #1688: a networkd that stops mid-session ────────────────────────────────
 
 /// The stop watch asking the bus whether networkd's name has an owner, as
-/// [`monitor`] records it. The watch asks once its rule is in place, so a
-/// networkd that loses its name after this is seen doing so.
+/// [`monitor`] records it: after a hole while networkd is away, and every
+/// `NETWORKD_RECHECK` while networkd runs on a bus without the watch's rule
+/// (n14). Until the #1718 review it was also the watch's first question.
 const NETWORKD_HAS_OWNER: &str = "org.freedesktop.DBus NameHasOwner org.freedesktop.network1";
+
+/// Wait until the stop watch has read networkd's links for the first time,
+/// which it does once its rule is in place, so a networkd that loses its
+/// name, or a `NetworkManager` that takes its own, after this is seen doing
+/// so (#1718 review, LOW-3: the watch asked `NameHasOwner` there before).
+/// On a networkd whose probe picked it, that is the fourth `ListLinks`: the
+/// probe's, the seed's and `listen`'s first refresh come before it or beside
+/// it, and `listen`'s next is 5 s off.
+async fn wait_stop_watch(seen: &Mutex<Vec<String>>) {
+    wait_seen(seen, LIST_LINKS, 4).await;
+}
 
 /// `GetDevices` to `NetworkManager`'s name, as [`monitor`] records it: the
 /// first call of every read of its links.
@@ -1543,7 +1555,7 @@ async fn n8_a_networkd_that_stops_falls_back_to_networkmanager() {
     let networkd = scripted_networkd(&address, TWO_LINKS, None).await;
     let service = spawn_service();
     wait_published(&service, LinkSource::Networkd, &["eth0", "wlan0"]).await;
-    wait_seen(&seen, NETWORKD_HAS_OWNER, 1).await;
+    wait_stop_watch(&seen).await;
     let published = record(&service);
 
     // networkd stops.
@@ -1659,7 +1671,7 @@ async fn n9_with_no_networkmanager_a_stopped_networkds_links_stay() {
     let networkd = scripted_networkd(&address, TWO_LINKS, None).await;
     let service = spawn_service();
     wait_published(&service, LinkSource::Networkd, &["eth0", "wlan0"]).await;
-    wait_seen(&seen, NETWORKD_HAS_OWNER, 1).await;
+    wait_stop_watch(&seen).await;
 
     networkd
         .conn
@@ -1734,7 +1746,7 @@ async fn n10_a_networkd_restarted_within_the_grace_period_is_kept() {
     let networkd = scripted_networkd(&address, TWO_LINKS, None).await;
     let service = spawn_service();
     wait_published(&service, LinkSource::Networkd, &["eth0", "wlan0"]).await;
-    wait_seen(&seen, NETWORKD_HAS_OWNER, 1).await;
+    wait_stop_watch(&seen).await;
     let published = record(&service);
 
     let stopped = tokio::time::Instant::now();
@@ -1853,7 +1865,7 @@ async fn a_networkmanager_leaving_mid_read(address: &str, how: Leave, reads: usi
     let networkd = scripted_networkd(address, TWO_LINKS, None).await;
     let service = spawn_service();
     wait_published(&service, LinkSource::Networkd, &["eth0", "wlan0"]).await;
-    wait_seen(&seen, NETWORKD_HAS_OWNER, 1).await;
+    wait_stop_watch(&seen).await;
     let published = record(&service);
 
     networkd
@@ -1972,8 +1984,9 @@ async fn n13_a_networkd_that_stops_before_the_seed_falls_back() {
         started.elapsed()
     );
     assert!(
-        count(&seen, LIST_LINKS) >= 3,
-        "the seed was not retried, so it never failed and this test shows nothing: {:?}",
+        count(&seen, LIST_LINKS) >= 4,
+        "the seed was not retried, so it never failed and this test shows nothing (the \
+         probe, the seed and the stop watch's first read are three): {:?}",
         seen.lock().expect("seen")
     );
     let to_networkmanager = published.lock().expect("published").clone();
@@ -2010,10 +2023,10 @@ async fn n13_a_networkd_that_stops_before_the_seed_falls_back() {
 /// On a bus that refuses every match rule (`max_match_rules_per_connection`
 /// 0), so the stop watch's `NameOwnerChanged` rule is never installed, a
 /// networkd that stops is still replaced by `NetworkManager` (#1713 review,
-/// LOW-3). The watch asks for networkd's owner once its wait for the rule
-/// is out (`NETWORKD_RECHECK`), and while networkd runs asks again every
-/// `NETWORKD_RECHECK`; the answer that finds it gone starts the grace
-/// period. The review found the watch waiting for the rule with no
+/// LOW-3). The watch reads networkd once its wait for the rule is out
+/// (`NETWORKD_RECHECK`), and while networkd runs asks for its owner every
+/// `NETWORKD_RECHECK` after that (the first question, before the #1718
+/// review); the answer that finds it gone starts the grace period. The review found the watch waiting for the rule with no
 /// deadline: it never asked, and never fell back. The scripted daemons take
 /// their names with a bare `RequestName`, since zbus's adds match rules.
 ///
@@ -2043,7 +2056,8 @@ async fn n14_on_a_bus_that_refuses_the_owner_rule_a_networkd_that_stops_falls_ba
             .is_err(),
         "the broker installed a NameOwnerChanged rule, so this test shows nothing"
     );
-    // The watch asks once its wait for the rule is out.
+    // The watch asks once its wait for the rule is out and it has read
+    // networkd.
     wait_seen(&seen, NETWORKD_HAS_OWNER, 1).await;
     assert!(
         started.elapsed() >= super::NETWORKD_RECHECK,
@@ -2141,7 +2155,7 @@ async fn n15_a_networkmanager_that_starts_beside_an_idle_networkd_takes_the_list
     let networkd = scripted_networkd(&address, UNMANAGED_LINKS, None).await;
     let service = spawn_service();
     wait_published(&service, LinkSource::Networkd, &["lo", "enp0s1", "wlan0"]).await;
-    wait_seen(&seen, NETWORKD_HAS_OWNER, 1).await;
+    wait_stop_watch(&seen).await;
     let published = record(&service);
 
     // NetworkManager starts: the list moves to it.
@@ -2249,7 +2263,7 @@ async fn n16_a_networkmanager_that_starts_beside_a_managing_networkd_changes_not
     let networkd = scripted_networkd(&address, TWO_LINKS, None).await;
     let service = spawn_service();
     wait_published(&service, LinkSource::Networkd, &["eth0", "wlan0"]).await;
-    wait_seen(&seen, NETWORKD_HAS_OWNER, 1).await;
+    wait_stop_watch(&seen).await;
     let published = record(&service);
 
     let (_nm, nm_calls) = fake_networkmanager(&address).await;
@@ -2318,7 +2332,7 @@ async fn n17_an_undecided_networkd_keeps_the_list_until_a_decided_reading() {
     let networkd = scripted_networkd(&address, ONE_PENDING, None).await;
     let service = spawn_service();
     wait_published(&service, LinkSource::Networkd, &["lo", "enp0s1", "wlan0"]).await;
-    wait_seen(&seen, NETWORKD_HAS_OWNER, 1).await;
+    wait_stop_watch(&seen).await;
     let published = record(&service);
 
     let started = tokio::time::Instant::now();
@@ -2407,7 +2421,7 @@ async fn n18_a_networkmanager_that_stops_after_the_switch_gives_the_list_back() 
     let networkd = scripted_networkd(&address, UNMANAGED_LINKS, None).await;
     let service = spawn_service();
     wait_published(&service, LinkSource::Networkd, &["lo", "enp0s1", "wlan0"]).await;
-    wait_seen(&seen, NETWORKD_HAS_OWNER, 1).await;
+    wait_stop_watch(&seen).await;
 
     let (nm, _) = fake_networkmanager(&address).await;
     wait_published(&service, LinkSource::NetworkManager, &["nm0"]).await;

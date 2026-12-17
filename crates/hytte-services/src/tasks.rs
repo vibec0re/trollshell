@@ -81,7 +81,8 @@ pub struct Task {
     /// ([`fresh_system_zone`](crate::calendar::fresh_system_zone)), so its
     /// wall clock reads in that zone. jiff's since #1696 (chrono's
     /// `DateTime<Local>` before); equality and order compare the instant
-    /// alone, as chrono's did.
+    /// alone, as chrono's did. Whether a pass republishes the list compares
+    /// the zone too (`needs_publish`).
     pub due: Option<jiff::ZonedDateTime>,
     /// True when DUE was a DATE (no time-of-day).
     pub due_all_day: bool,
@@ -529,10 +530,7 @@ impl Worker {
             // failed pass and waiting out another poll interval.
             (tasks, lists) = self.scan_all();
         }
-        let tasks_changed = {
-            let cur = tasks_writer.lock_ref();
-            *cur != tasks
-        };
+        let tasks_changed = needs_publish(&tasks_writer.lock_ref(), &tasks);
         if tasks_changed {
             tasks_writer.set(tasks);
         }
@@ -856,6 +854,31 @@ fn parse_one(
         list_uid: list_uid.to_string(),
         list_name: list_name.to_string(),
     })
+}
+
+/// Whether a pass's `scanned` list must be published over `published`, the
+/// list the last publish left: when any task differs, or when any due is in
+/// another zone.
+///
+/// [`Task`]'s equality compares a due's instant alone, as chrono's did, but
+/// since #1696 a due also carries the zone its pass read
+/// ([`fresh_system_zone`](crate::calendar::fresh_system_zone)), and
+/// [`format_due`] and the due picker read "today" in it. After a host
+/// time-zone change a pass reads every due at the same instant, so the two
+/// lists compared equal and the published one kept the old zone until some
+/// task changed: in the #1715 review's run, a due at 00:00 on the 17th in New
+/// York, last published by a Berlin pass, read "Today, 06:00" at 19:00 on the
+/// 16th in New York, and the edit popover opened on "Today" and saved the due
+/// a day early. Comparing the zones too republishes on the first pass after
+/// the change. Two reads of one zone compare equal (jiff compares a tzdb zone
+/// by its name and its data's checksum, a POSIX rule by its rule), so a pass
+/// in an unchanged zone does not republish.
+fn needs_publish(published: &[Task], scanned: &[Task]) -> bool {
+    published != scanned
+        || published.iter().zip(scanned).any(|(a, b)| {
+            a.due.as_ref().map(jiff::ZonedDateTime::time_zone)
+                != b.due.as_ref().map(jiff::ZonedDateTime::time_zone)
+        })
 }
 
 fn sort_tasks(a: &Task, b: &Task) -> std::cmp::Ordering {
@@ -1191,16 +1214,22 @@ fn generate_uid() -> String {
 /// [`fresh_system_zone`](crate::calendar::fresh_system_zone)), so "Today",
 /// "Tomorrow" and "Overdue" compare one zone's dates even just after a host
 /// time-zone change, before the next pass. Until #1696 it was chrono's
-/// `Local`, read afresh, against a date read in the offset the pass had.
+/// `Local`, read afresh, against a date read in the offset the pass had. The
+/// first pass after a zone change republishes the list in the new zone
+/// (`needs_publish`), so a due is in the old zone for one pass at most.
 #[must_use]
 pub fn format_due(task: &Task) -> String {
+    format_due_at(task, jiff::Timestamp::now())
+}
+
+/// [`format_due`] at the instant `now`: "today" is `now`'s date in the due's
+/// own zone. A seam, so which zone "today" is read in can be tested without
+/// depending on the real clock.
+fn format_due_at(task: &Task, now: jiff::Timestamp) -> String {
     let Some(due) = &task.due else {
         return String::new();
     };
-    let today = jiff::Timestamp::now()
-        .to_zoned_datetime(due.time_zone().clone())
-        .date();
-    format_due_on(task, today)
+    format_due_on(task, now.to_zoned_datetime(due.time_zone().clone()).date())
 }
 
 /// [`format_due`] with "today" supplied, so the labels can be tested
@@ -1368,6 +1397,76 @@ mod tests {
         assert_eq!(
             due("DUE;VALUE=DATE:20260722"),
             Some((at_in(&handed, 0), shown_in))
+        );
+    }
+
+    /// **The first pass after a host zone change republishes the list**
+    /// (#1715 review, MED). The review's run: a task due
+    /// `DUE:20261217T050000Z` (00:00 on the 17th in New York) was last
+    /// published by a pass in Berlin, and the host moved to New York. The New
+    /// York pass reads the due at the same instant, so [`Task`]'s equality
+    /// (the instant alone) called the two lists equal, nothing was published,
+    /// and the list kept Berlin's zone until some task changed: at 19:00 on
+    /// the 16th in New York (01:00 on the 17th in Berlin) the due read "Today,
+    /// 06:00", and the edit popover opened on "Today" and saved it a day early
+    /// (the picker's half is `widgets::tasks`'
+    /// `a_due_republished_in_the_new_zone_seeds_tomorrow_and_saves_unchanged`).
+    /// [`needs_publish`] compares the zones too, so that pass republishes, and
+    /// the label then reads New York's today: "Tomorrow, 00:00".
+    ///
+    /// Two reads of one zone compare equal, so a pass in an unchanged zone
+    /// publishes nothing: two lookups of a tzdb zone, two reads of the host's
+    /// own ([`fresh_system_zone`](crate::calendar::fresh_system_zone), which
+    /// drops jiff's cache and rereads it), and one POSIX rule parsed twice.
+    #[test]
+    fn the_first_pass_after_a_zone_change_republishes_the_list() {
+        let Some([berlin, new_york]) = tzdb_zones_or_skip(["Europe/Berlin", "America/New_York"])
+        else {
+            return;
+        };
+        let body = vtodo_with("DUE:20261217T050000Z");
+        let pass = |zone: &jiff::tz::TimeZone| {
+            vec![parse_one(&body, "l", "L", zone).expect("a live task")]
+        };
+        let published = pass(&berlin);
+        let scanned = pass(&new_york);
+        assert_eq!(
+            published, scanned,
+            "fixture: the due is one instant, so the lists compare equal"
+        );
+        assert!(
+            needs_publish(&published, &scanned),
+            "a pass in New York republishes a list a Berlin pass published"
+        );
+
+        let now: jiff::Timestamp = "2026-12-17T00:00:00Z".parse().unwrap();
+        assert_eq!(
+            format_due_at(&published[0], now),
+            "Today, 06:00",
+            "fixture: the list the Berlin pass left reads Berlin's today"
+        );
+        assert_eq!(
+            format_due_at(&scanned[0], now),
+            "Tomorrow, 00:00",
+            "the republished list reads New York's today"
+        );
+
+        assert!(
+            !needs_publish(
+                &scanned,
+                &pass(&jiff::tz::TimeZone::get("America/New_York").unwrap())
+            ),
+            "two lookups of one tzdb zone"
+        );
+        let host = pass(&crate::calendar::fresh_system_zone());
+        assert!(
+            !needs_publish(&host, &pass(&crate::calendar::fresh_system_zone())),
+            "two reads of the host's zone"
+        );
+        let cet = || jiff::tz::TimeZone::posix(CET).unwrap();
+        assert!(
+            !needs_publish(&pass(&cet()), &pass(&cet())),
+            "one POSIX rule, parsed twice"
         );
     }
 

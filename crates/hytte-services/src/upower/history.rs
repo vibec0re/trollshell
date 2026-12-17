@@ -1559,7 +1559,14 @@ mod tests {
         let laid = resample(&steady, Kind::Rate, day(), &unread(&steady, &[]));
         assert_eq!(
             finish(Kind::Rate, &laid, &[0.0; 6], day().bucket),
-            [Some(2.0), Some(2.0), Some(2.0), Some(2.0), Some(2.1), Some(2.1)]
+            [
+                Some(2.0),
+                Some(2.0),
+                Some(2.0),
+                Some(2.0),
+                Some(2.1),
+                Some(2.1)
+            ]
         );
     }
 
@@ -1620,7 +1627,8 @@ mod tests {
             (1, vec![0.0, 900.0, 900.0, 900.0, 0.0, 0.0]),
             (2, vec![0.0; 6]),
         ] {
-            let rate: Vec<HistoryRow> = vec![(0, 1.5, DISCHARGING), (3_600 + late, 0.0, DISCHARGING)];
+            let rate: Vec<HistoryRow> =
+                vec![(0, 1.5, DISCHARGING), (3_600 + late, 0.0, DISCHARGING)];
             assert_eq!(
                 unread_seconds(&rate, &charge, day()),
                 want,

@@ -1013,7 +1013,11 @@ mod history_text_tests {
             other.as_str(),
         );
         assert_eq!(slots(&[BAT0, bat4]), [0, 1], "BAT4 wraps onto BAT0's slot");
-        assert_eq!(slots(&[BAT0, cmb0]), [0, 1], "CMB0 after BAT0 in path order");
+        assert_eq!(
+            slots(&[BAT0, cmb0]),
+            [0, 1],
+            "CMB0 after BAT0 in path order"
+        );
         assert_eq!(slots(&[BAT1, cw]), [1, 0], "a name with no number ranks");
         assert_eq!(slots(&[cw, other, BAT0]), [1, 2, 0], "numbered first");
         assert_eq!(
@@ -1094,7 +1098,12 @@ mod history_text_tests {
                 trace(BAT0, &[50.0, 50.0], &[], None),
                 BatteryTrace {
                     native_path: Some("BAT2".to_owned()),
-                    ..trace("/org/freedesktop/UPower/devices/battery_x", &[50.0], &[], None)
+                    ..trace(
+                        "/org/freedesktop/UPower/devices/battery_x",
+                        &[50.0],
+                        &[],
+                        None,
+                    )
                 },
             ],
             span: Duration::from_mins(30),

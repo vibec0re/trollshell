@@ -118,10 +118,21 @@
 //! `listen` loop, as if the probe had picked networkd, until networkd stops,
 //! or a `NetworkManager` starts while networkd manages nothing (below).
 //!
-//! The watch reads networkd when its name gains an owner, not when its
-//! links change: a networkd that is already running and starts managing a
-//! link later (a `.network` file added, then `networkctl reload`) is taken
-//! over at its next owner change or hole, not at the reload.
+//! **A networkd that starts managing a link while it runs (issue #1722).**
+//! A networkd that is already running and starts managing a link later (a
+//! `.network` file added, then `networkctl reload`) does not change hands,
+//! so no owner change says so. While `NetworkManager` is the source and
+//! networkd answers managing nothing, the watch therefore reads networkd
+//! again every `NETWORKD_IDLE_RECHECK` (60 s), through the same read and the
+//! same test as every other reading here, so such a networkd takes the list
+//! within a minute of the reload. Until #1722 it was taken over only at its
+//! next owner change or hole. That re-read is for an answering networkd
+//! alone: a networkd that is not running is waited for on the bus, as
+//! before, and one that loses its name while the re-read is pending cancels
+//! it. A watch for networkd's own `PropertiesChanged` on each link's
+//! `AdministrativeState` would see the reload at once, but `hytte-bus`
+//! subscribes one object path at a time and networkd's links come and go,
+//! so the watch reads on a timer instead (see `NETWORKD_IDLE_RECHECK`).
 //!
 //! # A networkd that stops mid-session (issue #1688)
 //!
@@ -281,8 +292,11 @@
 //! a bus that refuses the rule the question is asked at the rule's
 //! deadline. A loss inside a hole in the subscription, or after that
 //! question on a bus that refuses the rule, is still not seen: its last
-//! links stay, marked unanswered, until networkd next changes hands and
-//! manages a link.
+//! links stay, marked unanswered, until networkd manages a link and is
+//! read, at its next owner change or, while it runs managing nothing, at
+//! the minute's re-read (#1722). A networkd that stops managing its links
+//! while `NetworkManager` runs keeps the list, since the stop watch has no
+//! timer: it stays until either daemon restarts (#1724).
 
 use anyhow::{Context, Result};
 use futures_signals::signal::{Mutable, Signal};
@@ -1289,6 +1303,46 @@ const NETWORKD_RECHECK_FAST_TRIES: u32 = 3;
 /// down: networkd may be there and about to answer.
 const NETWORKD_RECHECK_SLOW: Duration = Duration::from_mins(1);
 
+/// How often [`until_networkd_takes_over`] reads networkd again while
+/// `NetworkManager` is the link source and networkd answers that it manages
+/// none of its links ([`Manages::No`], [`NextRead::Idle`]; #1722).
+///
+/// Nothing else would read such a networkd again until it next changed
+/// hands: its reading is settled, so none of the other re-check timers
+/// applies, and a networkd that starts managing a link while it runs (an
+/// operator adds a `.network` file and runs `networkctl reload`) does not
+/// change hands. So the list stayed on `NetworkManager` until networkd
+/// restarted or the subscription had a hole.
+///
+/// networkd does announce the change itself, as a `PropertiesChanged` on
+/// the link's own object (systemd 262.2: `AdministrativeState` is
+/// `SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE`, `networkd-link-bus.c:700`, and
+/// `link_set_state` sends it on every change, `networkd-link.c:389`; a
+/// reload reconfigures every link, `networkd-manager.c:1307-1314`, which
+/// sets a newly matched link `initialized`, `networkd-link.c:1578`). But a
+/// link's object is `/org/freedesktop/network1/link/_3<ifindex>`, one per
+/// link, and `hytte-bus`'s `signals()` subscribes one exact path (a
+/// `zbus::Proxy` per subscription), with no `path_namespace` match. One
+/// subscription per listed link would miss every link that appears later,
+/// and each would be one more rule that can lapse in a hole. So the watch
+/// reads again on a timer instead.
+///
+/// A minute is the pace the watch already reads a networkd that stays
+/// undecided at ([`NETWORKD_RECHECK_SLOW`]). Each read is one `ListLinks`
+/// and a `Describe` and a `Get` per link, every one sent `no_auto_start()`,
+/// so a networkd that has stopped is not started by it; and an operator who
+/// has just run `networkctl reload` sees the panel follow within the
+/// minute. It runs only while `NetworkManager` is the source (with its name
+/// held, or its grace period running) and networkd answers managing
+/// nothing: from no source any answer takes over at once ([`takes_over`]),
+/// a networkd that is not running is waited for on the bus, and one that
+/// loses its name while the timer runs cancels it ([`takeover_reading`]).
+/// A switch it leads to goes through the takeover rule and [`take_over`]
+/// like any other, so it needs a decided reading in which networkd manages
+/// a link, and cannot flap: the stop watch that runs once networkd is the
+/// source keeps a networkd that manages a link.
+const NETWORKD_IDLE_RECHECK: Duration = Duration::from_mins(1);
+
 /// How long [`until_networkd_takes_over`] waits before reading networkd
 /// again on its own, after `undecided` undecided readings in a row that
 /// nothing from the bus woke ([`NETWORKD_RECHECK`], then
@@ -1385,15 +1439,22 @@ async fn beside<T>(
 /// ([`OwnerRule`], #1713 review, LOW-3). After a reading
 /// that does not take over, it waits for the next sign that networkd may
 /// have started (its name gaining an owner, or a marker, off
-/// [`next_owner_sign`]) and reads again. Two kinds of read also read again
-/// on a timer, since no owner change is coming for either:
+/// [`next_owner_sign`]) and reads again. Three kinds of read also read
+/// again on a timer, since no owner change is coming for any of them:
 ///
 /// - one that failed for any reason but networkd not running: networkd may
 ///   be there and have failed to answer;
 /// - one with a link networkd has not decided about yet, or whose state could
 ///   not be read, and none it manages ([`Manages::NotYet`], #1688): a
 ///   networkd that has just started lists a link before udev's answer for it
-///   is in, and only a later reading says whether networkd manages it.
+///   is in, and only a later reading says whether networkd manages it;
+/// - one in which networkd answers that it manages none of its links
+///   ([`NextRead::Idle`], #1722), every [`NETWORKD_IDLE_RECHECK`]: a
+///   networkd that runs can start managing a link without changing hands
+///   (`networkctl reload`). Only a reading judged by the `NetworkManager`
+///   rule can be one, since the rule from no source takes any answer.
+///   networkd losing its name cancels that timer: a networkd that is not
+///   running is waited for on the bus, not read on a timer.
 ///
 /// The timer is `recheck(n)`, and only undecided readings back off on it
 /// ([`recheck_after`]):
@@ -1405,9 +1466,9 @@ async fn beside<T>(
 ///   adds to that count nor ends it.
 ///
 /// The count goes back to 0 when networkd answers with anything other than
-/// "undecided", or is not running (both wait for the bus, not a timer), and
-/// on a sign from the bus (an owner change or a marker): a networkd that
-/// has started again is again one whose links may be about to settle.
+/// "undecided", or is not running, and on a sign from the bus (an owner
+/// change or a marker): a networkd that has started again is again one
+/// whose links may be about to settle.
 ///
 /// From [`LinkBackend::NetworkManager`] it also follows `NetworkManager`'s
 /// name (#1718 review, [`NmName`]). Its loss starts a grace period of
@@ -1478,8 +1539,11 @@ where
             nm = NmName::at_start(&ask().await, Instant::now(), grace);
             say_nm_step(was, nm, grace);
         }
-        let timer = match next {
+        let mut timer = match next {
             NextRead::OnTheBus => None,
+            // A running networkd that manages nothing may start to without
+            // changing hands (#1722).
+            NextRead::Idle => Some(Instant::now() + NETWORKD_IDLE_RECHECK),
             NextRead::Undecided => Some(Instant::now() + recheck(undecided)),
             // The first interval, whatever came before.
             NextRead::Failed => Some(Instant::now() + recheck(0)),
@@ -1514,6 +1578,10 @@ where
                     nm = nm.on_sign(sign, Instant::now(), grace);
                     say_nm_step(was, nm, grace);
                 }
+                // A networkd that has stopped is waited for on the bus,
+                // like one a read found not running, and not read again on
+                // the idle re-read's timer (#1722).
+                Some(OwnerSign::NetworkdLost) if next == NextRead::Idle => timer = None,
                 Some(_) => {}
             }
         };
@@ -1521,7 +1589,7 @@ where
             // networkd answered something other than "undecided", or is not
             // running; or the bus or the rule changed: whatever networkd
             // answers next starts a new count.
-            (NextRead::OnTheBus, _) | (_, Woken::Sign | Woken::NmGone) => 0,
+            (NextRead::OnTheBus | NextRead::Idle, _) | (_, Woken::Sign | Woken::NmGone) => 0,
             (NextRead::Undecided, Woken::Timer) => undecided.saturating_add(1),
             // A failed read says nothing about the links, so it neither adds
             // to the count of undecided readings nor ends it.
@@ -1559,10 +1627,13 @@ fn next_read(
                 ?manages,
                 "networkd manages none of its links; keeping the link source"
             );
-            if manages == Manages::NotYet {
-                Err(NextRead::Undecided)
-            } else {
-                Err(NextRead::OnTheBus)
+            match manages {
+                Manages::NotYet => Err(NextRead::Undecided),
+                Manages::No => Err(NextRead::Idle),
+                // No rule this watch runs under keeps out a networkd that
+                // manages a link; from networkd itself, which the watch
+                // never runs from, there is nothing to read again for.
+                Manages::Yes => Err(NextRead::OnTheBus),
             }
         }
         Err(e) if networkd_not_running(&e) => {
@@ -1644,7 +1715,7 @@ enum Woken {
     /// networkd changed hands, or a hole: an owner change may have gone
     /// missing.
     Sign,
-    /// The re-check timer of an undecided or failed reading.
+    /// The re-check timer of an undecided, failed or idle reading.
     Timer,
     /// `NetworkManager` has stayed without its name for the grace period
     /// ([`NmName::Gone`]).
@@ -1755,9 +1826,13 @@ fn say_nm_step(from: NmName, to: NmName, grace: Duration) {
 /// what the last read said.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum NextRead {
-    /// The next sign from the bus, and no timer: networkd answered and
-    /// manages nothing ([`Manages::No`]), or is not running.
+    /// The next sign from the bus, and no timer: networkd is not running.
     OnTheBus,
+    /// The bus or [`NETWORKD_IDLE_RECHECK`], until networkd loses its name:
+    /// networkd answered and manages nothing ([`Manages::No`]), and may
+    /// start to without changing hands (#1722). Until #1722 this waited for
+    /// the bus alone, as [`Self::OnTheBus`] does.
+    Idle,
     /// The bus or a timer that backs off ([`recheck_after`]): networkd
     /// answered with a link undecided and none managed ([`Manages::NotYet`]).
     Undecided,
@@ -1837,8 +1912,8 @@ fn name_owner_changed() -> hytte_bus::SignalSubscription {
 /// [`NETWORKD_RECHECK`] instead of waiting for a loss that cannot reach it
 /// ([`fallback_reading`]). The takeover watch has no such timer: on a bus
 /// that refuses the rule for good it reads networkd once, at the deadline,
-/// and then only on its own re-check timers (a failed or undecided
-/// reading), so a networkd that starts later is not seen.
+/// and then only on its own re-check timers (a failed, undecided or, since
+/// #1722, idle reading), so a networkd that starts later is not seen.
 struct OwnerRule<H> {
     sub: H,
     /// Which watch this is, for the log lines.
@@ -4283,14 +4358,18 @@ mod tests {
 
     /// From `NetworkManager`, a networkd that lists only links it leaves
     /// alone (what a networkd with no `.network` files lists, #1688) is not
-    /// taken over, and the watch goes on to the next owner, with no timer:
-    /// that answer is settled. A networkd that manages one of its links is
+    /// taken over, and the watch goes on to the next owner, with no fast
+    /// timer: that answer is settled. It is read again only a minute later
+    /// ([`NETWORKD_IDLE_RECHECK`], #1722), since it may start managing a link
+    /// without changing hands. A networkd that manages one of its links is
     /// taken over. From no source at all, any answer is.
     ///
     /// **Falsification:** take over from `NetworkManager` on any answer (or
     /// on any listed link, the rule until #1688) and the first case ends on
-    /// the unmanaged reading; require a managed link from `None` and the last
-    /// case does not end.
+    /// the unmanaged reading; time the idle reading with the fast re-check
+    /// and the second ends at 10 s; drop its timer (the watch before #1722)
+    /// and the second does not end; require a managed link from `None` and
+    /// the last case does not end.
     #[tokio::test(start_paused = true)]
     async fn only_a_networkd_that_manages_a_link_replaces_networkmanager() {
         let started = tokio::time::Instant::now();
@@ -4326,6 +4405,7 @@ mod tests {
             "an unmanaged reading was read again on a timer"
         );
 
+        let started = tokio::time::Instant::now();
         let (taken, log) = drive_takeover(
             LinkBackend::NetworkManager,
             Vec::new(),
@@ -4333,8 +4413,22 @@ mod tests {
             NETWORKD_RECHECK * 10,
         )
         .await;
-        assert_eq!(taken, None, "an unmanaged networkd is not polled");
-        assert_eq!(log, ["subscribe", "rule installed", "read", "nm has owner"]);
+        assert_eq!(
+            taken,
+            Some(vec!["eth0".to_owned()]),
+            "an unmanaged networkd is read again a minute later (#1722)"
+        );
+        assert_eq!(
+            log,
+            [
+                "subscribe",
+                "rule installed",
+                "read",
+                "nm has owner",
+                "read"
+            ]
+        );
+        assert_eq!(started.elapsed(), NETWORKD_IDLE_RECHECK);
 
         let (taken, _) = drive_takeover(
             LinkBackend::None,
@@ -4509,14 +4603,19 @@ mod tests {
     ///
     /// Four undecided readings take the count to four (the fourth waits a
     /// minute, to 90 s). The fifth read, at 90 s, finds networkd not running,
-    /// or answering with every link `unmanaged`; either waits for the bus.
-    /// networkd gains an owner at 200 s, the read it wakes is undecided, and
-    /// the managed reading after it is at 210 s.
+    /// which waits for the bus, or answering with every link `unmanaged`,
+    /// which waits for the bus or the idle re-read a minute on, at 150 s
+    /// (#1722). networkd gains an owner at 120 s, before either, the read it
+    /// wakes is undecided, and the managed reading after it is at 130 s.
     ///
-    /// **Falsification:** drop `undecided = 0` from the arm that waits for
-    /// the bus and the undecided reading at 200 s waits a minute, so both
-    /// cases end at 260 s. (The wake at 200 s resets nothing itself: only a
-    /// timed wait the bus cut short does.)
+    /// **Falsification:** the wake at 120 s is a `Sign`, which resets the
+    /// count by itself, whichever reading waited for it, so removing a single
+    /// alternative from the reset arm changes nothing here. Keep the count
+    /// across every `Sign` wake (a `(_, Woken::Sign) => undecided` arm ahead
+    /// of the reset) and the undecided reading at 120 s waits a minute, so
+    /// both cases end at 180 s. What an idle reading woken by its own timer
+    /// does to the count is pinned by
+    /// `an_idle_reading_woken_by_its_own_timer_ends_the_undecided_count`.
     #[tokio::test(start_paused = true)]
     async fn a_reading_that_waits_for_the_bus_ends_the_undecided_count() {
         let undecided = || Ok(vec![unmanaged("lo"), pending("eth0")]);
@@ -4529,7 +4628,7 @@ mod tests {
             ),
         ] {
             let items = futures_util::stream::iter([(
-                Duration::from_secs(200),
+                Duration::from_secs(120),
                 noc_item(NETWORKD_NAME, "", ":1.9"),
             )])
             .then(|(after, item)| async move {
@@ -4574,8 +4673,43 @@ mod tests {
                 ],
                 "{case}"
             );
-            assert_eq!(started.elapsed(), Duration::from_secs(210), "{case}");
+            assert_eq!(started.elapsed(), Duration::from_secs(130), "{case}");
         }
+    }
+
+    /// An idle reading that its own minute's timer wakes ends the count of
+    /// undecided readings too (#1722): the next undecided reading is read
+    /// [`NETWORKD_RECHECK`] later, not [`NETWORKD_RECHECK_SLOW`]. This is the
+    /// only wake whose reset nothing else covers (a `Sign` or `NmGone` wake
+    /// resets anyway).
+    ///
+    /// networkd is undecided at 0, 10, 20 and 30 s (the count is three, so
+    /// the next wait is slow), idle at 90 s, undecided at 150 s (the idle
+    /// timer), and managing at 160 s: the list is taken at 160 s.
+    ///
+    /// **Falsification:** make `(NextRead::Idle, Woken::Timer)` keep the
+    /// count (`=> undecided`) and the read after 150 s waits a minute, so the
+    /// list is taken at 210 s.
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_reading_woken_by_its_own_timer_ends_the_undecided_count() {
+        let started = tokio::time::Instant::now();
+        let (taken, log) = drive_takeover(
+            LinkBackend::NetworkManager,
+            Vec::new(),
+            vec![
+                Ok(undecided()),
+                Ok(undecided()),
+                Ok(undecided()),
+                Ok(undecided()),
+                Ok(idle()),
+                Ok(undecided()),
+                Ok(managing()),
+            ],
+            NETWORKD_IDLE_RECHECK * 10,
+        )
+        .await;
+        assert_eq!(taken, Some(names(&managing())), "{log:?}");
+        assert_eq!(started.elapsed(), Duration::from_secs(160), "{log:?}");
     }
 
     /// A read that fails for a reason other than networkd not running is
@@ -4776,11 +4910,14 @@ mod tests {
     /// the second ends at 60 s.
     #[tokio::test(start_paused = true)]
     async fn a_networkmanager_restarted_within_the_grace_period_keeps_the_list() {
+        // Past the end of the grace period and short of the idle re-read a
+        // minute after the first read (#1722), which reads networkd for a
+        // reason of its own.
         let (taken, log) = drive_takeover_over(
             LinkBackend::NetworkManager,
             at_seconds(vec![sign(30, NM_LOST), sign(32, NM_STARTS)]),
             vec![Ok(idle())],
-            NETWORKD_STOP_GRACE * 20,
+            NETWORKD_STOP_GRACE * 5,
         )
         .await;
         assert_eq!(taken, None, "{log:?}");
@@ -4934,13 +5071,16 @@ mod tests {
 
         for answer in [Ok(true), Err(timed_out())] {
             let case = format!("{answer:?}");
+            // Past where a grace period from the question would end, and
+            // short of the idle re-read a minute after the first read
+            // (#1722).
             let (taken, log) = drive_takeover_ruled(
                 RuleIn::Now,
                 LinkBackend::NetworkManager,
                 answer,
                 futures_util::stream::empty(),
                 vec![Ok(idle())],
-                NETWORKD_STOP_GRACE * 20,
+                NETWORKD_STOP_GRACE * 5,
             )
             .await;
             assert_eq!(taken, None, "{case}: {log:?}");
@@ -5029,13 +5169,15 @@ mod tests {
     /// passed.
     #[tokio::test(start_paused = true)]
     async fn networkmanager_back_during_the_read_at_the_end_of_the_grace_period_keeps_the_list() {
+        // Short of the idle re-read a minute after the reading that answers
+        // at 41 s (#1722).
         let (taken, made) = drive_takeover_timed(
             vec![(30_000, sign(0, NM_LOST).1), (40_500, sign(0, NM_STARTS).1)],
             vec![
                 (Duration::ZERO, Ok(idle())),
                 (Duration::from_secs(1), Ok(idle())),
             ],
-            NETWORKD_STOP_GRACE * 20,
+            NETWORKD_STOP_GRACE * 9,
         )
         .await;
         assert_eq!(
@@ -7186,6 +7328,246 @@ mod tests {
                 unreachable!("noc_item builds an event");
             };
             assert_eq!(owner_sign(&evt.body), want, "{name} {old:?} → {new:?}");
+        }
+    }
+
+    // --- a networkd that starts managing a link while it runs (#1722) ---
+
+    /// From `NetworkManager`, a networkd that answers managing none of its
+    /// links is read again every [`NETWORKD_IDLE_RECHECK`], with nothing
+    /// from the bus to wake the watch: a networkd that runs can start
+    /// managing a link without changing hands (a `.network` file added,
+    /// then `networkctl reload`). A re-read that finds it still idle waits
+    /// another minute, and the first that finds a link it manages takes the
+    /// list (#1722). Until #1722 the watch waited for the bus alone, and the
+    /// list stayed on `NetworkManager` until networkd next restarted.
+    ///
+    /// **Falsification:** wait for the bus alone after an idle reading (no
+    /// timer on `NextRead::Idle`, the watch before #1722) and the watch
+    /// never ends; time it with the fast re-check instead and it ends at
+    /// 20 s.
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_networkd_beside_networkmanager_is_read_again_every_minute() {
+        let started = tokio::time::Instant::now();
+        let (taken, log) = drive_takeover(
+            LinkBackend::NetworkManager,
+            Vec::new(),
+            vec![Ok(idle()), Ok(idle()), Ok(managing())],
+            NETWORKD_IDLE_RECHECK * 10,
+        )
+        .await;
+        assert_eq!(taken, Some(names(&managing())), "{log:?}");
+        assert_eq!(
+            log,
+            [
+                "subscribe",
+                "rule installed",
+                "read",
+                "nm has owner",
+                "read",
+                "read"
+            ]
+        );
+        assert_eq!(started.elapsed(), NETWORKD_IDLE_RECHECK * 2);
+    }
+
+    /// A re-read of an idle networkd that finds a link undecided, or that
+    /// fails, does not switch: only a decided reading in which networkd
+    /// manages a link does (#1722). Each goes on on its own schedule, which
+    /// is the one it has whatever came before: an undecided reading or a
+    /// failed read is read again [`NETWORKD_RECHECK`] later, and an idle
+    /// one a minute later.
+    ///
+    /// - idle at 0 s, undecided at 60 s, managing at 70 s: taken at 70 s;
+    /// - idle at 0 s, a failed read at 60 s, managing at 70 s: taken at 70 s;
+    /// - idle at 0 s, undecided at 60 s, idle at 70 s, managing at 130 s:
+    ///   back on the minute once the link is decided.
+    ///
+    /// **Falsification:** take over from `NetworkManager` on an undecided
+    /// reading and the first and third cases end at 60 s; leave the
+    /// undecided count running across an idle reading and nothing here
+    /// changes, which `an_idle_reading_woken_by_its_own_timer_ends_the_undecided_count`
+    /// pins.
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_networkd_re_read_that_is_undecided_or_fails_does_not_switch() {
+        let failed = || Err(anyhow::anyhow!("ListLinks: call timeout"));
+        for (case, reads, ends_at) in [
+            (
+                "undecided",
+                vec![Ok(idle()), Ok(undecided()), Ok(managing())],
+                70,
+            ),
+            ("failed", vec![Ok(idle()), failed(), Ok(managing())], 70),
+            (
+                "undecided, then idle",
+                vec![Ok(idle()), Ok(undecided()), Ok(idle()), Ok(managing())],
+                130,
+            ),
+        ] {
+            let read = reads.len();
+            let started = tokio::time::Instant::now();
+            let (taken, log) = drive_takeover(
+                LinkBackend::NetworkManager,
+                Vec::new(),
+                reads,
+                NETWORKD_IDLE_RECHECK * 10,
+            )
+            .await;
+            assert_eq!(taken, Some(names(&managing())), "{case}: {log:?}");
+            assert_eq!(
+                started.elapsed(),
+                Duration::from_secs(ends_at),
+                "{case}: {log:?}"
+            );
+            assert_eq!(
+                log.iter().filter(|l| *l == "read").count(),
+                read,
+                "{case}: {log:?}"
+            );
+        }
+    }
+
+    /// The idle re-read runs only while `NetworkManager` is the source and
+    /// networkd answers managing nothing (#1722):
+    ///
+    /// - a networkd a read found not running is waited for on the bus, for
+    ///   as long as that takes: nothing is read for ten minutes, and it is
+    ///   read when it takes its name;
+    /// - a networkd that loses its name while the re-read is pending
+    ///   cancels it: nothing is read at 60 s, and it is read when it takes
+    ///   its name back, at 300 s;
+    /// - a hole reads networkd at once, and the re-read is a minute from
+    ///   that read, not from the one before it, so the hole's read is not
+    ///   followed by a second one at 60 s;
+    /// - `NetworkManager` restarting within its grace period leaves the
+    ///   re-read where it was, at 60 s, where an idle networkd is kept (the
+    ///   `NetworkManager` rule) and a managing one, at 120 s, is taken;
+    /// - from no source an idle reading is taken at once, so there is
+    ///   nothing to read again.
+    ///
+    /// **Falsification:** arm the timer after a reading that found networkd
+    /// not running too and the first case reads at 60 s; leave it armed
+    /// when networkd loses its name and the second reads at 60 s; keep the
+    /// timer of the reading before the hole and the third reads at 60 s.
+    #[tokio::test(start_paused = true)]
+    async fn the_idle_re_read_runs_only_beside_networkmanager_with_networkd_answering() {
+        for (case, items, reads, ends_at, log_want) in [
+            (
+                "networkd not running",
+                vec![sign(600, BACK)],
+                vec![not_running(), Ok(managing())],
+                600,
+                vec!["org.freedesktop.network1 owned"],
+            ),
+            (
+                "networkd lost while idle",
+                vec![sign(30, LOST), sign(300, BACK)],
+                vec![Ok(idle()), Ok(managing())],
+                300,
+                vec![
+                    "org.freedesktop.network1 lost",
+                    "org.freedesktop.network1 owned",
+                ],
+            ),
+            (
+                "a hole while idle",
+                vec![(30, SignalItem::Resubscribed)],
+                vec![Ok(idle()), Ok(idle()), Ok(managing())],
+                90,
+                vec!["marker", "read"],
+            ),
+            (
+                "NetworkManager restarted while idle",
+                vec![sign(30, NM_LOST), sign(32, NM_STARTS)],
+                vec![Ok(idle()), Ok(idle()), Ok(managing())],
+                120,
+                vec![
+                    "org.freedesktop.NetworkManager lost",
+                    "org.freedesktop.NetworkManager owned",
+                    "read",
+                ],
+            ),
+        ] {
+            let started = tokio::time::Instant::now();
+            let (taken, log) = drive_takeover_over(
+                LinkBackend::NetworkManager,
+                at_seconds(items),
+                reads,
+                NETWORKD_IDLE_RECHECK * 20,
+            )
+            .await;
+            assert_eq!(taken, Some(names(&managing())), "{case}: {log:?}");
+            assert_eq!(
+                started.elapsed(),
+                Duration::from_secs(ends_at),
+                "{case}: {log:?}"
+            );
+            let mut want = vec!["subscribe", "rule installed", "read", "nm has owner"];
+            want.extend(log_want);
+            want.push("read");
+            assert_eq!(log, want, "{case}");
+        }
+
+        let (taken, log) = drive_takeover(
+            LinkBackend::None,
+            Vec::new(),
+            vec![Ok(idle())],
+            NETWORKD_IDLE_RECHECK * 20,
+        )
+        .await;
+        assert_eq!(taken, Some(names(&idle())), "from no source: {log:?}");
+        assert_eq!(log, ["subscribe", "rule installed", "read"]);
+    }
+
+    /// While networkd is the source, nothing reads it on the idle re-read's
+    /// timer (#1722): that timer is the takeover watch's, which runs only
+    /// while another source has the list. The stop watch reads networkd
+    /// when it starts and on a sign from the bus, and `listen` polls it for
+    /// the panel, so a minute's re-read there would be a read for nothing
+    /// while `NetworkManager` is absent. With `NetworkManager` running it
+    /// would be the way back to it for a networkd that stops managing, which
+    /// is left open (#1724).
+    /// An idle networkd with no `NetworkManager` running (what the probe
+    /// keeps on such a host) and one that manages a link are each read once
+    /// in ten minutes.
+    ///
+    /// **Falsification:** give the stop watch's `Running` wait the idle
+    /// re-read (a [`NETWORKD_IDLE_RECHECK`] timeout into
+    /// `CheckNetworkd { undecided: 0 }`) and both cases read networkd again
+    /// at 60 s.
+    #[tokio::test(start_paused = true)]
+    async fn a_networkd_that_is_the_source_is_not_read_on_the_idle_timer() {
+        for (case, start, nm, want) in [
+            (
+                "idle, with no NetworkManager",
+                Ok(idle()),
+                vec![nm_not_running()],
+                vec![
+                    "subscribe",
+                    "rule installed",
+                    "first read of networkd @0s",
+                    "read nm @0s",
+                ],
+            ),
+            (
+                "managing a link",
+                Ok(managing()),
+                Vec::new(),
+                vec!["subscribe", "rule installed", "first read of networkd @0s"],
+            ),
+        ] {
+            let (ended, log) = drive_fallback_over(
+                RuleIn::Now,
+                Vec::new(),
+                start,
+                Vec::new(),
+                Some((0..20).map(|_| Ok(idle())).collect()),
+                nm,
+                NETWORKD_IDLE_RECHECK * 10,
+            )
+            .await;
+            assert!(ended.is_none(), "{case}: {log:?}");
+            assert_eq!(log, want, "{case}");
         }
     }
 }

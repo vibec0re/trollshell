@@ -5681,6 +5681,40 @@ color-scheme` → `'prefer-light'`), open the Settings drawer: the "Dark
      Restart any container that was running before, as the previous item's
      restore step 2 says.
 
+- [ ] **(#1722, not yet run live)** A networkd that runs beside
+      NetworkManager, manages nothing, and then starts managing a link
+      without restarting takes the link list within a minute.
+
+  **Precondition:** the previous item's config without its
+  `systemd.network.networks."50-lv1688"` block, so networkd creates the
+  dummy and leaves it `unmanaged`. Its warning about running containers,
+  its `services.resolved.enable = false;` and two `ManageForeign…` settings,
+  and its note that NetworkManager restarts twice all apply unchanged. Apply
+  it with `sudo nixos-rebuild test`; `networkctl list` shows `lv1688`
+  `unmanaged`, as every other link but a container's `ve-` link. With
+  `journalctl --user -fu trollshell`
+  open, `systemctl --user restart trollshell`: the probe logs "networkd
+  manages none of its links; checking NetworkManager", and the panel's links
+  are NetworkManager's.
+  1. Give the dummy a `.network` file and reload networkd, which does not
+     restart it:
+
+     ```sh
+     sudo mkdir -p /run/systemd/network
+     printf '[Match]\nName=lv1688\n\n[Network]\nAddress=10.250.89.1/32\n' |
+       sudo tee /run/systemd/network/50-lv1688.network
+     sudo networkctl reload
+     ```
+
+     `networkctl list` shows `lv1688` `configured`. Within a minute of the
+     reload the journal has "networkd: systemd-networkd is running; sourcing
+     the link list from it from now on", and the panel's links are
+     networkd's, `lv1688` among them. The list never empties on the way.
+
+  **Restore**, in this order: `sudo rm /run/systemd/network/50-lv1688.network`;
+  then the previous item's restore steps 1 to 3 (stop networkd with all
+  four of its sockets, delete the dummy, revert the config).
+
 ## Wi-Fi (NetworkManager)
 
 - [ ] **(#579)** Join a **never-before-seen WPA2 network** from the Wi-Fi

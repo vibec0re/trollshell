@@ -8086,107 +8086,57 @@ mod tests {
     ///   falls into a hole, which asks.
     /// - One back within the grace period the question started (35 s) is a
     ///   restart, as for a loss the watch sees: nothing is read at its end.
-    /// - A rule that lands late (30 s) is a hole too, and asks.
-    /// - On a bus that refuses the rule there is no hole to ask at, so the
-    ///   idle re-read asks (#1724): after the deadline's read at 10 s, the
-    ///   re-read at 70 s finds `NetworkManager` gone, and the list moves at
-    ///   80 s.
+    ///
+    /// The rule landing late, and a bus that refuses it, are
+    /// `without_the_rule_the_takeover_watch_asks_when_it_lands_or_at_the_idle_re_read`.
     ///
     /// **Falsification:** ask only on the idle timer (the watch before the
-    /// review) and the first two cases and the late rule's do not end; ask
-    /// on the idle timer with the rule in too and the third and fourth
-    /// cases' records gain a question at 90 s; drop the idle question, or
-    /// ask it and ignore the answer, and the last case does not end.
+    /// review) and the first two cases do not end; ask on the idle timer
+    /// with the rule in too and the third and fourth cases' records gain a
+    /// question at 90 s.
     #[tokio::test(start_paused = true)]
     async fn a_networkmanager_gone_inside_a_hole_is_asked_about_at_the_hole() {
         let hole = |at| (at, SignalItem::Resubscribed);
-        for (case, rule, answers, items, reading, want, taken_at) in [
+        let asked_at_the_hole = || vec!["marker", "nm has owner", "read", "read"];
+        for (case, answers, items, reading, log_want, taken_at) in [
             (
                 "gone, beside an idle networkd",
-                RuleIn::Now,
                 vec![Ok(true), Ok(false)],
                 vec![hole(30)],
                 idle as fn() -> Vec<NetworkdLink>,
-                vec![
-                    "subscribe",
-                    "rule installed",
-                    "read",
-                    "nm has owner",
-                    "marker",
-                    "nm has owner",
-                    "read",
-                    "read",
-                ],
+                asked_at_the_hole(),
                 Some(40),
             ),
             (
                 "gone, beside a networkd that stays undecided",
-                RuleIn::Now,
                 vec![Ok(true), Ok(false)],
                 vec![hole(35)],
                 undecided,
-                vec![
-                    "subscribe",
-                    "rule installed",
-                    "read",
-                    "nm has owner",
-                    "read",
-                    "read",
-                    "read",
-                    "marker",
-                    "nm has owner",
-                    "read",
-                    "read",
-                ],
+                vec!["read", "read", "read", "marker", "nm has owner", "read", "read"],
                 Some(45),
             ),
             (
                 "there",
-                RuleIn::Now,
                 vec![Ok(true), Ok(true)],
                 vec![hole(30)],
                 idle,
-                vec![
-                    "subscribe",
-                    "rule installed",
-                    "read",
-                    "nm has owner",
-                    "marker",
-                    "nm has owner",
-                    "read",
-                    "read",
-                ],
+                asked_at_the_hole(),
                 None,
             ),
             (
                 "unanswered",
-                RuleIn::Now,
                 vec![Ok(true), Err(timed_out())],
                 vec![hole(30)],
                 idle,
-                vec![
-                    "subscribe",
-                    "rule installed",
-                    "read",
-                    "nm has owner",
-                    "marker",
-                    "nm has owner",
-                    "read",
-                    "read",
-                ],
+                asked_at_the_hole(),
                 None,
             ),
             (
                 "back within the grace period",
-                RuleIn::Now,
                 vec![Ok(true), Ok(false)],
                 vec![hole(30), sign(35, NM_STARTS)],
                 idle,
                 vec![
-                    "subscribe",
-                    "rule installed",
-                    "read",
-                    "nm has owner",
                     "marker",
                     "nm has owner",
                     "read",
@@ -8195,43 +8145,10 @@ mod tests {
                 ],
                 None,
             ),
-            (
-                "the rule lands late",
-                RuleIn::At(30),
-                vec![Ok(true), Ok(false)],
-                Vec::new(),
-                idle,
-                vec![
-                    "subscribe",
-                    "read",
-                    "nm has owner",
-                    "rule installed @30s",
-                    "nm has owner",
-                    "read",
-                    "read",
-                ],
-                Some(40),
-            ),
-            (
-                "a bus that refuses the rule",
-                RuleIn::Never,
-                vec![Ok(true), Ok(false)],
-                Vec::new(),
-                idle,
-                vec![
-                    "subscribe",
-                    "read",
-                    "nm has owner",
-                    "nm has owner",
-                    "read",
-                    "read",
-                ],
-                Some(80),
-            ),
         ] {
             let started = tokio::time::Instant::now();
             let (taken, log) = drive_takeover_ruled(
-                rule,
+                RuleIn::Now,
                 LinkBackend::NetworkManager,
                 answers,
                 at_seconds(items),
@@ -8240,10 +8157,62 @@ mod tests {
                 Duration::from_secs(140),
             )
             .await;
+            let mut want = vec!["subscribe", "rule installed", "read", "nm has owner"];
+            want.extend(log_want);
             assert_eq!(log, want, "{case}");
             assert_eq!(
                 taken.map(|links| (links, started.elapsed())),
                 taken_at.map(|at| (names(&reading()), Duration::from_secs(at))),
+                "{case}: {log:?}"
+            );
+        }
+    }
+
+    /// Without the takeover watch's rule there is no hole, so the watch asks
+    /// about `NetworkManager`'s name where it can (#1724, #1725 review).
+    /// Beside an idle networkd, read first at the rule's deadline (10 s) and
+    /// asked about then, with `NetworkManager` gone after that:
+    ///
+    /// - a rule that lands late (30 s) is a hole too, and asks: taken at
+    ///   40 s, the end of the grace period that answer starts;
+    /// - on a bus that refuses the rule for good, the idle re-read (70 s)
+    ///   asks before it reads: taken at 80 s.
+    ///
+    /// **Falsification:** read the rule landing as networkd changing hands
+    /// (`Woken::Sign`) and the first case does not end; drop the idle
+    /// question, or ask it and ignore the answer, and the second does not.
+    #[tokio::test(start_paused = true)]
+    async fn without_the_rule_the_takeover_watch_asks_when_it_lands_or_at_the_idle_re_read() {
+        for (case, rule, log_want, taken_at) in [
+            (
+                "the rule lands late",
+                RuleIn::At(30),
+                vec!["rule installed @30s", "nm has owner", "read", "read"],
+                40,
+            ),
+            (
+                "a bus that refuses the rule",
+                RuleIn::Never,
+                vec!["nm has owner", "read", "read"],
+                80,
+            ),
+        ] {
+            let started = tokio::time::Instant::now();
+            let (taken, log) = drive_takeover_ruled(
+                rule,
+                LinkBackend::NetworkManager,
+                vec![Ok(true), Ok(false)],
+                futures_util::stream::empty(),
+                (0..10).map(|_| Ok(idle())).collect(),
+                Duration::from_secs(140),
+            )
+            .await;
+            let mut want = vec!["subscribe", "read", "nm has owner"];
+            want.extend(log_want);
+            assert_eq!(log, want, "{case}");
+            assert_eq!(
+                taken.map(|links| (links, started.elapsed())),
+                Some((names(&idle()), Duration::from_secs(taken_at))),
                 "{case}: {log:?}"
             );
         }

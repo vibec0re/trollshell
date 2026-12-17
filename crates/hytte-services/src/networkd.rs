@@ -220,6 +220,29 @@
 //! (a hole there asks only about networkd's name, as before), or on a bus
 //! that refuses the rule is seen when it next takes it. So is one that was
 //! already running when an inconclusive probe kept networkd.
+//!
+//! # A `NetworkManager` that stops while it has the list (issue #1688)
+//!
+//! While `NetworkManager` is the source, the takeover watch also follows
+//! `NetworkManager`'s own name. If it loses it and has not taken it back
+//! `NETWORKD_STOP_GRACE` (10 s) later, networkd is read again, and any
+//! answer takes the list: the takeover rule from no source, since there is
+//! no `NetworkManager` left to keep the list for, and with `NetworkManager`
+//! absent the start-up probe keeps an answering networkd too. So a
+//! `NetworkManager` that took the list from a networkd managing nothing and
+//! then stopped for good gives it back, where until the #1718 review its
+//! last links stayed, marked unanswered, beside a networkd that still
+//! answered. A networkd that is not running then is taken on its next
+//! answer, when it gains an owner.
+//!
+//! A `NetworkManager` back within the grace period is a restart: nothing is
+//! read, and the list does not move to networkd and back. One back after
+//! the grace period puts the rule back to "a link networkd manages" for
+//! every reading after that. Nothing is started: networkd's read is the
+//! same `no_auto_start()` read as every other. `NetworkManager` losing its
+//! name inside a hole in the subscription, or on a bus that refuses the
+//! rule, is not seen: its last links stay, marked unanswered, until
+//! networkd next changes hands and manages a link.
 
 use anyhow::{Context, Result};
 use futures_signals::signal::{Mutable, Signal};
@@ -1239,8 +1262,12 @@ fn recheck_after(undecided: u32) -> Duration {
 ///
 /// The watch reads its subscription with `items()`, markers included: a
 /// `Resubscribed` or `Lagged` is a hole an owner change may have fallen into,
-/// and [`next_networkd_owner`] reads networkd again on one. `n6` in
+/// and [`takeover_reading`] reads networkd again on one. `n6` in
 /// `real_bus` pins that through this function's own subscription (#1688).
+///
+/// From [`LinkBackend::NetworkManager`] it follows `NetworkManager`'s name
+/// too, with [`NETWORKD_STOP_GRACE`] as the grace period (#1718 review): see
+/// the module doc's "A `NetworkManager` that stops while it has the list".
 async fn until_networkd_takes_over(
     from: LinkBackend,
     source: impl Future<Output = ()>,
@@ -1254,6 +1281,7 @@ async fn until_networkd_takes_over(
         },
         read_networkd_links,
         recheck_after,
+        NETWORKD_STOP_GRACE,
     );
     beside(takeover, source, from).await
 }
@@ -1302,9 +1330,9 @@ async fn beside<T>(
 /// it, and a rule that lands later wakes the watch as a marker does
 /// ([`OwnerRule`], #1713 review, LOW-3). After a reading
 /// that does not take over, it waits for the next sign that networkd may
-/// have started ([`next_networkd_owner`]: its name gaining an owner, or a
-/// marker) and reads again. Two kinds of read also read again on a timer,
-/// since no owner change is coming for either:
+/// have started (its name gaining an owner, or a marker, off
+/// [`next_owner_sign`]) and reads again. Two kinds of read also read again
+/// on a timer, since no owner change is coming for either:
 ///
 /// - one that failed for any reason but networkd not running: networkd may
 ///   be there and have failed to answer;
@@ -1326,11 +1354,19 @@ async fn beside<T>(
 /// "undecided", or is not running (both wait for the bus, not a timer), and
 /// on a sign from the bus (an owner change or a marker): a networkd that
 /// has started again is again one whose links may be about to settle.
+///
+/// From [`LinkBackend::NetworkManager`] it also follows `NetworkManager`'s
+/// name (#1718 review, [`NmName`]). Its loss starts a grace period of
+/// `grace`, with no read; `NetworkManager` taking its name back ends it,
+/// again with no read. At its end networkd is read, with the count at 0, and
+/// from then on until `NetworkManager` takes its name again every reading is
+/// judged by the rule from [`LinkBackend::None`]: any answer takes over.
 async fn takeover_reading<H, S, R, F>(
     from: LinkBackend,
     subscribe: impl FnOnce() -> (H, S),
     read: R,
     recheck: impl Fn(u32) -> Duration,
+    grace: Duration,
 ) -> Vec<NetworkdLink>
 where
     H: Handshake,
@@ -1338,6 +1374,8 @@ where
     R: Fn() -> F,
     F: Future<Output = Result<Vec<NetworkdLink>>>,
 {
+    use tokio::time::{Instant, timeout_at};
+
     // The handle has to outlive the loop: its stream ends when the last
     // handle goes.
     let ((owner_rule, mut items), mut reading) = subscribe_then_snapshot(
@@ -1352,11 +1390,13 @@ where
     )
     .await;
     let mut undecided: u32 = 0;
+    let mut nm = NmName::Held;
     loop {
+        let rule = nm.rule(from);
         let next = match reading {
             Ok(links) => {
                 let manages = networkd_manages(&links);
-                if takes_over(from, manages) {
+                if takes_over(rule, manages) {
                     return links;
                 }
                 tracing::debug!(
@@ -1384,42 +1424,142 @@ where
                 NextRead::Failed
             }
         };
-        match next {
-            NextRead::OnTheBus => {
-                // networkd answered something other than "undecided", or is
-                // not running: whatever it answers next starts a new count.
-                undecided = 0;
-                owner_rule.or_landed(next_networkd_owner(&mut items)).await;
-            }
-            NextRead::Undecided => {
-                let woken = tokio::time::timeout(
-                    recheck(undecided),
-                    owner_rule.or_landed(next_networkd_owner(&mut items)),
-                )
-                .await
-                .is_ok();
-                undecided = if woken {
-                    0
-                } else {
-                    undecided.saturating_add(1)
-                };
-            }
-            NextRead::Failed => {
-                // The first interval, whatever came before: a failed read
-                // says nothing about the links, so it neither adds to the
-                // count of undecided readings nor ends it.
-                let woken = tokio::time::timeout(
-                    recheck(0),
-                    owner_rule.or_landed(next_networkd_owner(&mut items)),
-                )
-                .await
-                .is_ok();
-                if woken {
-                    undecided = 0;
+        let timer = match next {
+            NextRead::OnTheBus => None,
+            NextRead::Undecided => Some(Instant::now() + recheck(undecided)),
+            // The first interval, whatever came before.
+            NextRead::Failed => Some(Instant::now() + recheck(0)),
+        };
+        let woken = loop {
+            let due = match (timer, nm.due()) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            let sign = owner_rule.or_landed(next_owner_sign(&mut items));
+            let sign = match due {
+                Some(due) => match timeout_at(due, sign).await {
+                    Ok(sign) => sign,
+                    Err(_) if nm.due().is_some_and(|until| until <= Instant::now()) => {
+                        let was = nm;
+                        nm = NmName::Gone;
+                        say_nm_step(was, nm, grace);
+                        break Woken::NmGone;
+                    }
+                    Err(_) => break Woken::Timer,
+                },
+                None => sign.await,
+            };
+            match sign {
+                // networkd changing hands, a hole, or the rule landing late
+                // (a hole too): read networkd.
+                None | Some(OwnerSign::NetworkdOwned | OwnerSign::Hole) => break Woken::Sign,
+                Some(sign @ (OwnerSign::NmLost | OwnerSign::NmOwned))
+                    if from == LinkBackend::NetworkManager =>
+                {
+                    let was = nm;
+                    nm = nm.on_sign(sign, Instant::now(), grace);
+                    say_nm_step(was, nm, grace);
                 }
+                Some(_) => {}
             }
-        }
+        };
+        undecided = match (next, woken) {
+            // networkd answered something other than "undecided", or is not
+            // running; or the bus or the rule changed: whatever networkd
+            // answers next starts a new count.
+            (NextRead::OnTheBus, _) | (_, Woken::Sign | Woken::NmGone) => 0,
+            (NextRead::Undecided, Woken::Timer) => undecided.saturating_add(1),
+            // A failed read says nothing about the links, so it neither adds
+            // to the count of undecided readings nor ends it.
+            (NextRead::Failed, Woken::Timer) => undecided,
+        };
         reading = read().await;
+    }
+}
+
+/// What ended [`takeover_reading`]'s wait for its next read.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Woken {
+    /// networkd changed hands, or a hole: an owner change may have gone
+    /// missing.
+    Sign,
+    /// The re-check timer of an undecided or failed reading.
+    Timer,
+    /// `NetworkManager` has stayed without its name for the grace period
+    /// ([`NmName::Gone`]).
+    NmGone,
+}
+
+/// What [`takeover_reading`] knows of `NetworkManager`'s bus name, from
+/// [`LinkBackend::NetworkManager`] (#1718 review): whether the source it
+/// keeps the list for is still there.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NmName {
+    /// It has its name, as far as the watch has seen: the probe found it,
+    /// or it answered the read that took the list.
+    Held,
+    /// It lost it, and the grace period runs until `until`: a
+    /// `NetworkManager` being restarted is back before then.
+    Lost { until: tokio::time::Instant },
+    /// It has stayed without it for the grace period.
+    Gone,
+}
+
+impl NmName {
+    /// The rule a reading of networkd is judged by ([`takes_over`]): from
+    /// `NetworkManager`, that of no source once `NetworkManager` is gone,
+    /// since there is nothing left to keep the list for.
+    fn rule(self, from: LinkBackend) -> LinkBackend {
+        if from == LinkBackend::NetworkManager && self == Self::Gone {
+            LinkBackend::None
+        } else {
+            from
+        }
+    }
+
+    /// When the grace period ends, while one runs.
+    fn due(self) -> Option<tokio::time::Instant> {
+        match self {
+            Self::Lost { until } => Some(until),
+            Self::Held | Self::Gone => None,
+        }
+    }
+
+    /// Where `sign`, taken off the subscription at `now`, leaves what the
+    /// watch knows. A second loss does not move the end of a grace period
+    /// that runs; `NetworkManager` taking its name ends it, or undoes
+    /// `Gone`.
+    fn on_sign(self, sign: OwnerSign, now: tokio::time::Instant, grace: Duration) -> Self {
+        match (self, sign) {
+            (Self::Held, OwnerSign::NmLost) => Self::Lost { until: now + grace },
+            (_, OwnerSign::NmOwned) => Self::Held,
+            (state, _) => state,
+        }
+    }
+}
+
+/// Say one step of what [`takeover_reading`] knows of `NetworkManager`'s
+/// name ([`NmName`]) that is worth saying.
+fn say_nm_step(from: NmName, to: NmName, grace: Duration) {
+    match (from, to) {
+        (NmName::Held, NmName::Lost { .. }) => tracing::info!(
+            ?grace,
+            "networkd: NetworkManager has no bus name; reading systemd-networkd in place of it \
+             unless it is back within the grace period"
+        ),
+        (NmName::Lost { .. }, NmName::Held) => tracing::info!(
+            "networkd: NetworkManager is back within the grace period; keeping it as the link \
+             source"
+        ),
+        (NmName::Lost { .. }, NmName::Gone) => tracing::info!(
+            "networkd: NetworkManager has stayed without its bus name for the grace period; \
+             sourcing the link list from systemd-networkd as soon as it answers"
+        ),
+        (NmName::Gone, NmName::Held) => tracing::info!(
+            "networkd: NetworkManager is back; keeping it as the link source until \
+             systemd-networkd manages a link"
+        ),
+        _ => {}
     }
 }
 
@@ -1481,23 +1621,13 @@ fn take_over(
 }
 
 /// The bus's `NameOwnerChanged`, every name, filtered in code by
-/// [`networkd_owner_appeared`]. `bluetooth` and `wifi` watch their daemons
-/// the same way.
+/// [`owner_sign`]. `bluetooth` and `wifi` watch their daemons the same way.
 fn name_owner_changed() -> hytte_bus::SignalSubscription {
     signals(BusKind::System, "org.freedesktop.DBus")
         .at_path("/org/freedesktop/DBus")
         .iface("org.freedesktop.DBus")
         .signal("NameOwnerChanged")
         .start()
-}
-
-/// Whether one `NameOwnerChanged` body says `org.freedesktop.network1` has a
-/// new owner. `false` for any other name, for the name losing its owner, and
-/// for a body that does not parse.
-fn networkd_owner_appeared(body: &zbus::Message) -> bool {
-    body.body()
-        .deserialize::<(String, String, String)>()
-        .is_ok_and(|(name, _old, new)| name == NETWORKD_NAME && !new.is_empty())
 }
 
 /// The `NameOwnerChanged` subscription of the two watches here
@@ -1588,26 +1718,6 @@ impl<H: Handshake> Handshake for OwnerRule<H> {
     }
 }
 
-/// Resolve on the next sign that networkd may have started: its name gaining
-/// an owner, or a marker, since an owner change may hide behind it. A stream
-/// that ends never resolves, so nothing spins on it.
-async fn next_networkd_owner<S>(items: &mut S)
-where
-    S: Stream<Item = SignalItem> + Unpin,
-{
-    while let Some(item) = items.next().await {
-        match item {
-            SignalItem::Event(evt) => {
-                if networkd_owner_appeared(&evt.body) {
-                    return;
-                }
-            }
-            SignalItem::Resubscribed | SignalItem::Lagged { .. } => return,
-        }
-    }
-    std::future::pending::<()>().await;
-}
-
 // ── A networkd that stops mid-session (#1688) ────────────────────────────────
 
 /// How long networkd's name must stay without an owner before
@@ -1648,6 +1758,11 @@ where
 /// trip, to `NetworkManager` and back to networkd once it manages a link
 /// ([`until_networkd_takes_over`]), and that cannot repeat unless networkd
 /// stops again.
+///
+/// The takeover watch gives a `NetworkManager` that has the list the same
+/// grace period before it reads networkd in its place (#1718 review,
+/// [`NmName`]): `systemctl restart NetworkManager` leaves its name unowned
+/// for the same kind of gap.
 const NETWORKD_STOP_GRACE: Duration = Duration::from_secs(10);
 
 /// Run `source`, networkd's own publisher (the seed and the `listen` loop),
@@ -2046,9 +2161,10 @@ impl Fallback {
             (Self::NmAbsent | Self::NmFailed { .. }, OwnerSign::NmOwned) => Self::ReadNm,
             // Nothing that changes the step: `NetworkManager` starting while
             // networkd's grace period runs (it is read at the end of it) or
-            // while it is being read (it is read again), and networkd losing
-            // a name it has lost already.
-            (state, OwnerSign::NetworkdLost | OwnerSign::NmOwned) => state,
+            // while it is being read (it is read again), networkd losing a
+            // name it has lost already, and `NetworkManager` losing its own
+            // (which [`next_sign`] does not hand the stop watch).
+            (state, OwnerSign::NetworkdLost | OwnerSign::NmOwned | OwnerSign::NmLost) => state,
         }
     }
 }
@@ -2110,8 +2226,8 @@ fn say_fallback_step(from: Fallback, to: Fallback, grace: Duration) {
     }
 }
 
-/// One sign [`fallback_reading`] takes off its `NameOwnerChanged`
-/// subscription ([`next_owner_sign`]).
+/// One sign [`fallback_reading`] or [`takeover_reading`] takes off its
+/// `NameOwnerChanged` subscription ([`next_owner_sign`]).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum OwnerSign {
     /// `org.freedesktop.network1` has a new owner.
@@ -2120,14 +2236,16 @@ enum OwnerSign {
     NetworkdLost,
     /// `org.freedesktop.NetworkManager` has a new owner.
     NmOwned,
+    /// `org.freedesktop.NetworkManager` lost its owner: what the takeover
+    /// watch follows while `NetworkManager` has the list (#1718 review).
+    NmLost,
     /// A marker (`Resubscribed`, `Lagged`): an owner change may have gone
     /// missing.
     Hole,
 }
 
-/// What one `NameOwnerChanged` body says to [`fallback_reading`]. `None` for
-/// any other name, for `NetworkManager` losing its owner, and for a body
-/// that does not parse.
+/// What one `NameOwnerChanged` body says to the two watches. `None` for any
+/// other name and for a body that does not parse.
 fn owner_sign(body: &zbus::Message) -> Option<OwnerSign> {
     let (name, _old, new) = body.body().deserialize::<(String, String, String)>().ok()?;
     if name == NETWORKD_NAME {
@@ -2136,8 +2254,12 @@ fn owner_sign(body: &zbus::Message) -> Option<OwnerSign> {
         } else {
             OwnerSign::NetworkdOwned
         })
-    } else if name == crate::wifi_backend::NM_BUS_NAME && !new.is_empty() {
-        Some(OwnerSign::NmOwned)
+    } else if name == crate::wifi_backend::NM_BUS_NAME {
+        Some(if new.is_empty() {
+            OwnerSign::NmLost
+        } else {
+            OwnerSign::NmOwned
+        })
     } else {
         None
     }
@@ -2162,17 +2284,23 @@ where
     std::future::pending().await
 }
 
-/// [`next_owner_sign`], or the owner rule landing late, which is a
-/// [`OwnerSign::Hole`]: an owner change before it reached nobody
-/// ([`OwnerRule::or_landed`], #1713 review, LOW-3).
+/// The stop watch's next sign: [`next_owner_sign`], or the owner rule
+/// landing late, which is a [`OwnerSign::Hole`]: an owner change before it
+/// reached nobody ([`OwnerRule::or_landed`], #1713 review, LOW-3).
+/// `NetworkManager` losing its name is passed over: nothing the stop watch
+/// waits for turns on it.
 async fn next_sign<H, S>(items: &mut S, rule: &OwnerRule<H>) -> OwnerSign
 where
     H: Handshake,
     S: Stream<Item = SignalItem> + Unpin,
 {
-    rule.or_landed(next_owner_sign(items))
-        .await
-        .unwrap_or(OwnerSign::Hole)
+    loop {
+        match rule.or_landed(next_owner_sign(items)).await {
+            Some(OwnerSign::NmLost) => {}
+            Some(sign) => return sign,
+            None => return OwnerSign::Hole,
+        }
+    }
 }
 
 /// Ask the bus whether anyone owns networkd's name. The bus answers this
@@ -3503,6 +3631,7 @@ mod tests {
                     async move { reading }
                 },
                 recheck_after,
+                NETWORKD_STOP_GRACE,
             ),
         )
         .await
@@ -3575,17 +3704,19 @@ mod tests {
     }
 
     /// networkd is read again when its name gains an owner, and on nothing
-    /// else on the stream: not another name changing hands, and not networkd
-    /// losing its owner.
+    /// else on the stream: not another name changing hands, not
+    /// `NetworkManager` taking its name, and not networkd losing its owner.
     ///
-    /// **Falsification:** wake `next_networkd_owner` on any event and the
-    /// second read moves up the record, to right after the unrelated name.
+    /// **Falsification:** read on any event (the wait in `takeover_reading`
+    /// breaking on every sign) and the second read moves up the record, to
+    /// right after the unrelated name.
     #[tokio::test(start_paused = true)]
     async fn networkd_is_read_again_when_it_gains_an_owner() {
         let (taken, log) = drive_takeover(
             LinkBackend::NetworkManager,
             vec![
                 noc_item("org.bluez", "", ":1.3"),
+                noc_item(NM_NAME, "", ":1.20"),
                 noc_item(NETWORKD_NAME, ":1.4", ""),
                 noc_item(NETWORKD_NAME, "", ":1.9"),
             ],
@@ -3601,6 +3732,7 @@ mod tests {
                 "rule installed",
                 "read",
                 "org.bluez owned",
+                "org.freedesktop.NetworkManager owned",
                 "org.freedesktop.network1 lost",
                 "org.freedesktop.network1 owned",
                 "read",
@@ -3611,8 +3743,8 @@ mod tests {
     /// A marker is read as an owner change that may have gone missing: the
     /// watch reads again.
     ///
-    /// **Falsification:** ignore markers in `next_networkd_owner` and the
-    /// watch does not end.
+    /// **Falsification:** read `OwnerSign::Hole` as nothing in
+    /// `takeover_reading`'s wait and the watch does not end.
     #[tokio::test(start_paused = true)]
     async fn a_marker_reads_networkd_again() {
         for marker in [SignalItem::Resubscribed, SignalItem::Lagged { skipped: 3 }] {
@@ -4035,6 +4167,174 @@ mod tests {
         assert!(takes_over(LinkBackend::None, Manages::No));
         assert!(takes_over(LinkBackend::None, Manages::NotYet));
         assert!(!takes_over(LinkBackend::Networkd, Manages::Yes));
+    }
+
+    // --- a NetworkManager that stops while it has the list (#1718 review) ---
+
+    /// `items`, each yielded so many seconds after the start (paused time).
+    fn at_seconds(items: Vec<(u64, SignalItem)>) -> impl Stream<Item = SignalItem> {
+        let started = tokio::time::Instant::now();
+        futures_util::stream::iter(items).then(move |(secs, item)| async move {
+            tokio::time::sleep_until(started + Duration::from_secs(secs)).await;
+            item
+        })
+    }
+
+    const NM_LOST: (&str, &str, &str) = (NM_NAME, ":1.20", "");
+
+    /// From `NetworkManager`, `NetworkManager` losing its name for good
+    /// gives the list to networkd: [`NETWORKD_STOP_GRACE`] after the loss
+    /// networkd is read, and a networkd that manages nothing is taken, by
+    /// the rule from no source. One that is not running then is taken on its
+    /// next answer, once it gains an owner (#1718 review, MED).
+    ///
+    /// **Falsification:** leave `NetworkManager`'s name out of the takeover
+    /// watch (no `NmName` step on `NmLost`) and neither case ends; read
+    /// networkd at the loss (no grace) and the first ends at 30 s; keep the
+    /// `NetworkManager` rule once it is gone and neither ends.
+    #[tokio::test(start_paused = true)]
+    async fn a_networkmanager_that_stops_for_good_gives_the_list_to_networkd() {
+        let started = tokio::time::Instant::now();
+        let (taken, log) = drive_takeover_over(
+            LinkBackend::NetworkManager,
+            at_seconds(vec![sign(30, NM_LOST)]),
+            vec![Ok(idle()), Ok(idle())],
+            NETWORKD_STOP_GRACE * 20,
+        )
+        .await;
+        assert_eq!(taken, Some(names(&idle())), "{log:?}");
+        assert_eq!(
+            log,
+            [
+                "subscribe",
+                "rule installed",
+                "read",
+                "org.freedesktop.NetworkManager lost",
+                "read",
+            ]
+        );
+        assert_eq!(started.elapsed(), Duration::from_secs(40));
+
+        let started = tokio::time::Instant::now();
+        let (taken, log) = drive_takeover_over(
+            LinkBackend::NetworkManager,
+            at_seconds(vec![sign(30, NM_LOST), sign(60, BACK)]),
+            vec![Ok(idle()), not_running(), Ok(idle())],
+            NETWORKD_STOP_GRACE * 20,
+        )
+        .await;
+        assert_eq!(taken, Some(names(&idle())), "{log:?}");
+        assert_eq!(started.elapsed(), Duration::from_secs(60), "{log:?}");
+    }
+
+    /// A `NetworkManager` that takes its name back within the grace period
+    /// was restarted: networkd is not read, and the list stays (#1718
+    /// review, MED). One back after the grace period puts the
+    /// `NetworkManager` rule back: an idle networkd read after that is left
+    /// alone, and only one that manages a link takes over.
+    ///
+    /// **Falsification:** let `NetworkManager` taking its name back not end
+    /// the grace period and the first case reads networkd at 40 s and ends
+    /// there; keep the rule from no source once `NetworkManager` is back and
+    /// the second ends at 60 s.
+    #[tokio::test(start_paused = true)]
+    async fn a_networkmanager_restarted_within_the_grace_period_keeps_the_list() {
+        let (taken, log) = drive_takeover_over(
+            LinkBackend::NetworkManager,
+            at_seconds(vec![sign(30, NM_LOST), sign(32, NM_STARTS)]),
+            vec![Ok(idle())],
+            NETWORKD_STOP_GRACE * 20,
+        )
+        .await;
+        assert_eq!(taken, None, "{log:?}");
+        assert_eq!(
+            log,
+            [
+                "subscribe",
+                "rule installed",
+                "read",
+                "org.freedesktop.NetworkManager lost",
+                "org.freedesktop.NetworkManager owned",
+            ]
+        );
+
+        let started = tokio::time::Instant::now();
+        let (taken, log) = drive_takeover_over(
+            LinkBackend::NetworkManager,
+            at_seconds(vec![
+                sign(30, NM_LOST),
+                sign(45, NM_STARTS),
+                sign(60, BACK),
+                sign(90, BACK),
+            ]),
+            vec![Ok(idle()), not_running(), Ok(idle()), Ok(managing())],
+            NETWORKD_STOP_GRACE * 20,
+        )
+        .await;
+        assert_eq!(taken, Some(names(&managing())), "{log:?}");
+        assert_eq!(started.elapsed(), Duration::from_secs(90), "{log:?}");
+    }
+
+    /// The grace period and an undecided reading's re-check run side by
+    /// side, and whichever ends first ends the wait: the grace period that
+    /// ends between two re-reads is read at its end, with the rule from no
+    /// source, which takes an undecided reading too (#1718 review, MED).
+    ///
+    /// **Falsification:** wait out the re-check alone and the watch reads
+    /// at 20 s instead of 15 s.
+    #[tokio::test(start_paused = true)]
+    async fn the_grace_period_and_a_re_check_run_side_by_side() {
+        let started = tokio::time::Instant::now();
+        let (taken, log) = drive_takeover_over(
+            LinkBackend::NetworkManager,
+            at_seconds(vec![sign(5, NM_LOST)]),
+            vec![Ok(undecided()), Ok(undecided()), Ok(undecided())],
+            NETWORKD_STOP_GRACE * 20,
+        )
+        .await;
+        assert_eq!(taken, Some(names(&undecided())), "{log:?}");
+        assert_eq!(started.elapsed(), Duration::from_secs(15), "{log:?}");
+        assert_eq!(log.iter().filter(|l| *l == "read").count(), 3, "{log:?}");
+    }
+
+    /// What the takeover watch knows of `NetworkManager`'s name, as a table,
+    /// and the rule it judges a reading by (#1718 review, MED).
+    ///
+    /// **Falsification:** each arm of `NmName::on_sign` and `NmName::rule`
+    /// changed fails its row here.
+    #[test]
+    fn what_the_takeover_watch_knows_of_networkmanager() {
+        use OwnerSign::{Hole, NetworkdLost, NetworkdOwned, NmLost, NmOwned};
+        let now = tokio::time::Instant::now();
+        let grace = NETWORKD_STOP_GRACE;
+        let lost = NmName::Lost { until: now + grace };
+        let later = now + Duration::from_secs(3);
+        for (from, sign, to) in [
+            (NmName::Held, NmLost, NmName::Lost { until: later + grace }),
+            (NmName::Held, NmOwned, NmName::Held),
+            (NmName::Held, NetworkdOwned, NmName::Held),
+            (lost, NmLost, lost),
+            (lost, NmOwned, NmName::Held),
+            (lost, NetworkdLost, lost),
+            (lost, Hole, lost),
+            (NmName::Gone, NmOwned, NmName::Held),
+            (NmName::Gone, NmLost, NmName::Gone),
+            (NmName::Gone, NetworkdOwned, NmName::Gone),
+        ] {
+            assert_eq!(from.on_sign(sign, later, grace), to, "{from:?} + {sign:?}");
+        }
+        for (nm, from, rule) in [
+            (
+                NmName::Held,
+                LinkBackend::NetworkManager,
+                LinkBackend::NetworkManager,
+            ),
+            (lost, LinkBackend::NetworkManager, LinkBackend::NetworkManager),
+            (NmName::Gone, LinkBackend::NetworkManager, LinkBackend::None),
+            (NmName::Gone, LinkBackend::None, LinkBackend::None),
+        ] {
+            assert_eq!(nm.rule(from), rule, "{nm:?} from {from:?}");
+        }
     }
 
     /// The start-up probe's verdict once networkd has not claimed the host,
@@ -5381,12 +5681,14 @@ mod tests {
         }
     }
 
-    /// Which `NameOwnerChanged` bodies are signs, and of what: networkd
-    /// gaining or losing its name, `NetworkManager` gaining its own, and
-    /// nothing else.
+    /// Which `NameOwnerChanged` bodies are signs, and of what: networkd or
+    /// `NetworkManager` gaining or losing its name, and nothing else. Since
+    /// the #1718 review `NetworkManager` losing its name is one: the takeover
+    /// watch follows it.
     ///
-    /// **Falsification:** read `NetworkManager` losing its name as a sign
-    /// and its row fails; match the name by prefix and the look-alike does.
+    /// **Falsification:** drop `NetworkManager` losing its name (the rule
+    /// before the review) and its row fails; match the name by prefix and the
+    /// look-alike does.
     #[test]
     fn which_owner_changes_are_signs() {
         for ((name, old, new), want) in [
@@ -5397,7 +5699,7 @@ mod tests {
                 Some(OwnerSign::NetworkdOwned),
             ),
             ((NM_NAME, "", ":1.20"), Some(OwnerSign::NmOwned)),
-            ((NM_NAME, ":1.20", ""), None),
+            ((NM_NAME, ":1.20", ""), Some(OwnerSign::NmLost)),
             (("org.freedesktop.network1.Extra", "", ":1.5"), None),
             (("org.bluez", "", ":1.3"), None),
         ] {

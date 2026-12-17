@@ -219,8 +219,9 @@ range above is a floor, not a ceiling.
      graph rows at all, and at most one
      `upower history: a read failed` warning in the journal.
   9. Two batteries (a ThinkPad's `BAT0` and `BAT1`): one coloured line per
-     battery in each graph, and the value column reads like `57% / 80%`, in
-     the legend's order. Under the graphs a legend reads `● BAT0  ● BAT1`,
+     battery in each graph, and the value column reads like `BAT0 57%` over
+     `BAT1 80%`, in the legend's order and with the legend's names (a graph
+     only one battery has a series for still names it). Under the graphs a legend reads `● BAT0  ● BAT1`,
      each dot the colour of that battery's line, and each battery is that
      colour in **both** graphs (#1667). With one battery there is no legend
      and the line is the accent colour. If one battery has a shorter history

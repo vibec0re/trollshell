@@ -282,9 +282,11 @@ impl Graph {
     }
 
     /// One line per battery that has this series, in the order of the
-    /// batteries' device paths, the legend's order (so `57% / 80%` reads in
-    /// the legend's order too); none hides the graph.
+    /// batteries' device paths, the legend's order (so the value column reads
+    /// in the legend's order too); none hides the graph. With more than one
+    /// battery each line carries the battery's name, as the legend does.
     fn lines(self, history: &BatteryHistory) -> Vec<Line<'_>> {
+        let several = history.batteries.len() > 1;
         let mut lines: Vec<Line<'_>> = history
             .batteries
             .iter()
@@ -303,6 +305,7 @@ impl Graph {
                 };
                 Some(Line {
                     path: &trace.path,
+                    name: several.then(|| battery_name(trace)),
                     samples,
                     now,
                 })
@@ -333,6 +336,10 @@ struct Line<'a> {
     /// The battery's device path: what its colour is looked up by
     /// ([`battery_color`]).
     path: &'a str,
+    /// The battery's name in the value column ([`battery_name`]), with more
+    /// than one battery: the column can list fewer readings than the legend
+    /// has batteries, so each says whose it is. `None` for one battery.
+    name: Option<&'a str>,
     /// The buckets drawn, oldest first; `None` is a gap (#1667).
     samples: &'a [Option<f64>],
     /// The value column's reading: the newest bucket with a value for the
@@ -479,13 +486,19 @@ fn legend(history: &BatteryHistory) -> Vec<(String, [u8; 3])> {
 }
 
 /// The value column and the line under a graph: each battery's reading now
-/// (one per line, `57% / 80%` for two batteries), then the lowest and highest
-/// value shown and how far back the graph reaches, as the Stats page's Disk
+/// (`57%` for one battery; one per line and named, `BAT0 57%` over `BAT1 80%`,
+/// for several), then the lowest and highest value shown and how far back the graph reaches, as the Stats page's Disk
 /// I/O row does over its own window. The range covers the readings in the
 /// value column too, so it never reads below the value beside it. Both empty
 /// with no lines.
 fn history_text(graph: Graph, lines: &[Line<'_>], span: Duration) -> (String, String) {
-    let current: Vec<String> = lines.iter().map(|line| graph.format(line.now)).collect();
+    let current: Vec<String> = lines
+        .iter()
+        .map(|line| match line.name {
+            Some(name) => format!("{name} {}", graph.format(line.now)),
+            None => graph.format(line.now),
+        })
+        .collect();
     let (min, max) = lines
         .iter()
         .flat_map(|line| line.samples.iter().flatten().copied().chain([line.now]))
@@ -501,7 +514,7 @@ fn history_text(graph: Graph, lines: &[Line<'_>], span: Duration) -> (String, St
         graph.format(max),
         reach(span),
     );
-    (current.join(" / "), detail)
+    (current.join("\n"), detail)
 }
 
 /// How far back a graph reaches: `last 24 h`, or less while `UPower` has
@@ -550,6 +563,9 @@ fn graph_row(
     outer.set_hexpand(true);
 
     let (top, spark, value) = build_history_row_holding(graph.name(), upower::HISTORY_BUCKETS);
+    // Several batteries' readings stand one per line ([`history_text`]),
+    // flush right like the one.
+    value.set_justify(gtk::Justification::Right);
     spark.set_domain_max(graph.domain_max());
     let multi = MultiSparkline::new(upower::HISTORY_BUCKETS);
     multi.set_domain_max(graph.domain_max());
@@ -731,11 +747,13 @@ mod history_text_tests {
             vec![
                 Line {
                     path: "/bat0",
+                    name: Some("bat0"),
                     samples: &[Some(50.0), Some(49.0)],
                     now: 49.0
                 },
                 Line {
                     path: "/bat1",
+                    name: Some("bat1"),
                     samples: &[Some(90.0), Some(90.0)],
                     now: 90.0
                 },
@@ -746,11 +764,13 @@ mod history_text_tests {
             vec![
                 Line {
                     path: "/bat0",
+                    name: Some("bat0"),
                     samples: &[Some(8.0), Some(1.5)],
                     now: 8.0
                 },
                 Line {
                     path: "/bat2",
+                    name: Some("bat2"),
                     samples: &[Some(0.0), Some(2.0)],
                     now: 2.0
                 },
@@ -787,6 +807,39 @@ mod history_text_tests {
         assert!(Graph::Discharge.lines(&history).is_empty());
     }
 
+    /// **The value column says whose reading it is (#1720 review, NIT).**
+    /// With more than one battery each reading carries the battery's name, as
+    /// the legend does, so a graph only one battery has a series for still
+    /// says which; one battery's reading stands alone.
+    ///
+    /// **Falsified** by naming the readings only when a graph has more than
+    /// one line (the Discharge column reads a bare `8.5 W` beside a two-entry
+    /// legend).
+    #[test]
+    fn the_value_column_says_whose_reading_it_is() {
+        let named = |path: &str, native: &str, charge: &[f64], rate: &[f64]| BatteryTrace {
+            native_path: Some(native.to_owned()),
+            ..trace(path, charge, rate, None)
+        };
+        let two = BatteryHistory {
+            batteries: vec![
+                named(BAT0, "BAT0", &[57.0, 57.0], &[]),
+                named(BAT1, "cw2015-battery", &[80.0, 80.0], &[8.0, 8.5]),
+            ],
+            span: Duration::from_mins(30),
+        };
+        let text = |graph: Graph, history: &BatteryHistory| {
+            history_text(graph, &graph.lines(history), history.span).0
+        };
+        assert_eq!(text(Graph::Charge, &two), "BAT0 57%\ncw2015-battery 80%");
+        assert_eq!(text(Graph::Discharge, &two), "cw2015-battery 8.5 W");
+        let one = BatteryHistory {
+            batteries: vec![named(BAT1, "cw2015-battery", &[80.0, 80.0], &[8.0, 8.5])],
+            span: Duration::from_mins(30),
+        };
+        assert_eq!(text(Graph::Discharge, &one), "8.5 W");
+    }
+
     /// The lines, and so the value column, read in the batteries' path order,
     /// the legend's, whatever order `UPower` listed them in.
     #[test]
@@ -800,7 +853,7 @@ mod history_text_tests {
         };
         let (current, _) =
             history_text(Graph::Charge, &Graph::Charge.lines(&history), history.span);
-        assert_eq!(current, "57% / 80%");
+        assert_eq!(current, "bat0 57%\nbat1 80%");
     }
 
     /// The reading now per line, then min, max and reach over every line and
@@ -813,6 +866,7 @@ mod history_text_tests {
     fn the_text_names_the_reading_now_and_the_range() {
         let one = Line {
             path: "/bat0",
+            name: None,
             samples: &[Some(80.0), Some(61.4), Some(57.2)],
             now: 57.2,
         };
@@ -825,18 +879,20 @@ mod history_text_tests {
         );
         let first = Line {
             path: "/bat0",
+            name: Some("BAT0"),
             samples: &[Some(8.5), Some(4.0), Some(6.0)],
             now: 6.0,
         };
         let other = Line {
             path: "/bat1",
+            name: Some("BAT1"),
             samples: &[Some(0.0), Some(3.25), Some(11.0)],
             now: 11.0,
         };
         assert_eq!(
             history_text(Graph::Discharge, &[first, other], Duration::from_mins(45)),
             (
-                "6.0 W / 11.0 W".to_owned(),
+                "BAT0 6.0 W\nBAT1 11.0 W".to_owned(),
                 "min 0.0 W \u{00b7} max 11.0 W \u{00b7} last 45 min".to_owned()
             )
         );
@@ -1324,7 +1380,10 @@ mod history_row_tests {
         pump();
         let (mut labels, mut graphs) = (Vec::new(), Vec::new());
         read(row.upcast_ref(), &mut labels, &mut graphs);
-        assert!(labels.contains(&"57% / 80%".to_owned()), "{labels:?}");
+        assert!(
+            labels.contains(&"bat0 57%\nbat1 80%".to_owned()),
+            "{labels:?}"
+        );
         assert_eq!(
             graphs,
             [

@@ -488,7 +488,12 @@ fn scan_pass(
 /// The viewer's zone as the host has it now: jiff's
 /// [`TimeZone::system`](jiff::tz::TimeZone::system), reread rather than
 /// cached. A calendar or tasks pass reads it once, at its start, and hands it
-/// down to every item; so does the due picker, once per save.
+/// down to every item. Its other readers each read it once per answer and
+/// hand that read down the same way: the due picker once per save and once
+/// per seeding (each edit popover open), [`format_due`](crate::tasks::format_due)
+/// once per call, and the sidebar's task rows once per render, on each list
+/// `tasks()` emits and on their day tick (#1719), whose one read every row's
+/// label then shares.
 ///
 /// **Reread.** jiff keeps the system zone it last read for up to 5 minutes.
 /// Until #1696 [`CalendarEvent`] and [`Task`](crate::tasks::Task) were shown
@@ -500,9 +505,11 @@ fn scan_pass(
 /// already-overdue "Today". Both are jiff now and carry the zone they were
 /// read in, but a stale read would still put a host's zone change up to 5
 /// minutes behind, so this drops jiff's cache
-/// (`reset_system_time_zone_cache`) before it reads. The calendar drawer and
-/// the due picker read it too (`widgets::calendar::zoned_now` in
-/// `trollshell`), once per refresh or pick; the drawer's clock refreshes once
+/// (`reset_system_time_zone_cache`) before it reads. The calendar drawer, the
+/// due picker and the task rows' render on a publish read it through
+/// `widgets::calendar::zoned_now` in `trollshell`, once per refresh, pick,
+/// seeding or render; the drawer's clock tick and the task rows' day tick
+/// (`widgets::tasks`) read it at the tick's own instant, each at most once
 /// a minute.
 ///
 /// **Once, handed down.** That cache is process-wide, and so is a reset of it:

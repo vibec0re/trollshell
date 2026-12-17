@@ -3,9 +3,10 @@
 //!
 //! The **first** built-in widget to move out of the shell: a pure list UI over
 //! a fully self-contained fetch loop, with no cross-widget data coupling. It
-//! ports `hytte_services::departures` + `trollshell::widgets::departures` onto
-//! the [`hytte_plugin`] TEA runtime — the model below, a visibility-gated
-//! poller in [`feed`], and a `ListBox` of rows in [`Board::view`].
+//! ported the (since retired, #1709) `hytte_services::departures` and
+//! `trollshell::widgets::departures` onto the [`hytte_plugin`] TEA runtime — the
+//! model below, a visibility-gated poller in [`feed`], and a `ListBox` of rows
+//! in [`Board::view`].
 //!
 //! # The visibility-gated poller — the pattern this plugin exists to prove
 //!
@@ -77,7 +78,8 @@ const ROOT_ID: &str = "departures-root";
 /// beat rather than vanishing the instant the scheduled second ticks past.
 const DEPARTED_GRACE_SECS: i64 = 30;
 /// After this much elapses since the last good fetch, a continuing error drops
-/// `Stale` → `Err`. Native `STALE_DROP_AFTER` (30 min).
+/// `Stale` → `Err`. (Was the retired native service's
+/// `STALE_DROP_AFTER`, 30 min.)
 const STALE_DROP_AFTER_SECS: i64 = 30 * 60;
 /// How old the board's last good fetch may be before the `departures`
 /// datasource refuses to answer from it. The poller refreshes every

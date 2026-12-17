@@ -94,9 +94,9 @@ pub const DEFAULT_CONFIG: &str = r#"# trollshell places — where you frequent, 
 #      then pasting the block below. (SSIDs, not BSSIDs, so it survives router
 #      swaps; lean on neighbouring networks to tell your places apart.)
 #   2. GeoClue2 / beaconDB location, nearest place within `radius_km`.
-#   3. Otherwise "away": weather uses your raw location; departures shows the
-#      nearest station. Before the first fix at startup the FIRST [[place]] is
-#      used as home.
+#   3. Otherwise "away": weather uses your raw location; departures has no
+#      `station` to show (a nearest-station lookup is tracked as #1712).
+#      Before the first fix at startup the FIRST [[place]] is used as home.
 #
 # Station ids: https://v6.bvg.transport.rest/locations?query=Schöneweide
 #
@@ -233,15 +233,15 @@ impl Place {
 }
 
 /// The resolved current place, observed by consumers. In the "away" case this
-/// carries the raw location coordinates with `station: None` (departures then
-/// looks up the nearest station).
+/// carries the raw location coordinates with `station: None` (no departures
+/// are shown for it; a nearest-station lookup is tracked as #1712).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResolvedPlace {
     pub name: String,
     pub lat: f64,
     pub lon: f64,
-    /// Transit station id when this place has one; `None` means "away / look
-    /// up the nearest station for `(lat, lon)`".
+    /// Transit station id when this place has one; `None` means "away / no
+    /// station" (no departures; nearest-station lookup is #1712).
     pub station: Option<String>,
     /// Walking minutes from here to the platform; `0` = no walk budget. The
     /// departures widget renders a leave-by countdown when this is positive.

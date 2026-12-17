@@ -4606,10 +4606,14 @@ mod tests {
     /// (#1722). networkd gains an owner at 120 s, before either, the read it
     /// wakes is undecided, and the managed reading after it is at 130 s.
     ///
-    /// **Falsification:** drop `undecided = 0` from the arm that waits for
-    /// the bus and the undecided reading at 120 s waits a minute, so both
-    /// cases end at 180 s. (The wake at 120 s resets nothing itself: only a
-    /// timed wait the bus cut short does.)
+    /// **Falsification:** the wake at 120 s is a `Sign`, which resets the
+    /// count by itself, whichever reading waited for it, so removing a single
+    /// alternative from the reset arm changes nothing here. Keep the count
+    /// across every `Sign` wake (a `(_, Woken::Sign) => undecided` arm ahead
+    /// of the reset) and the undecided reading at 120 s waits a minute, so
+    /// both cases end at 180 s. What an idle reading woken by its own timer
+    /// does to the count is pinned by
+    /// `an_idle_reading_woken_by_its_own_timer_ends_the_undecided_count`.
     #[tokio::test(start_paused = true)]
     async fn a_reading_that_waits_for_the_bus_ends_the_undecided_count() {
         let undecided = || Ok(vec![unmanaged("lo"), pending("eth0")]);
@@ -4669,6 +4673,41 @@ mod tests {
             );
             assert_eq!(started.elapsed(), Duration::from_secs(130), "{case}");
         }
+    }
+
+    /// An idle reading that its own minute's timer wakes ends the count of
+    /// undecided readings too (#1722): the next undecided reading is read
+    /// [`NETWORKD_RECHECK`] later, not [`NETWORKD_RECHECK_SLOW`]. This is the
+    /// only wake whose reset nothing else covers (a `Sign` or `NmGone` wake
+    /// resets anyway).
+    ///
+    /// networkd is undecided at 0, 10, 20 and 30 s (the count is three, so
+    /// the next wait is slow), idle at 90 s, undecided at 150 s (the idle
+    /// timer), and managing at 160 s: the list is taken at 160 s.
+    ///
+    /// **Falsification:** make `(NextRead::Idle, Woken::Timer)` keep the
+    /// count (`=> undecided`) and the read after 150 s waits a minute, so the
+    /// list is taken at 210 s.
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_reading_woken_by_its_own_timer_ends_the_undecided_count() {
+        let started = tokio::time::Instant::now();
+        let (taken, log) = drive_takeover(
+            LinkBackend::NetworkManager,
+            Vec::new(),
+            vec![
+                Ok(undecided()),
+                Ok(undecided()),
+                Ok(undecided()),
+                Ok(undecided()),
+                Ok(idle()),
+                Ok(undecided()),
+                Ok(managing()),
+            ],
+            NETWORKD_IDLE_RECHECK * 10,
+        )
+        .await;
+        assert_eq!(taken, Some(names(&managing())), "{log:?}");
+        assert_eq!(started.elapsed(), Duration::from_secs(160), "{log:?}");
     }
 
     /// A read that fails for a reason other than networkd not running is

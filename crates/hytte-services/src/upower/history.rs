@@ -2297,8 +2297,9 @@ mod tests {
                 value += item_value;
             }
         }
-        if count > 0 {
-            new.push(((time_s / count) as u32, value / count as f64, state));
+        // "only add if nonzero" (`:182-189`).
+        if let Some(time) = time_s.checked_div(count) {
+            new.push((time as u32, value / count as f64, state));
         }
         new
     }

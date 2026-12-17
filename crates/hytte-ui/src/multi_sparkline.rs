@@ -107,10 +107,14 @@ impl MultiSparkline {
                 .iter()
                 .map(|ring| ring.iter().copied().collect())
                 .collect();
-            let ops = multi_sparkline_ops(&series, width, height, domain_max_for_draw.get());
-            if !ops.is_empty() {
-                paint(cr, &ops, series.len(), &colors_for_draw.borrow());
-            }
+            draw(
+                cr,
+                &series,
+                width,
+                height,
+                domain_max_for_draw.get(),
+                &colors_for_draw.borrow(),
+            );
         });
 
         Self {
@@ -441,6 +445,24 @@ fn stroke_color(index: usize, count: usize, colors: &[gdk::RGBA]) -> (f64, f64, 
     )
 }
 
+/// What the widget's draw function does: draw `series` in a `width` ×
+/// `height` area on `cr`, series `i` in `colors[i]` where that is named. A
+/// display-free test paints it into an image and compares the pixels with
+/// the old draw function's.
+fn draw(
+    cr: &cairo::Context,
+    series: &[Vec<Option<f64>>],
+    width: i32,
+    height: i32,
+    domain_max: Option<f64>,
+    colors: &[gdk::RGBA],
+) {
+    let ops = multi_sparkline_ops(series, width, height, domain_max);
+    if !ops.is_empty() {
+        paint(cr, &ops, series.len(), colors);
+    }
+}
+
 /// Replay `ops` on `cr`, for a graph of `count` series whose named colours
 /// are `colors`.
 #[allow(clippy::many_single_char_names)]
@@ -682,9 +704,12 @@ mod curve_tests {
 /// the no-regression pin.
 #[cfg(test)]
 mod path_tests {
-    use super::{Op, catmull_rom_control_points, multi_sparkline_ops, series_color, stroke_color};
-    use crate::sparkline::path_tests::{domains, gapless_inputs, same, sizes};
-    use gtk::gdk;
+    use super::{
+        Op, STROKE_ALPHA, catmull_rom_control_points, draw, multi_sparkline_ops, series_color,
+        stroke_color,
+    };
+    use crate::sparkline::path_tests::{domains, gapless_inputs, pixel, pixels, same, sizes};
+    use gtk::{cairo, gdk};
 
     /// The widget's drawing before gaps existed, transcribed from
     /// `draw_multi_sparkline` as it stood on `origin/main` (02ba0bf4) with each
@@ -895,6 +920,123 @@ mod path_tests {
         let named = [gdk::RGBA::new(0.25, 0.5, 0.75, 0.1)];
         assert_eq!(stroke_color(0, 2, &named), (0.25, 0.5, 0.75));
         assert_eq!(stroke_color(1, 2, &named), series_color(1, 2));
+    }
+
+    // ── The replay, in pixels ───────────────────────────────────────────────
+
+    /// `draw_multi_sparkline` as it stood on `origin/main` (02ba0bf4),
+    /// verbatim but for the ring type: the cairo calls themselves, which
+    /// [`before_gaps`] only records. The oracle the paint test holds the
+    /// replay to.
+    #[allow(clippy::many_single_char_names)]
+    fn draw_before_gaps(
+        cr: &cairo::Context,
+        width: i32,
+        height: i32,
+        series: &[Vec<f64>],
+        domain_max: Option<f64>,
+    ) {
+        if width <= 0 || height <= 0 || series.is_empty() {
+            return;
+        }
+        cr.set_antialias(cairo::Antialias::Default);
+        let w = f64::from(width);
+        let h = f64::from(height);
+        let count = series.len();
+        let denom = match domain_max {
+            Some(m) if m > 0.0 => m,
+            _ => series
+                .iter()
+                .flat_map(|s| s.iter().copied())
+                .fold(0.0_f64, f64::max)
+                .max(f64::EPSILON),
+        };
+        cr.set_line_width(1.5);
+        for (idx, samples) in series.iter().enumerate() {
+            if samples.is_empty() {
+                continue;
+            }
+            let n = crate::cast::usize_to_f64(samples.len());
+            let step_x = if n <= 1.0 { 0.0 } else { w / (n - 1.0) };
+            let points: Vec<(f64, f64)> = samples
+                .iter()
+                .enumerate()
+                .map(|(i, sample)| {
+                    let x = crate::cast::usize_to_f64(i) * step_x;
+                    let norm = (*sample / denom).clamp(0.0, 1.0);
+                    let y = h - norm * h;
+                    (x, y)
+                })
+                .collect();
+            cr.new_path();
+            cr.move_to(points[0].0, points[0].1);
+            for i in 0..points.len() - 1 {
+                let p0 = points[i.saturating_sub(1)];
+                let p1 = points[i];
+                let p2 = points[i + 1];
+                let p3 = points[(i + 2).min(points.len() - 1)];
+                let (c1, c2) = catmull_rom_control_points(p0, p1, p2, p3, w, h);
+                cr.curve_to(c1.0, c1.1, c2.0, c2.1, p2.0, p2.1);
+            }
+            let (r, g, b) = series_color(idx, count);
+            cr.set_source_rgba(r, g, b, STROKE_ALPHA);
+            let _ = cr.stroke();
+        }
+    }
+
+    /// **The replay paints what the old code painted (#1720 review, LOW-1).**
+    /// [`gapless_series_draws_exactly_as_before_gaps`] pins the cairo calls
+    /// as data; this pins `paint`, which turns them back into calls, by the
+    /// pixels: every gapless graph, painted by the widget's `draw` with no
+    /// colour named and by the old draw function, gives the same bytes.
+    ///
+    /// **Falsified** by a replay that drops the `stroke`, or strokes in any
+    /// colour but the generated hue when none is named.
+    #[test]
+    fn paint_draws_exactly_what_the_old_code_drew() {
+        let inputs = gapless_inputs();
+        let mut graphs: Vec<Vec<Vec<f64>>> = vec![vec![]];
+        graphs.extend(inputs.iter().map(|one| vec![one.clone()]));
+        graphs.push(inputs.clone());
+        graphs.push(vec![vec![0.2, 0.4, 0.6], vec![], vec![0.9, 0.1]]);
+        let mut drawn = 0;
+        for graph in &graphs {
+            for domain in domains() {
+                for (w, h) in sizes() {
+                    let now = pixels(|cr| draw(cr, &some(graph), w, h, domain, &[]));
+                    let then = pixels(|cr| draw_before_gaps(cr, w, h, graph, domain));
+                    assert!(
+                        now == then,
+                        "{graph:?} at {w}×{h}, domain {domain:?}: the pixels differ"
+                    );
+                    drawn += usize::from(now.0.iter().any(|&byte| byte != 0));
+                }
+            }
+        }
+        assert!(drawn > 100, "the comparison painted something: {drawn}");
+    }
+
+    /// A named colour is what the series is painted in: a flat line at half
+    /// height (y = 10.5 of 21, so the 1.5 px stroke covers row 10 whole) in
+    /// pure blue, at the widget's stroke alpha. The generated hue for one
+    /// series is a red.
+    ///
+    /// **Falsified** by a replay that ignores the named colours (the pixel is
+    /// red), or drops the stroke (it is empty).
+    #[test]
+    fn a_named_colour_is_the_colour_painted() {
+        let blue = [gdk::RGBA::new(0.0, 0.0, 1.0, 1.0)];
+        let flat = [vec![Some(0.5), Some(0.5), Some(0.5)]];
+        let painted = pixels(|cr| draw(cr, &flat, 60, 21, Some(1.0), &blue));
+        let [r, g, b, a] = pixel(&painted, 30, 10);
+        assert_eq!((r, g), (0, 0), "no red or green: {:?}", [r, g, b, a]);
+        assert_eq!(b, a, "fully blue: {:?}", [r, g, b, a]);
+        let want = (STROKE_ALPHA * 255.0).round();
+        assert!(
+            (f64::from(a) - want).abs() <= 1.0,
+            "at the stroke alpha: {:?}",
+            [r, g, b, a]
+        );
     }
 }
 

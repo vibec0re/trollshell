@@ -94,10 +94,14 @@ impl Sparkline {
         let domain_max_for_draw = domain_max.clone();
         inner.set_draw_func(move |area, cr, width, height| {
             let samples: Vec<Option<f64>> = samples_for_draw.borrow().iter().copied().collect();
-            let ops = sparkline_ops(&samples, width, height, domain_max_for_draw.get());
-            if !ops.is_empty() {
-                paint(cr, &ops, &area.color());
-            }
+            draw(
+                cr,
+                &samples,
+                width,
+                height,
+                domain_max_for_draw.get(),
+                &area.color(),
+            );
         });
 
         Self {
@@ -344,6 +348,23 @@ pub(crate) fn sparkline_ops(
 
 // ── Drawing ───────────────────────────────────────────────────────────────────
 
+/// What the widget's draw function does: draw `samples` in a `width` ×
+/// `height` area on `cr`, in `color`. A display-free test paints it into an
+/// image and compares the pixels with the old draw function's.
+fn draw(
+    cr: &cairo::Context,
+    samples: &[Option<f64>],
+    width: i32,
+    height: i32,
+    domain_max: Option<f64>,
+    color: &gdk::RGBA,
+) {
+    let ops = sparkline_ops(samples, width, height, domain_max);
+    if !ops.is_empty() {
+        paint(cr, &ops, color);
+    }
+}
+
 /// Replay `ops` on `cr` in `color`, resolved from the widget's theme colour —
 /// driven by `.hytte-sparkline { color: @accent_color; }` in CSS.
 #[allow(clippy::many_single_char_names)]
@@ -381,7 +402,8 @@ fn paint(cr: &cairo::Context, ops: &[Op], color: &gdk::RGBA) {
 /// The splitter and the drawing as data (#1667), without a display.
 #[cfg(test)]
 pub(crate) mod path_tests {
-    use super::{Op, runs, sparkline_ops};
+    use super::{Op, draw, runs, sparkline_ops};
+    use gtk::{cairo, gdk};
 
     /// [`Op`]s compared **bitwise**, so a `NaN` coordinate (which `==` calls
     /// unequal to itself) compares equal to the same `NaN`.
@@ -595,6 +617,133 @@ pub(crate) mod path_tests {
         );
         assert!(sparkline_ops(&[None, None], 40, 10, None).is_empty());
         assert!(sparkline_ops(&[], 40, 10, None).is_empty());
+    }
+
+    // ── The replay, in pixels ───────────────────────────────────────────────
+
+    /// The image surface every paint test draws on: larger than every area
+    /// in [`sizes`], so nothing is clipped.
+    const SURFACE: (i32, i32) = (130, 40);
+
+    /// What `draw` paints on a fresh, transparent [`SURFACE`]: its ARGB32
+    /// bytes (one native-endian, premultiplied `u32` per pixel) and the row
+    /// stride.
+    pub(crate) fn pixels(draw: impl FnOnce(&cairo::Context)) -> (Vec<u8>, usize) {
+        let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, SURFACE.0, SURFACE.1)
+            .expect("an image surface");
+        {
+            let cr = cairo::Context::new(&surface).expect("a cairo context");
+            draw(&cr);
+        }
+        surface.flush();
+        let stride = usize::try_from(surface.stride()).expect("a positive stride");
+        let bytes = surface.data().expect("the surface's bytes").to_vec();
+        (bytes, stride)
+    }
+
+    /// The premultiplied `[r, g, b, a]` of the pixel in column `col` and row
+    /// `row` of [`pixels`]' bytes.
+    pub(crate) fn pixel((bytes, stride): &(Vec<u8>, usize), col: usize, row: usize) -> [u8; 4] {
+        let at = row * stride + col * 4;
+        let argb = u32::from_ne_bytes(bytes[at..at + 4].try_into().expect("four bytes"));
+        let [alpha, red, green, blue] = argb.to_be_bytes();
+        [red, green, blue, alpha]
+    }
+
+    /// `draw_sparkline` as it stood on `origin/main` (02ba0bf4), verbatim but
+    /// for the colour, which it read from the widget: the cairo calls
+    /// themselves, which [`before_gaps`] only records. The oracle the paint
+    /// test holds the replay to.
+    #[allow(clippy::many_single_char_names)]
+    fn draw_before_gaps(
+        cr: &cairo::Context,
+        width: i32,
+        height: i32,
+        samples: &[f64],
+        domain_max: Option<f64>,
+        color: &gdk::RGBA,
+    ) {
+        if width <= 0 || height <= 0 || samples.is_empty() {
+            return;
+        }
+        cr.set_antialias(cairo::Antialias::Default);
+        let w = f64::from(width);
+        let h = f64::from(height);
+        let denom = match domain_max {
+            Some(m) if m > 0.0 => m,
+            _ => samples
+                .iter()
+                .copied()
+                .fold(0.0_f64, f64::max)
+                .max(f64::EPSILON),
+        };
+        let count = crate::cast::usize_to_f64(samples.len());
+        let step_x = if count <= 1.0 { 0.0 } else { w / (count - 1.0) };
+        let r = f64::from(color.red());
+        let g = f64::from(color.green());
+        let b = f64::from(color.blue());
+        let a = f64::from(color.alpha());
+        cr.new_path();
+        for (i, sample) in samples.iter().enumerate() {
+            let x = crate::cast::usize_to_f64(i) * step_x;
+            let norm = (*sample / denom).clamp(0.0, 1.0);
+            let y = h - norm * h;
+            if i == 0 {
+                cr.move_to(x, y);
+            } else {
+                cr.line_to(x, y);
+            }
+        }
+        cr.set_source_rgba(r, g, b, a);
+        cr.set_line_width(1.5);
+        let _ = cr.stroke_preserve();
+        cr.line_to(w, h);
+        cr.line_to(0.0, h);
+        cr.close_path();
+        cr.set_source_rgba(r, g, b, a * 0.15);
+        let _ = cr.fill();
+    }
+
+    /// **The replay paints what the old code painted (#1720 review, LOW-1).**
+    /// [`a_gapless_series_draws_exactly_as_before_gaps`] pins the cairo calls
+    /// as data; this pins `paint`, which turns them back into calls, by the
+    /// pixels: every gapless input, painted by the widget's `draw` and by the
+    /// old draw function, gives the same bytes.
+    ///
+    /// **Falsified** by a replay that drops the stroke (`stroke_preserve`),
+    /// the fill, or the line width.
+    #[test]
+    fn paint_draws_exactly_what_the_old_code_drew() {
+        let color = gdk::RGBA::new(0.2, 0.6, 0.9, 1.0);
+        let mut drawn = 0;
+        for samples in gapless_inputs() {
+            let as_options: Vec<Option<f64>> = samples.iter().copied().map(Some).collect();
+            for domain in domains() {
+                for (w, h) in sizes() {
+                    let now = pixels(|cr| draw(cr, &as_options, w, h, domain, &color));
+                    let then = pixels(|cr| draw_before_gaps(cr, w, h, &samples, domain, &color));
+                    assert!(
+                        now == then,
+                        "{samples:?} at {w}×{h}, domain {domain:?}: the pixels differ"
+                    );
+                    drawn += usize::from(now.0.iter().any(|&byte| byte != 0));
+                }
+            }
+        }
+        assert!(drawn > 100, "the comparison painted something: {drawn}");
+    }
+
+    /// A lone sample between gaps is a dot in the line colour, centred on its
+    /// slot: here pixel (20, 5), whose centre is the dot's.
+    ///
+    /// **Falsified** by a replay that paints the dot in any other colour, or
+    /// not at all.
+    #[test]
+    fn a_dot_paints_in_the_line_colour() {
+        let blue = gdk::RGBA::new(0.0, 0.0, 1.0, 1.0);
+        let painted = pixels(|cr| draw(cr, &[None, Some(0.5), None], 41, 11, Some(1.0), &blue));
+        assert_eq!(pixel(&painted, 20, 5), [0, 0, 255, 255], "r, g, b, a");
+        assert_eq!(pixel(&painted, 30, 5), [0, 0, 0, 0], "nothing beside it");
     }
 }
 

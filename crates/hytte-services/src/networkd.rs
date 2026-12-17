@@ -5836,17 +5836,7 @@ mod tests {
         ));
         let nm = std::cell::RefCell::new(std::collections::VecDeque::from(nm));
         let (verdict_out, verdict) = tokio::sync::watch::channel(Manages::Yes);
-        let send = async {
-            for (secs, manages) in verdicts {
-                let due = started + Duration::from_secs(secs);
-                if tokio::time::Instant::now() < due {
-                    tokio::time::sleep_until(due).await;
-                }
-                log.borrow_mut().push(format!("verdict {manages:?} @{secs}s"));
-                send_verdict(&verdict_out, manages);
-            }
-            std::future::pending::<()>().await;
-        };
+        let send = send_verdicts(verdicts, &verdict_out, &log, started);
         let items = futures_util::stream::iter(items)
             .then(move |(secs, item)| async move {
                 tokio::time::sleep_until(started + Duration::from_secs(secs)).await;
@@ -5917,6 +5907,27 @@ mod tests {
             .ok()
             .map(|(handover, links)| (handover, links, started.elapsed()));
         (ended, log.into_inner())
+    }
+
+    /// Send `verdicts` on `out` as `refresh` sends them ([`send_verdict`]),
+    /// each so many seconds after `started`, recording each in `log`, and
+    /// then wait forever, as `listen` does not return. Two at the same second
+    /// are sent with nothing awaited between them.
+    async fn send_verdicts(
+        verdicts: Vec<(u64, Manages)>,
+        out: &tokio::sync::watch::Sender<Manages>,
+        log: &std::cell::RefCell<Vec<String>>,
+        started: tokio::time::Instant,
+    ) {
+        for (secs, manages) in verdicts {
+            let due = started + Duration::from_secs(secs);
+            if tokio::time::Instant::now() < due {
+                tokio::time::sleep_until(due).await;
+            }
+            log.borrow_mut().push(format!("verdict {manages:?} @{secs}s"));
+            send_verdict(out, manages);
+        }
+        std::future::pending::<()>().await;
     }
 
     const LOST: (&str, &str, &str) = (NETWORKD_NAME, ":1.4", "");

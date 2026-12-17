@@ -22,7 +22,6 @@ system-tests = []
 # Error context for the declarative plugin launcher's fallible paths (#419) —
 # the same error vocabulary hytte-services' systemd helpers already return.
 anyhow.workspace = true
-chrono.workspace = true
 # The binary's own argv (#1116): `--scan-aps` plus a hidden `completions
 # <shell>` subcommand nix's `installShellCompletion` invokes at build time
 # (`nix/package.nix`, against the unwrapped workspace binary). See the `Cli`

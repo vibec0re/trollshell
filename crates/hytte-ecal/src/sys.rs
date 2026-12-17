@@ -512,8 +512,9 @@ unsafe extern "C" {
 
     /// The broken-down wall-clock fields of an [`ICalTime`] (`gint` each).
     /// Read as-is (no zone conversion), so for a floating value they are the
-    /// literal `DTSTART` digits — which we reinterpret in the local zone via
-    /// chrono rather than assuming UTC (#388). Borrow `tt`; allocate nothing.
+    /// literal `DTSTART` digits — which `lib.rs` reads in the viewer's zone (a
+    /// jiff `TimeZone`, by `wall_clock_to_unix`'s rule) rather than assuming
+    /// UTC (#388). Borrow `tt`; allocate nothing.
     pub fn i_cal_time_get_year(tt: *const ICalTime) -> c_int;
     pub fn i_cal_time_get_month(tt: *const ICalTime) -> c_int;
     pub fn i_cal_time_get_day(tt: *const ICalTime) -> c_int;

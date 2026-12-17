@@ -9,7 +9,9 @@
 use serde::{Deserialize, Serialize};
 
 /// Wall-clock state — the wire projection of `hytte_services::clock::now()`.
-/// GTK- and chrono-free: the host fills these from its `DateTime<Local>`.
+/// GTK- and jiff-free: the host fills these from its jiff `ZonedDateTime` in
+/// the system zone, with `iso` spelled byte for byte as it was before the host
+/// moved off chrono (#1695).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClockState {
     /// ISO-8601 / RFC 3339 local timestamp, e.g. `2026-07-11T15:49:00+02:00`.
@@ -70,14 +72,14 @@ pub struct AudioSpectrum {
 /// host's projection is a cheap, push-on-change slice of the calendar service.
 pub const MAX_UPCOMING_EVENTS: usize = 5;
 
-/// One upcoming calendar event, projected GTK-/chrono-free onto the wire (#484):
+/// One upcoming calendar event, projected GTK-/jiff-free onto the wire (#484):
 /// the host fills these from its `hytte_services::calendar` handles (the EDS
 /// backend), capped to the next [`MAX_UPCOMING_EVENTS`] in the coming 24 h and
 /// pushed on change (EDS is signal-driven, not polled) to a plugin that opts into
 /// [`StateKey::CalendarUpcoming`](crate::manifest::StateKey::CalendarUpcoming)
 /// **and** holds [`Capability::Calendar`](crate::manifest::Capability::Calendar).
 /// Times are Unix seconds (the consumer formats them in local time), so the wire
-/// carries no timezone/`chrono` types.
+/// carries no timezone or time-library types.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpcomingEvent {
     /// Event start, Unix seconds.

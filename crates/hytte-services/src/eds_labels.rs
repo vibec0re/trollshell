@@ -12,8 +12,9 @@
 //! one place both now import from.
 //!
 //! The dates are jiff's since #1696; the labels are byte for byte what the
-//! chrono version wrote, which the tests below pin literally and, until
-//! chrono leaves this crate (#1698), against chrono's own `%a %-d %b`.
+//! chrono version wrote, which the tests below pin literally, from 1900 to
+//! 2100 (#1698 replaced a differential against chrono's own `%a %-d %b` with
+//! those rows).
 
 use jiff::civil::{Date, Weekday};
 
@@ -164,35 +165,48 @@ mod tests {
         assert_eq!(month_short(13), "?");
     }
 
-    /// Differential, until chrono leaves this crate (#1698): every day from
-    /// 1900 to 2100, labelled relative to a "today" at least two days away,
-    /// reads exactly what chrono's `%a %-d %b` wrote for it, and the "Today"
-    /// and "Tomorrow" branches fire where chrono's day count said 0 and 1.
+    /// **The labels across two centuries (#1698)**, literally: what chrono's
+    /// `%a %-d %b` wrote for these days (until #1698 a differential held
+    /// every day from 1900 to 2100 to it; the rows are chrono's answers,
+    /// printed by one last run of it). The firsts of 1900's months fall on
+    /// every weekday and name every month; then 1900's 28 February (not a
+    /// leap year), the days either side of the epoch, 2000's leap day and
+    /// 2099's last day. "Tomorrow" across a month, a year and both kinds of
+    /// century end, and "Today" at either end of the range.
     #[test]
-    fn short_date_matches_chronos_strftime_for_every_day_of_two_centuries() {
-        use chrono::Datelike as _;
-        let mut day = date(1900, 1, 1);
-        let mut theirs = chrono::NaiveDate::from_ymd_opt(1900, 1, 1).unwrap();
+    fn short_date_reads_the_chrono_labels_from_1900_to_2100() {
         let far = date(2200, 1, 1);
-        let mut checked = 0;
-        while day < date(2100, 1, 1) {
-            assert_eq!(
-                (i32::from(day.year()), i8::try_from(theirs.month()).unwrap()),
-                (theirs.year(), day.month()),
-                "the two calendars walk in step"
-            );
-            assert_eq!(
-                short_date(day, far),
-                theirs.format("%a %-d %b").to_string(),
-                "{day}"
-            );
-            let yesterday = day.yesterday().unwrap();
-            assert_eq!(short_date(day, yesterday), "Tomorrow", "{day}");
-            assert_eq!(short_date(day, day), "Today", "{day}");
-            day = day.tomorrow().unwrap();
-            theirs = theirs.succ_opt().unwrap();
-            checked += 1;
+        for (day, want) in [
+            (date(1900, 1, 1), "Mon 1 Jan"),
+            (date(1900, 2, 1), "Thu 1 Feb"),
+            (date(1900, 3, 1), "Thu 1 Mar"),
+            (date(1900, 4, 1), "Sun 1 Apr"),
+            (date(1900, 5, 1), "Tue 1 May"),
+            (date(1900, 6, 1), "Fri 1 Jun"),
+            (date(1900, 7, 1), "Sun 1 Jul"),
+            (date(1900, 8, 1), "Wed 1 Aug"),
+            (date(1900, 9, 1), "Sat 1 Sep"),
+            (date(1900, 10, 1), "Mon 1 Oct"),
+            (date(1900, 11, 1), "Thu 1 Nov"),
+            (date(1900, 12, 1), "Sat 1 Dec"),
+            (date(1900, 2, 28), "Wed 28 Feb"),
+            (date(1969, 12, 31), "Wed 31 Dec"),
+            (date(1970, 1, 1), "Thu 1 Jan"),
+            (date(2000, 2, 29), "Tue 29 Feb"),
+            (date(2099, 12, 31), "Thu 31 Dec"),
+        ] {
+            assert_eq!(short_date(day, far), want, "{day}");
         }
-        assert_eq!(checked, 73_049);
+        for (today, day, want) in [
+            (date(1900, 2, 28), date(1900, 3, 1), "Tomorrow"),
+            (date(1969, 12, 31), date(1970, 1, 1), "Tomorrow"),
+            (date(2000, 2, 28), date(2000, 2, 29), "Tomorrow"),
+            (date(2000, 2, 29), date(2000, 3, 1), "Tomorrow"),
+            (date(2099, 12, 31), date(2100, 1, 1), "Tomorrow"),
+            (date(1900, 1, 1), date(1900, 1, 1), "Today"),
+            (date(2099, 12, 31), date(2099, 12, 31), "Today"),
+        ] {
+            assert_eq!(short_date(day, today), want, "{day} against {today}");
+        }
     }
 }

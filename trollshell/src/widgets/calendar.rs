@@ -1444,8 +1444,11 @@ mod tests {
     /// month starting on each weekday puts the same Monday in cell 0. The
     /// literals are what the chrono version answered on `main` (a month that
     /// starts on a Sunday, the case a Sunday-zero or a one-based numbering
-    /// gets wrong, is the first row), and every month from 1600 to 2400 is
-    /// held to chrono's own numbering until chrono leaves this crate (#1698).
+    /// gets wrong, is the first row). Then every month of 1600, whose firsts
+    /// fall on all seven weekdays; March of 1900, 2000 and 2100, after a
+    /// non-leap, a leap and a non-leap February; and December 2399: chrono's
+    /// own answers, printed by one last run of the differential that held
+    /// every month from 1600 to 2400 to it until #1698.
     #[test]
     fn grid_origin_numbers_weekdays_from_monday_as_chrono_did() {
         for ((year, month), want) in [
@@ -1456,20 +1459,27 @@ mod tests {
             ((2027, 8), date(2027, 7, 26)),
             ((1, 1), date(1, 1, 1)),
             ((9999, 12), date(9999, 11, 29)),
+            // 1600, a month at a time: Saturday, Tuesday, Wednesday,
+            // Saturday, Monday, Thursday, Saturday, Tuesday, Friday, Sunday,
+            // Wednesday, Friday.
+            ((1600, 1), date(1599, 12, 27)),
+            ((1600, 2), date(1600, 1, 31)),
+            ((1600, 3), date(1600, 2, 28)),
+            ((1600, 4), date(1600, 3, 27)),
+            ((1600, 5), date(1600, 5, 1)),
+            ((1600, 6), date(1600, 5, 29)),
+            ((1600, 7), date(1600, 6, 26)),
+            ((1600, 8), date(1600, 7, 31)),
+            ((1600, 9), date(1600, 8, 28)),
+            ((1600, 10), date(1600, 9, 25)),
+            ((1600, 11), date(1600, 10, 30)),
+            ((1600, 12), date(1600, 11, 27)),
+            ((1900, 3), date(1900, 2, 26)),
+            ((2000, 3), date(2000, 2, 28)),
+            ((2100, 3), date(2100, 3, 1)),
+            ((2399, 12), date(2399, 11, 29)),
         ] {
             assert_eq!(grid_origin(year, month), want, "{year}-{month}");
-        }
-        for year in 1600..2400 {
-            for month in 1..=12_u32 {
-                let first = chrono::NaiveDate::from_ymd_opt(year, month, 1).unwrap();
-                let back = i64::from(chrono::Datelike::weekday(&first).num_days_from_monday());
-                let theirs = first - chrono::Duration::days(back);
-                assert_eq!(
-                    grid_origin(year, month).to_string(),
-                    theirs.to_string(),
-                    "{year}-{month}"
-                );
-            }
         }
     }
 
@@ -1519,8 +1529,10 @@ mod tests {
     /// **The grid header is byte-identical (#1696).** The literals are what
     /// chrono's `%B %Y` wrote on `main` for these months, the zero-padded,
     /// zero and negative years among them, and a month that is no date
-    /// (empty). Then every month of every year jiff has, held to chrono's own
-    /// `%B %Y` until chrono leaves this crate (#1698).
+    /// (empty). Then every month's full name, and years of each width either
+    /// side of zero down to jiff's first: chrono's own answers, printed by one
+    /// last run of the differential that held every month of every year jiff
+    /// has to it until #1698.
     #[test]
     fn month_label_matches_the_chrono_labels() {
         for ((year, month), want) in [
@@ -1533,26 +1545,40 @@ mod tests {
             ((-1, 2), "February -0001"),
             ((2026, 13), ""),
             ((2026, 0), ""),
+            ((1900, 1), "January 1900"),
+            ((1900, 2), "February 1900"),
+            ((1900, 3), "March 1900"),
+            ((1900, 4), "April 1900"),
+            ((1900, 5), "May 1900"),
+            ((1900, 6), "June 1900"),
+            ((1900, 7), "July 1900"),
+            ((1900, 8), "August 1900"),
+            ((1900, 9), "September 1900"),
+            ((1900, 10), "October 1900"),
+            ((1900, 11), "November 1900"),
+            ((1900, 12), "December 1900"),
+            ((-9999, 1), "January -9999"),
+            ((-999, 3), "March -0999"),
+            ((-10, 7), "July -0010"),
+            ((9, 9), "September 0009"),
+            ((10, 10), "October 0010"),
+            ((99, 11), "November 0099"),
+            ((1000, 8), "August 1000"),
         ] {
             assert_eq!(month_label_text(year, month), want, "{year}-{month}");
-        }
-        for year in -9999..=9999 {
-            for month in 1..=12_u32 {
-                let theirs = chrono::NaiveDate::from_ymd_opt(year, month, 1)
-                    .unwrap()
-                    .format("%B %Y")
-                    .to_string();
-                assert_eq!(month_label_text(year, month), theirs, "{year}-{month}");
-            }
         }
     }
 
     /// **The Upcoming list's day headers are byte-identical (#1696).** The
     /// literals are what chrono's `%a %-d %b` (and the "Today"/"Tomorrow"
     /// arms) wrote on `main` for these days against 2026-07-22, the day
-    /// before, a single-digit day and a year end among them. Then every day
-    /// from 1900 to 2100, against a "today" far from it, is held to chrono's
-    /// own `%a %-d %b` until chrono leaves this crate (#1698).
+    /// before, a single-digit day and a year end among them. Then, against a
+    /// "today" far from them, the firsts of 1900's months (every weekday and
+    /// every month), 1900's 28 February (not a leap year), the days either
+    /// side of the epoch, 2000's leap day and 2099's last day, and "Tomorrow"
+    /// across both kinds of century end: chrono's own answers, printed by one
+    /// last run of the differential that held every day from 1900 to 2100 to
+    /// it until #1698.
     #[test]
     fn day_header_label_matches_the_chrono_labels() {
         let today = date(2026, 7, 22);
@@ -1573,16 +1599,39 @@ mod tests {
             "Tomorrow"
         );
         let far = date(2500, 1, 1);
-        let mut day = date(1900, 1, 1);
-        let mut theirs = chrono::NaiveDate::from_ymd_opt(1900, 1, 1).unwrap();
-        while day < date(2100, 1, 1) {
+        for (day, want) in [
+            (date(1900, 1, 1), "Mon 1 Jan"),
+            (date(1900, 2, 1), "Thu 1 Feb"),
+            (date(1900, 3, 1), "Thu 1 Mar"),
+            (date(1900, 4, 1), "Sun 1 Apr"),
+            (date(1900, 5, 1), "Tue 1 May"),
+            (date(1900, 6, 1), "Fri 1 Jun"),
+            (date(1900, 7, 1), "Sun 1 Jul"),
+            (date(1900, 8, 1), "Wed 1 Aug"),
+            (date(1900, 9, 1), "Sat 1 Sep"),
+            (date(1900, 10, 1), "Mon 1 Oct"),
+            (date(1900, 11, 1), "Thu 1 Nov"),
+            (date(1900, 12, 1), "Sat 1 Dec"),
+            (date(1900, 2, 28), "Wed 28 Feb"),
+            (date(1969, 12, 31), "Wed 31 Dec"),
+            (date(1970, 1, 1), "Thu 1 Jan"),
+            (date(2000, 2, 29), "Tue 29 Feb"),
+            (date(2099, 12, 31), "Thu 31 Dec"),
+        ] {
+            assert_eq!(day_header_label(day, far), want, "{day}");
+        }
+        for (today, day) in [
+            (date(1900, 2, 28), date(1900, 3, 1)),
+            (date(1969, 12, 31), date(1970, 1, 1)),
+            (date(2000, 2, 28), date(2000, 2, 29)),
+            (date(2000, 2, 29), date(2000, 3, 1)),
+            (date(2099, 12, 31), date(2100, 1, 1)),
+        ] {
             assert_eq!(
-                day_header_label(day, far),
-                theirs.format("%a %-d %b").to_string(),
-                "{day}"
+                day_header_label(day, today),
+                "Tomorrow",
+                "{day} against {today}"
             );
-            day = day.tomorrow().unwrap();
-            theirs = theirs.succ_opt().unwrap();
         }
     }
 

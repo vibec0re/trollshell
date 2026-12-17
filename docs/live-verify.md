@@ -271,6 +271,15 @@ range above is a floor, not a ceiling.
       graph must still not break there, and the spacing is worth reporting on
       #1667, since it is the first measurement of how often a real battery's
       rate holds still.
+      Then, still idle on battery, **disconnect a Bluetooth peripheral** (a
+      mouse or headset that UPower lists in `upower -e`) and reconnect it a
+      minute later. UPower re-reads the laptop battery as a line-power change
+      on any device removal and writes a 0 W rate row (#1720 re-review,
+      LOW-1): step 4's `jq` call shows it beside the disconnect's time. If
+      that row ends a silence of more than 15 min, the graph breaks from a
+      quarter hour after the silence began to the disconnect, although the
+      laptop was awake: the documented cost. Record on #1667 whether a break
+      appeared, and how long the silence before the 0 W row was.
 
 ## Plugin host & protocol
 

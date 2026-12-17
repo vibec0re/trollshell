@@ -109,7 +109,7 @@
 //!   discharging rate can hold one value too, from firmware that reports a
 //!   constant rate, or from `UPower`'s own estimate, which reads exactly 0 W
 //!   while the energy reading does not move (`src/up-device-battery.c:174-178`).
-//!   So the read after the silence must be one only a stop can produce
+//!   So the read after the silence must be one a stop writes
 //!   ([`shows_a_break`]):
 //!   - a **daemon-start marker** (`src/up-history.c:709-716`): the machine
 //!     was off, or `UPower` stopped;
@@ -120,6 +120,17 @@
 //!     `:355-358`). That row is recorded in the state the battery woke in:
 //!     discharging on battery, or charging or full if it was plugged in
 //!     while asleep, and either way the battery was not being read.
+//!
+//!   Neither row is a stop's alone, though. `UPower` writes the same
+//!   distrusted 0 W while it reads on, whenever it re-reads every
+//!   power-supply battery as a line-power change (`UP_REFRESH_LINE_POWER`,
+//!   `src/up-daemon.c:482-505`): when the AC adapter goes on or off line
+//!   (`:1002-1005`), and when **any** device is removed
+//!   (`up_daemon_device_removed_cb`, `:1237`), down to a Bluetooth mouse
+//!   disconnecting, whose battery `UPower` drops with the `org.bluez.Battery1`
+//!   interface (`bluez_interface_removed`, `src/linux/up-backend.c:308-325`).
+//!   Such a row reads as a resume when it ends a silence, which is a cost
+//!   (below), not a stop.
 //!
 //!   A low rate is therefore a resume only **after** a silence: a 0 W
 //!   estimate that *starts* a plateau is the row the silence follows, not
@@ -144,9 +155,13 @@
 //! - **Drawn as a break although `UPower` was reading:** a discharging rate
 //!   that held one value for more than [`MAX_HOLD`] before a suspend breaks
 //!   from [`MAX_HOLD`] after its last row rather than from the suspend; and
-//!   such a plateau that ends with an AC plug-in (whose distrusted rate is
-//!   the same 0 W a resume writes) or with a `systemctl restart upower`
-//!   breaks across it.
+//!   such a plateau breaks across itself when what ends it is
+//!   - an AC plug-in, whose distrusted rate is the same 0 W a resume writes;
+//!   - a device removal, down to a Bluetooth mouse disconnecting, which
+//!     writes that 0 W too (above): the one cost here that needs neither a
+//!     charger nor a suspend, so an idle laptop on battery can show a break
+//!     while it was awake;
+//!   - a `systemctl restart upower`.
 //!
 //! The shell does not watch logind's `PrepareForSleep` to tell these apart
 //! (`idle_notify` does, for the relock): it sees only the sleeps that happen
@@ -1708,6 +1723,30 @@ mod tests {
                 "woke in state {woke}"
             );
         }
+    }
+
+    /// **An accepted cost (#1720 re-review, LOW-1): a device removal after a
+    /// plateau breaks it, although `UPower` was reading.** A steady 1.8 W for
+    /// 40 min, then a Bluetooth mouse disconnects: `UPower` re-reads every
+    /// power-supply battery as a line-power change (`src/up-daemon.c:1237`,
+    /// `:482-505`) and writes the distrusted 0 W a resume writes
+    /// (`src/up-device-battery.c:262-265`, `:355-358`), then the real 1.8 W
+    /// again. Nothing in the record tells it from a resume, so the 25 min
+    /// from a quarter hour after the plateau's row to the removal are drawn
+    /// as a gap. This test pins the cost as documented, so a change that
+    /// removes it (or widens it) is seen.
+    #[test]
+    fn a_device_removal_after_a_plateau_breaks_it_an_accepted_cost() {
+        let rate: Vec<HistoryRow> = vec![
+            (0, 1.8, DISCHARGING),
+            (2_400, 0.0, DISCHARGING),
+            (2_430, 1.8, DISCHARGING),
+        ];
+        assert_eq!(unread(&rate, &[]), [(900, 2_400)]);
+        assert_eq!(
+            unread_seconds(&rate, &[], day()),
+            vec![0.0, 900.0, 600.0, 0.0, 0.0, 0.0]
+        );
     }
 
     /// A silence after a rate row in any other state is a plateau, whatever

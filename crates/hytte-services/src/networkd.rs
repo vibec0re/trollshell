@@ -275,11 +275,11 @@
 //!
 //! What sees it is `listen`'s own poll, which reads networkd's links every
 //! 5 s while networkd is the source. Each reading it publishes is judged by
-//! `networkd_manages`, and the stop watch is told on a `tokio::sync::watch`
-//! channel when that verdict leaves `Manages::Yes` and when it comes back
-//! (`send_verdict`, #1726). The verdict leaving `Yes`, to `No` or to
-//! `NotYet` (no link networkd manages, and one it has not decided about),
-//! takes the stop watch from waiting (`Fallback::Running`) to the check a
+//! `networkd_manages`, and that verdict goes to the stop watch on a
+//! `tokio::sync::watch` channel, sent only when it changes (`send_verdict`,
+//! #1726). A change to `No` or to `NotYet` (no link networkd manages, and
+//! one it has not decided about), from `Yes` or from each other, takes the
+//! stop watch from waiting (`Fallback::Running`) to the check a
 //! `NetworkManager` start makes (above), and that check makes every
 //! switching decision: a link networkd manages keeps it the source; none,
 //! and none undecided, reads `NetworkManager`, which takes the list if it
@@ -294,7 +294,7 @@
 //! poll's reads of the same every 5 s.
 //!
 //! Before it checks, the stop watch asks the bus whether `NetworkManager`'s
-//! name has an owner, once per departure and awaited alone (#1657). With
+//! name has an owner, once per such change and awaited alone (#1657). With
 //! no owner there is nothing to hand the list to, so nothing is read: on a
 //! host without `NetworkManager`, where the start-up probe keeps a networkd
 //! that manages nothing, the verdict costs that one question. The bus
@@ -303,20 +303,24 @@
 //! its read of `NetworkManager` finds one that is not running, and networkd
 //! stays the source.
 //!
-//! Each departure from `Yes` moves the watch once. A verdict that goes
-//! between `NotYet` and `No` is the same departure, so the poll does not
-//! send it: a networkd the check kept, on a reading in which it manages a
-//! link, moves nothing more until the poll's verdict has come back to `Yes`
-//! and left it again. That leaves one narrow case: a link the check read as
-//! managed that the poll never saw so, let go again before the next poll,
-//! keeps the list beside a running `NetworkManager` until the next
-//! departure, either daemon restarts, or the subscription has a hole. A
-//! read that failed sends nothing, and a departure the poll has taken back
-//! by the time the watch looks is not seen (the channel holds the latest).
-//! The channel starts at `Manages::Yes`, which claims nothing: the stop
-//! watch's own first read decides start-up, and on a host without
-//! `NetworkManager` whose networkd manages no link the poll's first verdict
-//! is the one question.
+//! Each change moves the watch once, a change between `NotYet` and `No`
+//! included (the orchestrator's decision on #1727): a check that kept
+//! networkd on a managed link the poll never saw, let go again before the
+//! next poll, is followed by another check when that poll goes from
+//! `NotYet` to `No`, and that one hands the list over. The check makes
+//! every switching decision, so a check that finds nothing new costs one
+//! question and one read and moves nothing. What no change reaches is
+//! narrower: such a link between two polls whose verdicts are the same (a
+//! link networkd leaves undecided throughout, beside one it managed only
+//! between them) sends nothing, and keeps the list beside a running
+//! `NetworkManager` until the verdict next changes, either daemon restarts,
+//! or the subscription has a hole. A verdict that holds still wakes
+//! nothing, a read that failed sends nothing, and a verdict the poll has
+//! taken back to `Yes` by the time the watch looks is not seen (the channel
+//! holds the latest). The channel starts at `Manages::Yes`, which claims
+//! nothing: the stop watch's own first read decides start-up, and on a
+//! host without `NetworkManager` whose networkd manages no link the poll's
+//! first verdict is the one question.
 //!
 //! A reading that holds still cannot flap: the takeover watch that runs
 //! after the switch takes the list back only on a decided reading in which
@@ -2216,9 +2220,9 @@ const NETWORKD_STOP_GRACE: Duration = Duration::from_secs(10);
 /// manages nothing" and "A networkd that stops managing its links".
 ///
 /// `verdict` is what `source`'s readings say networkd manages, sent only
-/// when it leaves [`Manages::Yes`] or comes back to it ([`send_verdict`],
-/// #1726). `source` runs [`beside`] the watch, and is dropped before the
-/// caller publishes `NetworkManager`'s reading ([`fall_back`]).
+/// when it changes ([`send_verdict`], #1726). `source` runs [`beside`] the
+/// watch, and is dropped before the caller publishes `NetworkManager`'s
+/// reading ([`fall_back`]).
 async fn until_networkd_stops(
     verdict: tokio::sync::watch::Receiver<Manages>,
     source: impl Future<Output = ()>,
@@ -2272,8 +2276,8 @@ enum Handover {
 ///   `NetworkManager` to take its own, or for a `verdict` from `listen`'s
 ///   poll that networkd no longer manages a link ([`wait_running`]), since
 ///   a networkd that runs can stop managing its links without changing
-///   hands (#1724, #1726). On that verdict, once per departure from
-///   [`Manages::Yes`], undecided or not, it asks the bus whether
+///   hands (#1724, #1726). On each change of that verdict that is not a
+///   return to [`Manages::Yes`], undecided or not, it asks the bus whether
 ///   `NetworkManager`'s name has an owner (`nm_has_owner`) and, unless the
 ///   bus answers that it has none, checks networkd as below;
 /// - `NetworkManager` taking its name while networkd has its own reads
@@ -2514,23 +2518,24 @@ where
     }
 }
 
-/// Resolve once `verdict` has left [`Manages::Yes`] in a change the watch
-/// has not seen (#1726): `listen`'s poll found networkd managing no link,
-/// whether none is undecided ([`Manages::No`]) or one is
+/// Resolve once `verdict` holds a change the watch has not seen to
+/// anything but [`Manages::Yes`] (#1726): `listen`'s poll found networkd
+/// managing no link, whether none is undecided ([`Manages::No`]) or one is
 /// ([`Manages::NotYet`]). The check this leads to is what decides, and it
 /// does not switch on an undecided reading ([`Fallback::after_checking`]).
 ///
-/// Edge, not level: the poll sends a change only when its verdict leaves
-/// `Yes` or comes back to it ([`send_verdict`]), so each departure from
-/// `Yes` is one change and is seen once. A departure a check has since
-/// answered moves nothing more, a verdict going from `NotYet` to `No` or
-/// back included, until the poll has come back to `Yes` and left it again.
-/// One sent while the watch was elsewhere waits for it here, so a departure
-/// between a check's read and its return to [`Fallback::Running`] is not
-/// lost, nor is one that follows a return to `Yes` the watch did not see.
-/// The channel holds only the latest, so a departure the poll has already
-/// taken back is not seen at all. A channel whose sender is gone never
-/// resolves.
+/// Edge, not level: the poll sends its verdict only when it changes
+/// ([`send_verdict`]), and each change is seen once, so a verdict a check
+/// has since answered moves nothing more until the poll's verdict changes
+/// again. A change from `NotYet` to `No`, or back, is one, and checks
+/// again: a check that kept networkd on a managed link the poll then finds
+/// let go is followed by one that hands the list over. One sent while the
+/// watch was elsewhere waits for it here, so a change between a check's
+/// read and its return to [`Fallback::Running`] is not lost, nor is one
+/// that follows a return to `Yes` the watch did not see. A return to `Yes`
+/// passes, and the channel holds only the latest, so a verdict the poll has
+/// already taken back to `Yes` is not seen at all. A channel whose sender
+/// is gone never resolves.
 async fn stops_managing(verdict: &mut tokio::sync::watch::Receiver<Manages>) {
     loop {
         if verdict.changed().await.is_err() {
@@ -3241,9 +3246,9 @@ impl LinkSink for LinkHandles<'_> {
 
 /// networkd's own loop while it is the source: one read at once, then one
 /// every 5 s, each published ([`refresh`]), with what each says networkd
-/// manages sent to the stop watch on `verdict_out` when it leaves
-/// [`Manages::Yes`] or comes back to it (#1726). It returns only if that
-/// first read fails, which [`listen_forever`] retries.
+/// manages sent to the stop watch on `verdict_out` when it changes (#1726).
+/// It returns only if that first read fails, which [`listen_forever`]
+/// retries.
 ///
 /// The poll is the whole mechanism, because networkd announces no change it
 /// could wait for instead. Until #1724 this also subscribed to a Manager
@@ -3288,8 +3293,7 @@ async fn listen(
 /// Poll networkd once and publish the result, including whether networkd
 /// answered at all ([`LinkSource`]), and send what the reading says
 /// networkd manages ([`networkd_manages`]) to the stop watch on
-/// `verdict_out` if that has left [`Manages::Yes`] or come back to it
-/// ([`send_verdict`], #1726).
+/// `verdict_out` if that has changed ([`send_verdict`], #1726).
 ///
 /// A failed read **retracts** the source to [`LinkSource::Unknown`] rather than
 /// leaving the last reading looking authoritative: once nothing is answering, a
@@ -3318,22 +3322,21 @@ async fn refresh(
     Ok(())
 }
 
-/// Send `manages` to the stop watch on `verdict_out` if it leaves
-/// [`Manages::Yes`] or comes back to it (#1726): networkd no longer
-/// managing a link, undecided or not, is what the watch acts on, once per
-/// departure. A verdict that goes between [`Manages::No`] and
-/// [`Manages::NotYet`] is the same departure, so it is not sent, and the
-/// channel keeps the verdict that left `Yes`. So a networkd whose reading
-/// holds still wakes nothing, and each change the watch sees is a departure
-/// from `Yes` or a return to it ([`stops_managing`]). Nothing is awaited:
-/// [`refresh`] publishes and sends with nothing in between.
+/// Send `manages` to the stop watch on `verdict_out` if it differs from the
+/// verdict last sent (#1726), so a networkd whose reading holds still wakes
+/// nothing and every verdict the watch sees is a change
+/// ([`stops_managing`]). A change between [`Manages::No`] and
+/// [`Manages::NotYet`] is sent too, and moves the watch to a check again:
+/// that is what hands the list over when a check has just kept networkd on
+/// a managed link the poll then finds let go, and a second check costs one
+/// question and one read, since the check makes every switching decision.
+/// Nothing is awaited: [`refresh`] publishes and sends with nothing in
+/// between.
 fn send_verdict(verdict_out: &tokio::sync::watch::Sender<Manages>, manages: Manages) {
     verdict_out.send_if_modified(|last| {
-        let crosses = (*last == Manages::Yes) != (manages == Manages::Yes);
-        if crosses {
-            *last = manages;
-        }
-        crosses
+        let changed = *last != manages;
+        *last = manages;
+        changed
     });
 }
 
@@ -7603,30 +7606,30 @@ mod tests {
         }
     }
 
-    /// `refresh` sends its verdict only when it leaves `Yes` or comes back
-    /// to it (#1726): a poll whose reading holds still wakes nothing,
-    /// whatever the reading says; a verdict that goes between `No` and
-    /// `NotYet` is the same departure from `Yes`, so it wakes nothing either
-    /// and the channel keeps the verdict that left; and each departure and
-    /// each return wakes the receiver once.
+    /// `refresh` sends its verdict only when it changes (#1726): a poll whose
+    /// reading holds still wakes nothing, whatever the reading says, and each
+    /// change wakes the receiver once, with the latest verdict, a change
+    /// between `No` and `NotYet` included (the orchestrator's decision on
+    /// #1727).
     ///
     /// **Falsification:** send every verdict (`send_replace` in
     /// `send_verdict`) and the unchanged sends mark the receiver changed;
-    /// send every change (`*last != manages`, the shape before the
-    /// orchestrator's decision on #1727) and the `No`-to-`NotYet` rows do.
+    /// send only when the verdict leaves `Yes` or comes back to it (the rule
+    /// at `1c4c1bdc`) and the `No`-to-`NotYet` and `NotYet`-to-`No` rows do
+    /// not.
     #[test]
-    fn the_poll_sends_its_verdict_only_when_it_leaves_yes_or_comes_back() {
+    fn the_poll_sends_its_verdict_only_when_it_changes() {
         let (verdict_out, mut verdict) = tokio::sync::watch::channel(Manages::Yes);
-        for (manages, changed, held) in [
-            (Manages::Yes, false, Manages::Yes),
-            (Manages::No, true, Manages::No),
-            (Manages::No, false, Manages::No),
-            (Manages::NotYet, false, Manages::No),
-            (Manages::Yes, true, Manages::Yes),
-            (Manages::NotYet, true, Manages::NotYet),
-            (Manages::NotYet, false, Manages::NotYet),
-            (Manages::No, false, Manages::NotYet),
-            (Manages::Yes, true, Manages::Yes),
+        for (manages, changed) in [
+            (Manages::Yes, false),
+            (Manages::No, true),
+            (Manages::No, false),
+            (Manages::NotYet, true),
+            (Manages::NotYet, false),
+            (Manages::Yes, true),
+            (Manages::NotYet, true),
+            (Manages::No, true),
+            (Manages::Yes, true),
         ] {
             send_verdict(&verdict_out, manages);
             assert_eq!(
@@ -7634,26 +7637,26 @@ mod tests {
                 changed,
                 "{manages:?}"
             );
-            assert_eq!(*verdict.borrow_and_update(), held, "{manages:?}");
+            assert_eq!(*verdict.borrow_and_update(), manages);
         }
     }
 
     /// The stop watch's wait for a verdict (`stops_managing`, #1726) ends on
-    /// a departure from `Yes` it has not seen, once, whether to `No` or to
-    /// `NotYet`: a departure it has seen does not end it again, nor does the
-    /// same departure going from one to the other; a `Yes` does not end it;
-    /// a departure sent while nothing waited ends the next wait, even after
-    /// a return to `Yes` nothing saw; a departure that a `Yes` follows before
+    /// a change it has not seen to anything but `Yes`, once: a verdict it has
+    /// seen does not end it again; a change from `No` to `NotYet`, or back,
+    /// does (the orchestrator's decision on #1727); a `Yes` does not; a
+    /// change sent while nothing waited ends the next wait, even after a
+    /// return to `Yes` nothing saw; a change that a `Yes` follows before
     /// anything looks is not seen; and a sender that is gone ends nothing.
     ///
     /// **Falsification:** wait on the current verdict rather than a change
     /// (level, not edge) and the second wait ends at once; end the wait on
-    /// `No` alone and the `NotYet` departure does not; send every change
-    /// (`*last != manages` in `send_verdict`) and the `NotYet` after the
-    /// seen `No` ends it; read a closed channel as a departure and the last
-    /// does.
+    /// `No` alone and the change to `NotYet` does not; send only when the
+    /// verdict leaves `Yes` or comes back to it (the rule at `1c4c1bdc`) and
+    /// the `NotYet` after the seen `No` does not; read a closed channel as a
+    /// change and the last does.
     #[tokio::test(start_paused = true)]
-    async fn the_stop_watch_waits_for_a_departure_from_yes_it_has_not_seen() {
+    async fn the_stop_watch_waits_for_a_verdict_other_than_yes_it_has_not_seen() {
         use futures_util::FutureExt;
 
         let (verdict_out, mut verdict) = tokio::sync::watch::channel(Manages::Yes);
@@ -7663,12 +7666,17 @@ mod tests {
         assert!(stops_managing(&mut verdict).now_or_never().is_some());
         assert!(
             stops_managing(&mut verdict).now_or_never().is_none(),
-            "a departure the watch has seen moved it again"
+            "a verdict the watch has seen moved it again"
         );
         send_verdict(&verdict_out, Manages::NotYet);
         assert!(
-            stops_managing(&mut verdict).now_or_never().is_none(),
-            "the same departure, from No to NotYet, moved the watch again"
+            stops_managing(&mut verdict).now_or_never().is_some(),
+            "a change from No to NotYet did not move the watch"
+        );
+        send_verdict(&verdict_out, Manages::No);
+        assert!(
+            stops_managing(&mut verdict).now_or_never().is_some(),
+            "a change from NotYet to No did not move the watch"
         );
 
         send_verdict(&verdict_out, Manages::Yes);
@@ -7676,19 +7684,14 @@ mod tests {
         send_verdict(&verdict_out, Manages::NotYet);
         assert!(
             stops_managing(&mut verdict).now_or_never().is_some(),
-            "a departure to an undecided verdict did not move the watch"
-        );
-        send_verdict(&verdict_out, Manages::No);
-        assert!(
-            stops_managing(&mut verdict).now_or_never().is_none(),
-            "the same departure, from NotYet to No, moved the watch again"
+            "a change to an undecided verdict did not move the watch"
         );
 
         send_verdict(&verdict_out, Manages::Yes);
         send_verdict(&verdict_out, Manages::No);
         assert!(
             stops_managing(&mut verdict).now_or_never().is_some(),
-            "a departure after a return to Yes nothing saw was lost"
+            "a change after a return to Yes nothing saw was lost"
         );
 
         send_verdict(&verdict_out, Manages::Yes);
@@ -7696,14 +7699,14 @@ mod tests {
         send_verdict(&verdict_out, Manages::Yes);
         assert!(
             stops_managing(&mut verdict).now_or_never().is_none(),
-            "a departure the poll had already taken back moved the watch"
+            "a verdict the poll had already taken back to Yes moved the watch"
         );
 
         send_verdict(&verdict_out, Manages::No);
         drop(verdict_out);
         assert!(
             stops_managing(&mut verdict).now_or_never().is_some(),
-            "a departure sent before the sender went was lost"
+            "a change sent before the sender went was lost"
         );
         assert!(
             tokio::time::timeout(Duration::from_secs(60), stops_managing(&mut verdict))
@@ -8491,35 +8494,40 @@ mod tests {
         }
     }
 
-    /// The stop watch acts once on each departure of the poll's verdict
-    /// from `Yes` (#1726, and the orchestrator's decision on #1727):
+    /// The stop watch acts on each change of the poll's verdict once (#1726),
+    /// a change from `NotYet` to `No` included (the orchestrator's decision
+    /// on #1727, which replaced acting once per departure from `Yes`):
     ///
-    /// - one departure, seen: `NotYet` at 60 s asks and checks, and the
-    ///   check reads a link networkd manages, so networkd is kept. The poll
-    ///   then goes from `NotYet` to `No` (65 s) without coming back to `Yes`:
-    ///   the same departure, so nothing is asked. Back to `Yes` (70 s) moves
-    ///   nothing, and the next departure (`No`, 75 s) asks and checks again,
-    ///   and this time `NetworkManager` takes the list.
+    /// - one departure, two verdicts (was "one departure, seen"): `NotYet` at
+    ///   60 s asks and checks, and the check reads a link networkd manages,
+    ///   so networkd is kept. The poll then goes from `NotYet` to `No` (65 s)
+    ///   without coming back to `Yes`: a change the watch has not seen, so it
+    ///   asks and checks again, and this check, finding none managed, hands
+    ///   the list to `NetworkManager` at 65 s. Under the once-per-departure
+    ///   rule that `No` woke nothing, and the list moved only at the next
+    ///   departure (75 s), after the return to `Yes` (70 s); here the watch
+    ///   has ended before either is sent.
     /// - a departure begun while the watch is in a check: `No` at 60 s, the
     ///   check reads an undecided link, and while it waits to read again the
     ///   poll comes back to `Yes` (63 s) and leaves it again (66 s). The
     ///   check reads a managed link at 70 s and goes back to `Running`,
-    ///   where the second departure is waiting: it asks and checks at once,
-    ///   and `NetworkManager` takes the list at 70 s.
+    ///   where the `No` is waiting, unseen: it asks and checks at once, and
+    ///   `NetworkManager` takes the list at 70 s. That is the time it took
+    ///   under the once-per-departure rule too: both rules send both
+    ///   changes, and the watch sees the latest on its return.
     ///
-    /// **Falsification:** send every change of the verdict (`*last !=
-    /// manages` in `send_verdict`, a departure that fires twice) and the
-    /// first case asks and reads again at 65 s; send every verdict
-    /// (`send_replace`) and it does too; wait on the verdict's level rather
-    /// than a change and it asks and reads at 60 s until the script runs
-    /// out; let the edge ignore `NotYet` and the first case asks nothing at
-    /// 60 s.
+    /// **Falsification:** send only when the verdict leaves `Yes` or comes
+    /// back to it (the rule at `1c4c1bdc`) and the first case asks nothing
+    /// at 65 s and hands over at 75 s; wait on the verdict's level rather
+    /// than a change and the first asks and reads at 60 s until the script
+    /// runs out; let the edge ignore `NotYet` and the first case asks
+    /// nothing at 60 s.
     #[tokio::test(start_paused = true)]
-    async fn the_stop_watch_acts_once_on_each_departure_from_yes() {
+    async fn the_stop_watch_acts_on_each_change_of_the_polls_verdict_once() {
         let ended = |at| Some((Handover::ManagesNothing, vec!["nm0".to_owned()], at));
         for (case, verdicts, networkd, want_ended, want) in [
             (
-                "one departure, seen",
+                "one departure, two verdicts",
                 vec![
                     (60, Manages::NotYet),
                     (65, Manages::No),
@@ -8527,17 +8535,15 @@ mod tests {
                     (75, Manages::No),
                 ],
                 vec![Ok(managing()), Ok(idle())],
-                ended(Duration::from_secs(75)),
+                ended(Duration::from_secs(65)),
                 vec![
                     "verdict NotYet @60s",
                     "nm has owner @60s",
                     "read networkd @60s",
                     "verdict No @65s",
-                    "verdict Yes @70s",
-                    "verdict No @75s",
-                    "nm has owner @75s",
-                    "read networkd @75s",
-                    "read nm @75s",
+                    "nm has owner @65s",
+                    "read networkd @65s",
+                    "read nm @65s",
                 ],
             ),
             (
@@ -8571,11 +8577,83 @@ mod tests {
         }
     }
 
+    /// A check that keeps networkd on a link the poll never saw managed is
+    /// followed by another when the poll goes on from `NotYet` to `No`, and
+    /// that one hands the list over (the orchestrator's decision on #1727).
+    /// The poll's verdict leaves `Yes` for `NotYet` (60 s), the check reads
+    /// the link managed and goes back to `Running`, and networkd lets it go
+    /// again before the next poll, which finds none managed and none
+    /// undecided: `No` (65 s) without passing `Yes`.
+    ///
+    /// - the change after the check: `No` at 65 s asks and checks, and
+    ///   `NetworkManager` takes the list at 65 s;
+    /// - the change during the check: the check's first read finds the link
+    ///   still undecided, `No` comes at 65 s while it waits to read again,
+    ///   and the read at 70 s finds the link managed, so the check goes back
+    ///   to `Running`, where the `No` is waiting: it asks and checks, and
+    ///   `NetworkManager` takes the list at 70 s.
+    ///
+    /// Under the once-per-departure rule (`1c4c1bdc`) neither `No` was sent,
+    /// so nothing more was asked or read, and the list stayed on a networkd
+    /// that manages nothing, beside a running `NetworkManager`, for the ten
+    /// minutes the harness runs (until the verdict next left `Yes`, either
+    /// daemon restarted, or the subscription had a hole).
+    ///
+    /// **Falsification:** send only when the verdict leaves `Yes` or comes
+    /// back to it (the rule at `1c4c1bdc`) and neither case ends; let the
+    /// edge ignore `NotYet` and neither asks anything at all.
+    #[tokio::test(start_paused = true)]
+    async fn a_no_after_a_check_that_kept_networkd_on_an_undecided_verdict_hands_over() {
+        let ended = |at| Some((Handover::ManagesNothing, vec!["nm0".to_owned()], at));
+        for (case, networkd, want_ended, want) in [
+            (
+                "the change after the check",
+                vec![Ok(managing()), Ok(idle())],
+                ended(Duration::from_secs(65)),
+                vec![
+                    "verdict NotYet @60s",
+                    "nm has owner @60s",
+                    "read networkd @60s",
+                    "verdict No @65s",
+                    "nm has owner @65s",
+                    "read networkd @65s",
+                    "read nm @65s",
+                ],
+            ),
+            (
+                "the change during the check",
+                vec![Ok(undecided()), Ok(managing()), Ok(idle())],
+                ended(Duration::from_secs(70)),
+                vec![
+                    "verdict NotYet @60s",
+                    "nm has owner @60s",
+                    "read networkd @60s",
+                    "verdict No @65s",
+                    "read networkd @70s",
+                    "nm has owner @70s",
+                    "read networkd @70s",
+                    "read nm @70s",
+                ],
+            ),
+        ] {
+            let (ended, log) = drive_verdicts(
+                Vec::new(),
+                vec![(60, Manages::NotYet), (65, Manages::No)],
+                vec![Ok(true), Ok(true)],
+                networkd,
+                vec![nm_links()],
+            )
+            .await;
+            assert_eq!(ended, want_ended, "{case}: {log:?}");
+            assert_eq!(log, want, "{case}");
+        }
+    }
+
     /// A link briefly undecided (`Yes`, then `NotYet`, then `Yes` again: a
     /// link `pending` for a moment, or a `Describe` that failed once) does
-    /// not switch (orchestrator's decision on #1727). The departure from
-    /// `Yes` moves the watch to the check, once, and the check does not
-    /// switch on an undecided reading:
+    /// not switch (orchestrator's decision on #1727). The change to `NotYet`
+    /// moves the watch to the check, once, the return to `Yes` moves
+    /// nothing, and the check does not switch on an undecided reading:
     ///
     /// - managed again by the check: networkd is kept at once, and the
     ///   poll's return to `Yes` (65 s) moves nothing;

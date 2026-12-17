@@ -23,7 +23,13 @@
 //! and a networkd that stops between the start-up probe and the seed is
 //! replaced by `NetworkManager` rather than seeded for the rest of the
 //! session (N13), also on a broker that refuses every match rule, so the
-//! watch's own is never installed (N14).
+//! watch's own is never installed (N14). Since #1688's last residual, a
+//! `NetworkManager` that starts beside a networkd the probe kept although
+//! it manages nothing takes the link list, which goes back to networkd only
+//! once networkd manages a link (N15); one that starts beside a networkd
+//! that manages a link changes nothing (N16); and one that starts while
+//! networkd has a link it has not decided about waits for a decided reading
+//! (N17).
 //!
 //! Each test re-execs this test binary with `DBUS_SYSTEM_BUS_ADDRESS` set to
 //! a fresh broker, for the reason and in the shape `bluetooth::devices`'
@@ -2058,5 +2064,308 @@ async fn n14_on_a_bus_that_refuses_the_owner_rule_a_networkd_that_stops_falls_ba
     );
     assert_eq!(activations(), 0, "networkd was started on the way");
     service.task.abort();
+    println!("{CHILD_OK} {}", test_name(TEST));
+}
+
+// ── #1688: a NetworkManager that starts beside a networkd that manages nothing
+
+/// Whether a recorded link list is `NetworkManager`'s (`nm0`) and whether it
+/// is the scripted networkd's when it lists [`UNMANAGED_LINKS`] or one of
+/// its variants (`lo`, `enp0s1`, `wlan0`).
+fn whose_unmanaged(links: &[String]) -> (bool, bool) {
+    (
+        links.iter().any(|l| l == "nm0"),
+        links
+            .iter()
+            .any(|l| l == "lo" || l == "enp0s1" || l == "wlan0"),
+    )
+}
+
+/// What every switch here must hold to, over everything `published`
+/// recorded: no list is empty or mixes the two sources' links, and `nm0` is
+/// never labelled `Networkd`.
+fn assert_never_empty_mixed_or_mislabelled(published: &[(Vec<String>, LinkSource)]) {
+    for (links, source) in published {
+        let (nm_links, networkd_links) = whose_unmanaged(links);
+        assert!(
+            !links.is_empty(),
+            "an empty list was published: {published:?}"
+        );
+        assert!(
+            !(nm_links && networkd_links),
+            "a list mixing both sources was published: {published:?}"
+        );
+        assert!(
+            !(nm_links && *source == LinkSource::Networkd),
+            "NetworkManager's list was published labelled Networkd: {published:?}"
+        );
+    }
+}
+
+/// The shell starts with no `NetworkManager` and a networkd that answers but
+/// manages none of its links ([`UNMANAGED_LINKS`]), so the probe keeps
+/// networkd (#1690: with no `NetworkManager`, an answering networkd is all
+/// there is). Then a `NetworkManager` starts. networkd still runs, so the
+/// grace period has nothing to do with it: the watch reads networkd, finds
+/// it managing nothing, reads `NetworkManager`, and the link list moves to
+/// it, `nm0` from `NetworkManager`, well inside what a stop would take.
+/// Until this, the list stayed networkd's for the rest of the session.
+///
+/// It does not come back by itself: the takeover watch that runs from then
+/// on reads networkd at once, finds it still managing nothing, and leaves
+/// the list on `NetworkManager`. networkd restarted with a link it manages
+/// ([`ONE_MANAGED`]) takes it over again by the takeover rule (#1680).
+///
+/// Everything published from just before `NetworkManager` started is
+/// recorded: no list is empty or mixed, `nm0` is never labelled `Networkd`,
+/// and up to the switch networkd's links are never labelled
+/// `NetworkManager`. (The switch back to networkd writes its list before its
+/// label, as n8 says.) Nothing starts networkd.
+///
+/// **Falsification:** ignore `NetworkManager` taking its name while
+/// networkd runs (`(Running, NmOwned) → Running`, the rule before this) and
+/// the list stays networkd's; take the list back on any answer from the
+/// takeover watch and it returns to networkd at once; publish
+/// `LinkSource::NetworkManager` before `NetworkManager`'s list and
+/// networkd's links are recorded labelled `NetworkManager`.
+#[tokio::test(flavor = "multi_thread")]
+async fn n15_a_networkmanager_that_starts_beside_an_idle_networkd_takes_the_list() {
+    const TEST: &str = "n15_a_networkmanager_that_starts_beside_an_idle_networkd_takes_the_list";
+    let Some(address) = in_child(TEST) else {
+        return run_in_child(TEST).await;
+    };
+    let seen = monitor(&address).await;
+    let networkd = scripted_networkd(&address, UNMANAGED_LINKS, None).await;
+    let service = spawn_service();
+    wait_published(&service, LinkSource::Networkd, &["lo", "enp0s1", "wlan0"]).await;
+    wait_seen(&seen, NETWORKD_HAS_OWNER, 1).await;
+    let published = record(&service);
+
+    // NetworkManager starts: the list moves to it.
+    let before = count(&seen, LIST_LINKS);
+    let started = tokio::time::Instant::now();
+    let (_nm, nm_calls) = fake_networkmanager(&address).await;
+    wait_published(&service, LinkSource::NetworkManager, &["nm0"]).await;
+    assert!(
+        started.elapsed() < NETWORKD_STOP_GRACE,
+        "the list moved {:?} after NetworkManager started, as late as a stop would",
+        started.elapsed()
+    );
+    assert!(
+        !nm_calls.lock().expect("calls").is_empty(),
+        "the scripted NetworkManager was never read"
+    );
+    let to_networkmanager = published.lock().expect("published").clone();
+    for (links, source) in &to_networkmanager {
+        let (_, networkd_links) = whose_unmanaged(links);
+        assert!(
+            !(networkd_links && *source == LinkSource::NetworkManager),
+            "networkd's list was published labelled NetworkManager: {to_networkmanager:?}"
+        );
+    }
+
+    // It stays there: the takeover watch's first read finds networkd still
+    // managing nothing. Longer than `listen`'s 5 s poll, which went with the
+    // switch.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!(
+        (link_names(&service.links), service.source.get()),
+        (vec!["nm0".to_owned()], LinkSource::NetworkManager),
+        "the list went back to a networkd that manages nothing"
+    );
+    let after = count(&seen, LIST_LINKS);
+    assert!(
+        after >= before + 2,
+        "networkd was not read by the check and by the takeover watch ({before} → {after}): {:?}",
+        seen.lock().expect("seen")
+    );
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!(
+        count(&seen, LIST_LINKS),
+        after,
+        "networkd was read again with nothing to say it changed: `listen` outlived the switch"
+    );
+
+    // networkd restarts managing `enp0s1`: it takes the list over again.
+    networkd
+        .conn
+        .release_name(NETWORKD_NAME)
+        .await
+        .expect("release org.freedesktop.network1");
+    *networkd.links.lock().expect("links") = ONE_MANAGED.to_vec();
+    networkd
+        .conn
+        .request_name(NETWORKD_NAME)
+        .await
+        .expect("own org.freedesktop.network1 again");
+    wait_published(&service, LinkSource::Networkd, &["lo", "enp0s1", "wlan0"]).await;
+
+    let published = published.lock().expect("published").clone();
+    assert_never_empty_mixed_or_mislabelled(&published);
+    assert!(
+        published
+            .iter()
+            .any(|(links, source)| links == &["nm0"] && *source == LinkSource::NetworkManager),
+        "the recorder never saw the NetworkManager reading: {published:?}"
+    );
+    assert_eq!(activations(), 0, "networkd was started on the way");
+
+    service.task.abort();
+    networkd
+        .conn
+        .release_name(NETWORKD_NAME)
+        .await
+        .expect("release org.freedesktop.network1");
+    let plain = plain_list_links().await;
+    assert_eq!(
+        activations(),
+        1,
+        "the control: a plain ListLinks starts networkd ({:?})",
+        plain.err()
+    );
+    println!("{CHILD_OK} {}", test_name(TEST));
+}
+
+/// The shell starts with no `NetworkManager` and a networkd that manages its
+/// links ([`TWO_LINKS`]). A `NetworkManager` that starts then changes
+/// nothing: networkd manages a link, which is the one case the probe prefers
+/// networkd in whether `NetworkManager` runs or not, so `NetworkManager` is
+/// not even read and the list stays networkd's, labelled `Networkd`.
+///
+/// **Falsification:** hand the list over on `NetworkManager` starting
+/// whatever networkd manages (`Manages::Yes` read as `No` in
+/// `Fallback::after_checking`) and `nm0` is published.
+#[tokio::test(flavor = "multi_thread")]
+async fn n16_a_networkmanager_that_starts_beside_a_managing_networkd_changes_nothing() {
+    const TEST: &str =
+        "n16_a_networkmanager_that_starts_beside_a_managing_networkd_changes_nothing";
+    let Some(address) = in_child(TEST) else {
+        return run_in_child(TEST).await;
+    };
+    let seen = monitor(&address).await;
+    let networkd = scripted_networkd(&address, TWO_LINKS, None).await;
+    let service = spawn_service();
+    wait_published(&service, LinkSource::Networkd, &["eth0", "wlan0"]).await;
+    wait_seen(&seen, NETWORKD_HAS_OWNER, 1).await;
+    let published = record(&service);
+
+    let (_nm, nm_calls) = fake_networkmanager(&address).await;
+    // Longer than `listen`'s 5 s poll: the panel is live throughout.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!(
+        (link_names(&service.links), service.source.get()),
+        (
+            vec!["eth0".to_owned(), "wlan0".to_owned()],
+            LinkSource::Networkd
+        ),
+        "a networkd that manages its links lost the list to a NetworkManager that started"
+    );
+    assert_eq!(
+        count(&seen, NM_GET_DEVICES),
+        0,
+        "NetworkManager was read beside a networkd that manages a link"
+    );
+    assert!(
+        nm_calls.lock().expect("calls").is_empty(),
+        "the scripted NetworkManager was asked something"
+    );
+    let published = published.lock().expect("published").clone();
+    assert!(
+        published
+            .iter()
+            .all(|(links, source)| links == &["eth0", "wlan0"] && *source == LinkSource::Networkd),
+        "the panel left networkd's links: {published:?}"
+    );
+    assert_eq!(activations(), 0, "networkd was started on the way");
+
+    service.task.abort();
+    networkd
+        .conn
+        .release_name(NETWORKD_NAME)
+        .await
+        .expect("release org.freedesktop.network1");
+    let plain = plain_list_links().await;
+    assert_eq!(
+        activations(),
+        1,
+        "the control: a plain ListLinks starts networkd ({:?})",
+        plain.err()
+    );
+    println!("{CHILD_OK} {}", test_name(TEST));
+}
+
+/// The shell starts with no `NetworkManager` and a networkd that manages
+/// nothing yet and has a link it has not decided about ([`ONE_PENDING`],
+/// what a networkd that has just started lists). A `NetworkManager` starts:
+/// that reading is undecided, so the list stays networkd's and
+/// `NetworkManager` is not read. udev then answers and networkd leaves the
+/// link alone ([`UNMANAGED_LINKS`]); the watch's re-read, 10 s after its
+/// first, finds networkd managing nothing, and the list moves to
+/// `NetworkManager`.
+///
+/// **Falsification:** read an undecided reading as nothing managed and the
+/// list moves at once; as a link managed (no re-read) and it never moves.
+#[tokio::test(flavor = "multi_thread")]
+async fn n17_an_undecided_networkd_keeps_the_list_until_a_decided_reading() {
+    const TEST: &str = "n17_an_undecided_networkd_keeps_the_list_until_a_decided_reading";
+    let Some(address) = in_child(TEST) else {
+        return run_in_child(TEST).await;
+    };
+    let seen = monitor(&address).await;
+    let networkd = scripted_networkd(&address, ONE_PENDING, None).await;
+    let service = spawn_service();
+    wait_published(&service, LinkSource::Networkd, &["lo", "enp0s1", "wlan0"]).await;
+    wait_seen(&seen, NETWORKD_HAS_OWNER, 1).await;
+    let published = record(&service);
+
+    let started = tokio::time::Instant::now();
+    let (_nm, _) = fake_networkmanager(&address).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        (link_names(&service.links), service.source.get()),
+        (
+            vec!["lo".to_owned(), "enp0s1".to_owned(), "wlan0".to_owned()],
+            LinkSource::Networkd
+        ),
+        "the list left a networkd that has not decided about a link yet"
+    );
+    assert_eq!(
+        count(&seen, NM_GET_DEVICES),
+        0,
+        "NetworkManager was read on an undecided reading"
+    );
+
+    // udev has answered, and networkd leaves `enp0s1` alone.
+    *networkd.links.lock().expect("links") = UNMANAGED_LINKS.to_vec();
+    wait_published(&service, LinkSource::NetworkManager, &["nm0"]).await;
+    assert!(
+        started.elapsed() >= super::NETWORKD_RECHECK,
+        "the list moved {:?} after NetworkManager started, before the re-read was due",
+        started.elapsed()
+    );
+    let published = published.lock().expect("published").clone();
+    assert_never_empty_mixed_or_mislabelled(&published);
+    for (links, source) in &published {
+        let (_, networkd_links) = whose_unmanaged(links);
+        assert!(
+            !(networkd_links && *source == LinkSource::NetworkManager),
+            "networkd's list was published labelled NetworkManager: {published:?}"
+        );
+    }
+    assert_eq!(activations(), 0, "networkd was started on the way");
+
+    service.task.abort();
+    networkd
+        .conn
+        .release_name(NETWORKD_NAME)
+        .await
+        .expect("release org.freedesktop.network1");
+    let plain = plain_list_links().await;
+    assert_eq!(
+        activations(),
+        1,
+        "the control: a plain ListLinks starts networkd ({:?})",
+        plain.err()
+    );
     println!("{CHILD_OK} {}", test_name(TEST));
 }

@@ -34,7 +34,10 @@
 //! networkd that still answers (N18). Since #1722, a networkd that runs idle
 //! beside a `NetworkManager` source and starts managing a link without
 //! changing hands takes the list at the takeover watch's idle re-read, a
-//! minute after its last read (N19).
+//! minute after its last read (N19). Since #1724, the mirror: a networkd
+//! that is the source beside a running `NetworkManager` and stops managing
+//! its link without changing hands gives the list back at the stop watch's
+//! own idle re-read (N20).
 //!
 //! Each test re-execs this test binary with `DBUS_SYSTEM_BUS_ADDRESS` set to
 //! a fresh broker, for the reason and in the shape `bluetooth::devices`'
@@ -1532,11 +1535,13 @@ async fn wait_stop_watch(seen: &Mutex<Vec<String>>) {
 /// first call of every read of its links.
 const NM_GET_DEVICES: &str = "org.freedesktop.NetworkManager GetDevices";
 
-/// The takeover watch asking the bus whether `NetworkManager`'s name has an
-/// owner, as [`monitor`] records it: from `NetworkManager`, once its rule
-/// is in place, before it first waits (#1718 re-review, LOW 2), and at each
-/// idle re-read, before it reads networkd (#1724). Nothing else in the
-/// service asks it.
+/// A watch asking the bus whether `NetworkManager`'s name has an owner, as
+/// [`monitor`] records it. The takeover watch asks it from
+/// `NetworkManager` once its rule is in place, before it first waits
+/// (#1718 re-review, LOW 2), and at each idle re-read, before it reads
+/// networkd (#1724). The stop watch asks it whenever it does not know,
+/// before it waits beside a running networkd: when it starts, unless a read
+/// of `NetworkManager` has found it not running, and after a hole (#1724).
 const NM_HAS_OWNER: &str = "org.freedesktop.DBus NameHasOwner org.freedesktop.NetworkManager";
 
 /// Whether a recorded link list is `NetworkManager`'s (`nm0`) and whether it
@@ -2567,16 +2572,18 @@ async fn n18_a_networkmanager_that_stops_after_the_switch_gives_the_list_back() 
 ///
 /// From the switch on, the list stays networkd's: the stop watch's first
 /// read finds a link networkd manages, so `NetworkManager` is not read
-/// again. Everything published from just before the flip is recorded: no
-/// list is empty or mixed, and `nm0` is never labelled `Networkd`. Nothing
-/// starts networkd.
+/// again. That watch then asks the bus whether `NetworkManager` has its
+/// name (#1724: it does not know when it starts), the third question.
+/// Everything published from just before the flip is recorded: no list is
+/// empty or mixed, and `nm0` is never labelled `Networkd`. Nothing starts
+/// networkd.
 ///
 /// **Falsification:** drop the idle re-read's timer (the watch before
 /// #1722) and the list stays `nm0`; time it with the fast re-check and
 /// networkd is read again 10 s after the first read, before the lower bound;
 /// switch on the re-read whatever networkd manages and the first read takes
-/// the list at start-up; hand the takeover watch a question that answers
-/// without the bus and the count of questions is short.
+/// the list at start-up; hand either watch a question that answers without
+/// the bus and the count of questions is short.
 #[tokio::test(flavor = "multi_thread")]
 async fn n19_a_running_networkd_that_starts_managing_a_link_takes_the_list() {
     const TEST: &str = "n19_a_running_networkd_that_starts_managing_a_link_takes_the_list";
@@ -2640,6 +2647,9 @@ async fn n19_a_running_networkd_that_starts_managing_a_link_takes_the_list() {
         seen.lock().expect("seen")
     );
     wait_published(&service, LinkSource::Networkd, &["lo", "enp0s1", "wlan0"]).await;
+    // The stop watch's question, once its first read has found the managed
+    // link.
+    wait_seen(&seen, NM_HAS_OWNER, 3).await;
 
     // It stays: the stop watch's first read finds the managed link, so
     // `NetworkManager` is not read again. Longer than `listen`'s 5 s poll.
@@ -2667,6 +2677,140 @@ async fn n19_a_running_networkd_that_starts_managing_a_link_takes_the_list() {
             .any(|(links, source)| links == &["lo", "enp0s1", "wlan0"]
                 && *source == LinkSource::Networkd),
         "the recorder never saw networkd's reading: {published:?}"
+    );
+    assert_eq!(activations(), 0, "networkd was started on the way");
+
+    service.task.abort();
+    networkd
+        .conn
+        .release_name(NETWORKD_NAME)
+        .await
+        .expect("release org.freedesktop.network1");
+    let plain = plain_list_links().await;
+    assert_eq!(
+        activations(),
+        1,
+        "the control: a plain ListLinks starts networkd ({:?})",
+        plain.err()
+    );
+    println!("{CHILD_OK} {}", test_name(TEST));
+}
+
+// ── #1724: a networkd that stops managing its links while it runs ───────────
+
+/// The state n19 ends in, reached through the probe so the child fits its
+/// budget: `NetworkManager` running and a networkd that manages `enp0s1`
+/// ([`ONE_MANAGED`]), so the probe picks networkd. The stop watch's first
+/// read finds the managed link, and the watch then asks the bus whether
+/// `NetworkManager` has its name (it does not know when it starts) and,
+/// told it has, arms the idle re-read. Then networkd stops managing
+/// `enp0s1` ([`UNMANAGED_LINKS`]) without changing hands: the hot-plugged
+/// device unplugged, or the operator's file removed and `networkctl reload`
+/// run again. Nothing on the bus says so. The re-read, a minute after the
+/// watch's first read and no sooner, finds networkd managing nothing, reads
+/// `NetworkManager`, and the list moves to it: `nm0` from `NetworkManager`
+/// (#1724). The #1723 review measured the list still networkd's 65 s after
+/// the flip, with `NetworkManager` never read, although a fresh shell's
+/// probe would pick it.
+///
+/// It stays there: the takeover watch's first read finds networkd still
+/// managing nothing. Everything published from just before the flip is
+/// recorded: no list is empty or mixed, `nm0` is never labelled `Networkd`,
+/// and networkd's list is never labelled `NetworkManager`. Nothing starts
+/// networkd.
+///
+/// **Falsification:** drop the stop watch's re-read (`wait_running`
+/// waiting for a sign alone, the watch before #1724) and the list stays
+/// networkd's; time it with the fast re-check and `NetworkManager` is read
+/// 10 s after the question, before the lower bound; hand
+/// `until_networkd_stops` a question that answers `true` without the bus
+/// and the bus never sees it asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn n20_a_networkd_that_stops_managing_beside_networkmanager_gives_the_list_back() {
+    const TEST: &str =
+        "n20_a_networkd_that_stops_managing_beside_networkmanager_gives_the_list_back";
+    let Some(address) = in_child(TEST) else {
+        return run_in_child(TEST).await;
+    };
+    let seen = monitor(&address).await;
+    let networkd = scripted_networkd(&address, ONE_MANAGED, None).await;
+    let (_nm, nm_calls) = fake_networkmanager(&address).await;
+    let service = spawn_service();
+    wait_published(&service, LinkSource::Networkd, &["lo", "enp0s1", "wlan0"]).await;
+    // The stop watch's first read, then its question whether
+    // `NetworkManager` has its name, after which it arms the re-read: from
+    // here the re-read is a minute off. The probe asks the bus about
+    // `NetworkManager` with `ListNames`, not this.
+    wait_seen(&seen, NM_HAS_OWNER, 1).await;
+    let armed = tokio::time::Instant::now();
+    assert_eq!(
+        count(&seen, NM_GET_DEVICES),
+        0,
+        "NetworkManager was read beside a networkd that manages a link: {:?}",
+        seen.lock().expect("seen")
+    );
+    let published = record(&service);
+
+    // networkd lets `enp0s1` go while it runs.
+    *networkd.links.lock().expect("links") = UNMANAGED_LINKS.to_vec();
+
+    let bound = super::NETWORKD_IDLE_RECHECK + Duration::from_secs(5);
+    let handed = tokio::time::timeout(bound, async {
+        while !(service.source.get() == LinkSource::NetworkManager
+            && link_names(&service.links) == ["nm0"])
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        armed.elapsed()
+    })
+    .await;
+    let Ok(handed) = handed else {
+        panic!(
+            "the list did not move to NetworkManager within {bound:?} of the stop watch's \
+             question; it is {:?} from {:?}, and NetworkManager was read {}×",
+            link_names(&service.links),
+            service.source.get(),
+            count(&seen, NM_GET_DEVICES)
+        );
+    };
+    // `armed` is taken once the monitor has seen the question, after the
+    // first read the minute is timed from, and a slow test task can make it
+    // later still, so only half the minute is asserted: a re-read on the
+    // 10 s timer is far short of that, and a correct one cannot be.
+    assert!(
+        handed >= super::NETWORKD_IDLE_RECHECK / 2,
+        "the list moved {handed:?} after the stop watch's question, sooner than the idle \
+         re-read: {:?}",
+        seen.lock().expect("seen")
+    );
+    assert!(
+        !nm_calls.lock().expect("calls").is_empty(),
+        "the scripted NetworkManager was never read"
+    );
+
+    // It stays: the takeover watch's first read finds networkd still
+    // managing nothing. Longer than `listen`'s 5 s poll, which went with
+    // the switch.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!(
+        (link_names(&service.links), service.source.get()),
+        (vec!["nm0".to_owned()], LinkSource::NetworkManager),
+        "the list went back to a networkd that manages nothing"
+    );
+    let published = published.lock().expect("published").clone();
+    assert_never_empty_mixed_or_mislabelled(&published);
+    for (links, source) in &published {
+        let (_, networkd_links) = whose_unmanaged(links);
+        assert!(
+            !(networkd_links && *source == LinkSource::NetworkManager),
+            "networkd's list was published labelled NetworkManager: {published:?}"
+        );
+    }
+    assert!(
+        published
+            .iter()
+            .any(|(links, source)| links == &["nm0"] && *source == LinkSource::NetworkManager),
+        "the recorder never saw the NetworkManager reading: {published:?}"
     );
     assert_eq!(activations(), 0, "networkd was started on the way");
 

@@ -244,11 +244,14 @@ range above is a floor, not a ceiling.
      graph rows at all, and at most one
      `upower history: a read failed` warning in the journal.
   9. Two batteries (a ThinkPad's `BAT0` and `BAT1`): one coloured line per
-     battery in each graph, and the value column reads like `BAT0 57%` over
-     `BAT1 80%`, in the legend's order and with the legend's names (a graph
-     only one battery has a series for still names it). Under the graphs a legend reads `● BAT0  ● BAT1`,
-     each dot the colour of that battery's line, and each battery is that
-     colour in **both** graphs (#1667). With one battery there is no legend
+     battery in each graph, and nothing in the value column beside either
+     graph. Under the graphs a legend has one line per battery,
+     `● BAT0  57%  8.5 W` over `● BAT1  80%  0.0 W`: each dot the colour of
+     that battery's line, then its charge and its draw now (a reading is
+     blank where the battery has no line in that graph). Each battery is
+     that colour in **both** graphs (#1667), and the two graphs are the same
+     width and height as each other and as with one battery (#1720
+     re-review, LOW-3). With one battery there is no legend
      and the line is the accent colour. If one battery has a shorter history
      (a fresh swap), its line starts where its own history does, not flat
      back to the other's start, unless UPower logged that pack in the last

@@ -169,8 +169,10 @@
 //! networkd gone for 10 s is not answering, and the loop has usually said
 //! so already), and the `NetworkManager` reading that decided the switch
 //! replaces the link list, the primary link and the source, with nothing
-//! awaited in between. So the panel never sees an empty list, a list mixing
-//! both, or either source's list under the other's name. From then on the
+//! awaited in between. So no handle ever holds an empty list or one mixing
+//! both, and the source handle never names one source while the list handle
+//! holds the other's. (A reader that combines the two handles can still
+//! pair them out of step for one poll: see `fall_back`.) From then on the
 //! service is where the probe's `NetworkManager` verdict puts it: the
 //! `NetworkManager` watcher runs, and a networkd that comes back and manages
 //! a link takes over again (above).
@@ -1931,8 +1933,9 @@ where
     let mut state = Fallback::after_checking(&reading, 0, Instant::now(), grace);
     say_fallback_step(first, state, None, grace);
     // A running `NetworkManager` that keeps failing to answer is read again
-    // every 10 s, and said once, not every time (#1713 review).
-    let mut nm_failing = retry::FailureLatch::new();
+    // every 10 s, and said once, not every time (#1713 review), on a latch
+    // per read (#1718 review).
+    let mut nm_failing = NmFailing::new();
     loop {
         let moved = match state {
             Fallback::Ask => Moved::To(Fallback::after_asking(
@@ -1977,7 +1980,10 @@ where
                 tokio::select! {
                     reading = read_nm() => match reading {
                         Ok(reading) => {
-                            if matches!(nm_failing.record(true), retry::Report::Recovered) {
+                            if matches!(
+                                nm_failing.of(state).record(true),
+                                retry::Report::Recovered
+                            ) {
                                 tracing::info!("networkd: NetworkManager answers again");
                             }
                             let handover = if state == Fallback::ReadNmForIdle {
@@ -2006,10 +2012,45 @@ where
             // `NetworkManager` that started): `NetworkManager` is not read
             // until something else happens, and a failure then is a new
             // one, said again.
-            nm_failing = retry::FailureLatch::new();
+            nm_failing = NmFailing::new();
         }
         say_fallback_step(state, next, sign, grace);
         state = next;
+    }
+}
+
+/// The latches that say a running `NetworkManager` that keeps failing to
+/// answer [`fallback_reading`]'s reads once (#1713 review): one per read,
+/// since the two say different things (#1718 review). With one latch for
+/// both, a `NetworkManager` that failed beside a networkd managing nothing
+/// and then again after that networkd stopped was said once, as the first.
+struct NmFailing {
+    /// [`Fallback::ReadNm`], after networkd stopped.
+    stopped: retry::FailureLatch,
+    /// [`Fallback::ReadNmForIdle`], beside a networkd that manages nothing.
+    idle: retry::FailureLatch,
+}
+
+impl NmFailing {
+    const fn new() -> Self {
+        Self {
+            stopped: retry::FailureLatch::new(),
+            idle: retry::FailureLatch::new(),
+        }
+    }
+
+    /// The latch of the read `read` makes, or of the one that led to it:
+    /// [`Fallback::ReadNmForIdle`] and [`Fallback::RecheckNetworkd`] are
+    /// beside a networkd that runs; anything else is after it stopped.
+    fn of(&mut self, read: Fallback) -> &mut retry::FailureLatch {
+        if matches!(
+            read,
+            Fallback::ReadNmForIdle | Fallback::RecheckNetworkd { .. }
+        ) {
+            &mut self.idle
+        } else {
+            &mut self.stopped
+        }
     }
 }
 
@@ -2031,7 +2072,7 @@ enum Moved {
 /// source again (#1713 review; until then every failure was a `debug!`, so a
 /// `NetworkManager` that never answered was read every 10 s with nothing
 /// said).
-fn say_failed_read(e: &hytte_bus::BusError, next: Fallback, latch: &mut retry::FailureLatch) {
+fn say_failed_read(e: &hytte_bus::BusError, next: Fallback, latches: &mut NmFailing) {
     if !matches!(
         next,
         Fallback::NmFailed { .. } | Fallback::RecheckNetworkd { .. }
@@ -2039,7 +2080,7 @@ fn say_failed_read(e: &hytte_bus::BusError, next: Fallback, latch: &mut retry::F
         tracing::debug!(error = %e, "networkd: NetworkManager is not running");
         return;
     }
-    if !matches!(latch.record(false), retry::Report::Opened) {
+    if !matches!(latches.of(next).record(false), retry::Report::Opened) {
         tracing::debug!(error = %e, "networkd: NetworkManager still failed to answer");
     } else if matches!(next, Fallback::NmFailed { .. }) {
         tracing::warn!(
@@ -2054,10 +2095,10 @@ fn say_failed_read(e: &hytte_bus::BusError, next: Fallback, latch: &mut retry::F
         tracing::warn!(
             error = %e,
             every = ?NETWORKD_RECHECK,
-            "networkd: NetworkManager has started beside a systemd-networkd that manages none of \
-             its links, but failed to answer; keeping networkd's links and reading both again on \
-             a timer; this line does not repeat until NetworkManager answers or networkd is the \
-             source again"
+            "networkd: systemd-networkd manages none of its links and NetworkManager is running \
+             but failed to answer; keeping networkd's links and reading both again on a timer; \
+             this line does not repeat until NetworkManager answers or networkd is the source \
+             again"
         );
     }
 }
@@ -2066,8 +2107,11 @@ fn say_failed_read(e: &hytte_bus::BusError, next: Fallback, latch: &mut retry::F
 /// `NetworkManager`, and so what it waits for next.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Fallback {
-    /// Ask the bus whether networkd's name has an owner: at the start, and
-    /// after a hole in the subscription.
+    /// Ask the bus whether networkd's name has an owner: after a hole in the
+    /// subscription while networkd is away, and on a timer while networkd
+    /// runs on a bus without the watch's rule. It asks at once, and takes no
+    /// sign. (The watch starts with a read of networkd's links since the
+    /// #1718 review.)
     Ask,
     /// The bus did not answer that: ask again after [`NETWORKD_RECHECK`], or
     /// on the next sign.
@@ -2263,7 +2307,7 @@ impl Fallback {
                 Self::CheckNetworkd { .. } | Self::RecheckNetworkd { .. } | Self::ReadNmForIdle,
                 _,
             )
-            | (Self::Running | Self::Ask | Self::Unsure, OwnerSign::NmOwned)
+            | (Self::Running | Self::Unsure, OwnerSign::NmOwned)
             | (Self::Running, OwnerSign::Hole)
             | (
                 Self::Stopped { .. } | Self::ReadNm | Self::NmAbsent | Self::NmFailed { .. },
@@ -2472,15 +2516,25 @@ async fn networkd_has_owner() -> Result<bool, hytte_bus::BusError> {
 /// it, for the reason `handover` gives (#1688). The caller has already
 /// dropped networkd's loop.
 ///
-/// The source is retracted first, and with the label at
-/// [`LinkSource::Unknown`] none of the three writes after it leaves one
-/// source's list under the other's name. For a networkd that stopped the
-/// retraction is also true: it has had no owner for the grace period, so its
-/// list is not answered ([`listen`] has usually said so already). For one
-/// that runs and manages nothing it is a withheld claim rather than a false
-/// one, for the length of those writes: the label cannot name networkd once
-/// `NetworkManager`'s list is in, nor `NetworkManager` while networkd's still
-/// is, and nothing is awaited between them.
+/// The source is retracted to [`LinkSource::Unknown`] first, then
+/// `NetworkManager`'s list, its primary link and its label are written,
+/// with nothing awaited in between. What that order guarantees is each
+/// handle's own value, at every write: the label never names networkd once
+/// the list is `NetworkManager`'s, nor `NetworkManager` while the list is
+/// still networkd's. For a networkd that stopped the retraction is also
+/// true: it has had no owner for the grace period, so its list is not
+/// answered ([`listen`] has usually said so already). For one that runs and
+/// manages nothing it is a withheld claim rather than a false one, for the
+/// length of those writes.
+///
+/// It does not make the two handles one value. A reader that combines them
+/// (`map_ref!` over [`links`] and [`link_source`]) is woken per handle and
+/// can pair one handle's new value with the other's old one, so it can see a
+/// mislabel for one poll: the #1718 review measured 38 in 100 000 switches.
+/// No trollshell view tells the two sources apart today (the network panel's
+/// `connection.rs` and the bar's `widgets/network.rs` read the source only
+/// for whether anything answered), so nothing shows it; a view that names
+/// the source would need the pair published as one value.
 ///
 /// The writes go through `out` ([`LinkSink`]), so a test records their order
 /// one write at a time (#1718 review, LOW-4).
@@ -2493,7 +2547,7 @@ fn fall_back(handover: Handover, links: Vec<Link>, out: &impl LinkSink) {
         ),
         Handover::ManagesNothing => tracing::info!(
             links = links.len(),
-            "networkd: NetworkManager has started and systemd-networkd manages none of its links; \
+            "networkd: systemd-networkd manages none of its links and NetworkManager answers; \
              sourcing the link list from NetworkManager until systemd-networkd manages a link"
         ),
     }
@@ -5792,6 +5846,53 @@ mod tests {
         );
     }
 
+    /// The two reads of `NetworkManager` say a `NetworkManager` that fails
+    /// to answer once each, on latches of their own (#1718 review): one that
+    /// failed beside an idle networkd (30 s) and fails again after that
+    /// networkd stopped (35 s, read at 45 s) is said twice, once for each,
+    /// and its answer (55 s) once.
+    ///
+    /// **Falsification:** share one latch between the two reads (the rule
+    /// before the review) and one warning is recorded.
+    #[tokio::test(start_paused = true)]
+    async fn each_networkmanager_read_says_its_own_failure() {
+        let failed = || (Duration::ZERO, Err(timed_out()));
+        let (captured, _guard) = hytte_config::test_support::capture();
+        let (ended, log) = drive_fallback_with_networkd(
+            vec![sign(30, NM_STARTS), sign(35, LOST)],
+            Vec::new(),
+            vec![Ok(idle())],
+            vec![failed(), failed(), nm_links()],
+            NETWORKD_STOP_GRACE * 20,
+        )
+        .await;
+        assert_eq!(
+            ended,
+            Some((
+                Handover::Stopped,
+                vec!["nm0".to_owned()],
+                Duration::from_secs(55)
+            )),
+            "{log:?}"
+        );
+        let warnings = captured.warnings();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(
+            warnings[0].contains("manages none of its links"),
+            "{warnings:?}"
+        );
+        assert!(warnings[1].contains("has stopped"), "{warnings:?}");
+        let infos = captured.messages_at(tracing::Level::INFO);
+        assert_eq!(
+            infos
+                .iter()
+                .filter(|m| m.contains("NetworkManager answers again"))
+                .count(),
+            1,
+            "{infos:?}"
+        );
+    }
+
     /// A sign while `NetworkManager` is being read beside an idle networkd
     /// drops the read and checks networkd again: networkd changing hands at
     /// 32 s, mid-read, is a networkd that may now manage a link, and here it
@@ -6056,7 +6157,6 @@ mod tests {
             (Fallback::Running, NetworkdOwned, Fallback::Running),
             (Fallback::Running, NmOwned, check),
             (Fallback::Running, Hole, check),
-            (Fallback::Ask, NmOwned, check),
             (Fallback::Unsure, NmOwned, check),
             (
                 check,

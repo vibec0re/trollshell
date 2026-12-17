@@ -2142,7 +2142,10 @@ fn assert_never_empty_mixed_or_mislabelled(published: &[(Vec<String>, LinkSource
 /// **Falsification:** ignore `NetworkManager` taking its name while
 /// networkd runs (`(Running, NmOwned) → Running`, the rule before this) and
 /// the list stays networkd's; take the list back on any answer from the
-/// takeover watch and it returns to networkd at once. Publishing
+/// takeover watch and it returns to networkd at once; skip the takeover
+/// watch's first read (or keep `listen` past the switch) and the count of
+/// `ListLinks` since `NetworkManager` started is one short (one over).
+/// Publishing
 /// `LinkSource::NetworkManager` before `NetworkManager`'s list leaves this
 /// test green (#1718 review, LOW-4): the recorder runs on another task and
 /// sees a state between the switch's synchronous writes only by luck, and
@@ -2162,7 +2165,14 @@ async fn n15_a_networkmanager_that_starts_beside_an_idle_networkd_takes_the_list
     wait_stop_watch(&seen).await;
     let published = record(&service);
 
-    // NetworkManager starts: the list moves to it.
+    // NetworkManager starts just after one of `listen`'s 5 s polls (from
+    // here on every `ListLinks` is one of them until NetworkManager starts),
+    // so `listen`'s next is seconds off and every `ListLinks` from here to
+    // the switch is the check's: then the count after the switch can tell
+    // the takeover watch's read from a poll of `listen`'s (#1718 review).
+    let polled = count(&seen, LIST_LINKS);
+    wait_seen(&seen, LIST_LINKS, polled + 1).await;
+    let poll = tokio::time::Instant::now();
     let before = count(&seen, LIST_LINKS);
     let started = tokio::time::Instant::now();
     let (_nm, nm_calls) = fake_networkmanager(&address).await;
@@ -2171,6 +2181,11 @@ async fn n15_a_networkmanager_that_starts_beside_an_idle_networkd_takes_the_list
         started.elapsed() < NETWORKD_STOP_GRACE,
         "the list moved {:?} after NetworkManager started, as late as a stop would",
         started.elapsed()
+    );
+    assert!(
+        poll.elapsed() < Duration::from_secs(4),
+        "the switch came {:?} after `listen`'s poll, so one of its own may be in the count",
+        poll.elapsed()
     );
     assert!(
         !nm_calls.lock().expect("calls").is_empty(),
@@ -2194,10 +2209,14 @@ async fn n15_a_networkmanager_that_starts_beside_an_idle_networkd_takes_the_list
         (vec!["nm0".to_owned()], LinkSource::NetworkManager),
         "the list went back to a networkd that manages nothing"
     );
+    // Two reads since NetworkManager started, and no more: the check's,
+    // before the switch, and the takeover watch's first, after it. `listen`
+    // went with the switch, before its next poll was due.
     let after = count(&seen, LIST_LINKS);
-    assert!(
-        after >= before + 2,
-        "networkd was not read by the check and by the takeover watch ({before} → {after}): {:?}",
+    assert_eq!(
+        after,
+        before + 2,
+        "networkd was not read once by the check and once by the takeover watch: {:?}",
         seen.lock().expect("seen")
     );
     tokio::time::sleep(Duration::from_secs(6)).await;

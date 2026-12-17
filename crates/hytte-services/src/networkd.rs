@@ -1,8 +1,9 @@
 //! Link state from systemd-networkd (`org.freedesktop.network1`).
 //!
-//! Polls the Manager's `ListLinks` once at startup and then whenever
-//! `StateChanged` fires on the Manager, falling back to a 5-second timer so
-//! newly-appeared links (hot-plug) never stall longer than 5 s.
+//! Polls the Manager's `ListLinks` (and each link's `Describe` and
+//! `OperationalState`) once at start-up and then every 5 s (`listen`), so a
+//! change, a newly-appeared link (hot-plug) included, never stalls longer
+//! than 5 s. networkd exports no D-Bus signal to wait for instead (#1724).
 //!
 //! All D-Bus I/O goes through [`hytte_bus::call`] and [`hytte_bus::signals`]
 //! so the shared connection supervisor handles reconnects automatically.
@@ -1266,8 +1267,10 @@ async fn run(
 /// to give (#665): it does *not* only cover a `listen` that had been
 /// established and dropped. `listen` opens with its own initial `refresh`,
 /// so this loop also covers a `listen` that was never established — i.e. a
-/// networkd that died between the seed (or the switch, #1680) and the
-/// subscription.
+/// networkd that died between the seed (or the switch, #1680) and that
+/// refresh. Since #1724 that refresh is the only way `listen` returns: it
+/// polls on a timer for good after it, and has no subscription whose stream
+/// could end.
 ///
 /// That is still a milder failure than #621: the seed has already published
 /// `LinkSource::Networkd`, so a later death leaves the link list *stale*, not
@@ -1292,16 +1295,9 @@ async fn listen_forever(
     let mut backoff = retry::ReconnectBackoff::new();
     loop {
         let started = std::time::Instant::now();
-        let outcome = listen(links_out, primary_out, source_out).await;
+        let Err(e) = listen(links_out, primary_out, source_out).await;
         let delay = backoff.delay_after_run(started.elapsed());
-        match outcome {
-            Ok(()) => {
-                tracing::warn!(?delay, "networkd stream ended, reconnecting");
-            }
-            Err(e) => {
-                tracing::warn!(?delay, error = ?e, "networkd error, reconnecting");
-            }
-        }
+        tracing::warn!(?delay, error = ?e, "networkd error, reconnecting");
         tokio::time::sleep(delay).await;
     }
 }
@@ -3240,27 +3236,35 @@ impl LinkSink for LinkHandles<'_> {
     }
 }
 
+/// networkd's own loop while it is the source: one read at once, then one
+/// every 5 s, each published ([`refresh`]). It returns only if that first
+/// read fails, which [`listen_forever`] retries.
+///
+/// The poll is the whole mechanism, because networkd announces no change it
+/// could wait for instead. Until #1724 this also subscribed to a Manager
+/// signal `StateChanged`, which networkd does not have: systemd 262.2
+/// declares no D-Bus signal anywhere in networkd (`src/network/` has no
+/// `SD_BUS_SIGNAL`, where `src/core` and `src/login` have theirs), so the
+/// subscription never fired, and the poll was all `listen` ever ran on.
+/// What networkd does emit is `PropertiesChanged`: on each link's own
+/// object, for its state (one subscription per link, see
+/// [`NETWORKD_IDLE_RECHECK`]), and on the Manager for the host's aggregate
+/// `OperationalState`, `CarrierState`, `AddressState`, `IPv4AddressState`,
+/// `IPv6AddressState` and `OnlineState` (`networkd-manager-bus.c:316-321`):
+/// `manager_save` (`networkd-state-file.c:361`) folds them over every link
+/// (`:378-424`) and emits the ones that changed (`:472-512`). The Manager's
+/// would let a change in those reach the panel at once rather than within
+/// 5 s, but it misses every change that leaves them as they were (an
+/// address or route changing on one link of several, a link appearing while
+/// another keeps the host routable), so the poll would stay all the same.
 async fn listen(
     links_out: &Mutable<Vec<Link>>,
     primary_out: &Mutable<Option<Link>>,
     source_out: &Mutable<LinkSource>,
-) -> Result<()> {
-    // Subscribe to StateChanged on the Manager so we react quickly to
-    // link state transitions.  Missed-emissions on reconnect trigger a
-    // re-poll too, so we never miss a change across a D-Bus restart.
-    let state_changed = signals(BusKind::System, NETWORKD_NAME)
-        .at_path(MANAGER_PATH)
-        .iface(MANAGER_IFACE)
-        .signal("StateChanged")
-        .start();
-
-    let mut events = state_changed.events();
-
+) -> Result<std::convert::Infallible> {
     // Initial poll.
     refresh(links_out, primary_out, source_out).await?;
 
-    // 5-second fallback timer — catches hot-plug when StateChanged is
-    // not emitted (e.g. older networkd, or newly added links).
     let mut interval = tokio::time::interval(Duration::from_secs(5));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // Discard the immediate first tick (we already polled above).
@@ -3269,17 +3273,13 @@ async fn listen(
     // networkd not running is said once, not every 5 s (#1652).
     let mut not_running = retry::FailureLatch::new();
     loop {
-        tokio::select! {
-            _ = events.next() => {
-                tracing::debug!("networkd StateChanged; refreshing links");
-                let outcome = refresh(links_out, primary_out, source_out).await;
-                log_refresh(&outcome, &mut not_running, "networkd refresh after StateChanged failed");
-            }
-            _ = interval.tick() => {
-                let outcome = refresh(links_out, primary_out, source_out).await;
-                log_refresh(&outcome, &mut not_running, "networkd periodic refresh failed");
-            }
-        }
+        interval.tick().await;
+        let outcome = refresh(links_out, primary_out, source_out).await;
+        log_refresh(
+            &outcome,
+            &mut not_running,
+            "networkd periodic refresh failed",
+        );
     }
 }
 
@@ -3352,8 +3352,8 @@ fn publish_to(links: Vec<NetworkdLink>, out: &impl LinkSink) {
 /// `NetworkManager` source. There is no `/sys` fallback (rejected on #80/#91).
 ///
 /// Every call is sent with `no_auto_start()` (#1652). The shell reads the
-/// links on its own: the backend probe at start-up, the seed, every
-/// `StateChanged` and the 5 s poll. networkd ships a D-Bus activation file
+/// links on its own: the backend probe at start-up, the seed, the 5 s poll
+/// and the two watches. networkd ships a D-Bus activation file
 /// (`org.freedesktop.network1` → `dbus-org.freedesktop.network1.service`,
 /// the unit alias `NixOS` installs when networkd is enabled), so a plain call
 /// to the name with no owner started a networkd the user had stopped, and the

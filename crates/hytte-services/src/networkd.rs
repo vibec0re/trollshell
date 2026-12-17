@@ -200,22 +200,29 @@
 //!   stopped (above): networkd's loop dropped, the source retracted, then
 //!   `NetworkManager`'s reading.
 //! - **None, but a link undecided** (`pending`, or its `Describe` failed):
-//!   the watch does not switch yet. It reads networkd again on the takeover
-//!   watch's schedule (`recheck_after`): 10 s apart for three such readings
-//!   in a row, then a minute apart; 10 s after a read that failed, without
-//!   counting it; and at once on a sign from the bus. An undecided link may
-//!   be one networkd is about to configure (a networkd that has just started
-//!   lists its links `pending`), so moving the list on it would take it from
-//!   a source that is answering, and the takeover watch would move it back on
-//!   its first decided reading. That is the takeover watch's own rule, in the
-//!   other direction: the source that has the list keeps it until a decided
-//!   reading says otherwise. The probe differs because at start-up no source
-//!   has the list yet.
+//!   the watch does not switch yet. It reads networkd again 10 s apart, as
+//!   the takeover watch does for its first three undecided readings
+//!   (`recheck_after`); 10 s after a read that failed, without counting it;
+//!   and at once on a sign from the bus. An undecided link may be one
+//!   networkd is about to configure (a networkd that has just started lists
+//!   its links `pending` until udev answers, in well under a second), so
+//!   moving the list on the first such reading would take it from a source
+//!   that is answering, only for the takeover watch to move it back on its
+//!   first decided reading.
+//! - **Still undecided after three re-reads** (30 s on): read as none
+//!   managed, so the watch reads `NetworkManager` (#1718 review). A link
+//!   that is undecided that long stays so: a systemd older than 249 has no
+//!   `Describe` and leaves every link unread, and a link can stick
+//!   `pending`. The start-up probe picks `NetworkManager` on such a host,
+//!   and before the review the watch read such a networkd a minute apart for
+//!   the session instead. This cannot flap: the takeover watch takes the list
+//!   back only on a decided reading in which networkd manages a link.
 //!
-//! networkd losing its name meanwhile is a stop (above). A `NetworkManager`
-//! that is not running by the time it is read leaves networkd the source
-//! until it takes its name again; one that fails to answer is read again,
-//! after networkd, 10 s later.
+//! networkd losing its name meanwhile is a stop (above), and
+//! `NetworkManager` losing its own ends the check, leaving networkd the
+//! source (#1718 review). A `NetworkManager` that is not running by the time
+//! it is read leaves networkd the source until it takes its name again; one
+//! that fails to answer is read again, after networkd, 10 s later.
 //!
 //! After the switch the takeover watch runs, as after any switch to
 //! `NetworkManager`. Its first reading finds the same networkd managing
@@ -1220,8 +1227,10 @@ async fn listen_forever(
 /// name after a question the bus did not answer, and before it reads again a
 /// `NetworkManager` that is running and failed to answer. When it checks
 /// whether networkd manages a link because `NetworkManager` started, it
-/// reads networkd again on this schedule too, undecided readings backing off
-/// by [`recheck_after`] as here.
+/// reads networkd again on this schedule too, until
+/// [`NETWORKD_RECHECK_FAST_TRIES`] undecided readings in a row, after which
+/// it reads networkd as managing nothing ([`Fallback::after_checking`],
+/// #1718 review).
 ///
 /// It is also how long either watch waits for the bus to install its
 /// `NameOwnerChanged` rule before it asks without it, and how often the stop
@@ -1233,7 +1242,9 @@ const NETWORKD_RECHECK: Duration = Duration::from_secs(10);
 /// [`until_networkd_takes_over`] reads again [`NETWORKD_RECHECK`] apart
 /// before it slows down to [`NETWORKD_RECHECK_SLOW`]. Three cover a networkd
 /// that has just started: udev answers for a link in well under a second,
-/// so a link still undecided 30 s on is one that stays so (#1688).
+/// so a link still undecided 30 s on is one that stays so (#1688). The
+/// stop watch's check ([`Fallback::after_checking`]) reads such a link as
+/// none managed after that many, rather than slow down (#1718 review).
 const NETWORKD_RECHECK_FAST_TRIES: u32 = 3;
 
 /// How often [`until_networkd_takes_over`] reads networkd again once
@@ -1249,7 +1260,8 @@ const NETWORKD_RECHECK_SLOW: Duration = Duration::from_mins(1);
 /// nothing from the bus woke ([`NETWORKD_RECHECK`], then
 /// [`NETWORKD_RECHECK_SLOW`]). A failed read waits `recheck_after(0)`. The
 /// stop watch's check of a networkd beside a `NetworkManager` that started
-/// waits the same ([`Fallback::after_checking`], #1688).
+/// waits the same for as long as it waits
+/// ([`Fallback::after_checking`], #1688): the fast tries alone.
 fn recheck_after(undecided: u32) -> Duration {
     if undecided < NETWORKD_RECHECK_FAST_TRIES {
         NETWORKD_RECHECK
@@ -1825,7 +1837,10 @@ enum Handover {
 ///   networkd's links (`read_networkd`): one networkd manages keeps networkd
 ///   the source; none, and none undecided, reads `NetworkManager`; an
 ///   undecided one reads networkd again after [`recheck_after`], or on a
-///   sign ([`Fallback::after_checking`]);
+///   sign, and is read as none managed after
+///   [`NETWORKD_RECHECK_FAST_TRIES`] such re-reads
+///   ([`Fallback::after_checking`]); `NetworkManager` losing its name
+///   meanwhile ends the check;
 /// - once networkd has lost its name, it waits `grace` for it to come back,
 ///   and reads `NetworkManager` (`read_nm`) only if it has not;
 /// - that reading, if `NetworkManager` answers, is what it returns, with
@@ -1884,51 +1899,48 @@ where
     )
     .await;
     let mut state = Fallback::after_asking(&answer, Instant::now(), grace);
-    say_fallback_step(Fallback::Ask, state, grace);
+    say_fallback_step(Fallback::Ask, state, None, grace);
     // A running `NetworkManager` that keeps failing to answer is read again
     // every 10 s, and said once, not every time (#1713 review).
     let mut nm_failing = retry::FailureLatch::new();
     loop {
-        let next = match state {
-            Fallback::Ask => Fallback::after_asking(&has_owner().await, Instant::now(), grace),
+        let moved = match state {
+            Fallback::Ask => Moved::To(Fallback::after_asking(
+                &has_owner().await,
+                Instant::now(),
+                grace,
+            )),
             // No rule, so networkd losing its name reaches nobody: ask the
             // bus again on a timer instead (#1713 review, LOW-3).
             Fallback::Running if !owner_rule.is_installed() => {
-                match timeout(NETWORKD_RECHECK, next_sign(&mut items, &owner_rule)).await {
-                    Ok(sign) => state.on_sign(sign, Instant::now(), grace),
-                    Err(_) => Fallback::Ask,
-                }
+                timeout(NETWORKD_RECHECK, next_sign(&mut items, &owner_rule, state))
+                    .await
+                    .map_or(Moved::To(Fallback::Ask), Moved::Sign)
             }
             Fallback::Running | Fallback::NmAbsent => {
-                let sign = next_sign(&mut items, &owner_rule).await;
-                state.on_sign(sign, Instant::now(), grace)
+                Moved::Sign(next_sign(&mut items, &owner_rule, state).await)
             }
             Fallback::Unsure => {
-                match timeout(NETWORKD_RECHECK, next_sign(&mut items, &owner_rule)).await {
-                    Ok(sign) => state.on_sign(sign, Instant::now(), grace),
-                    Err(_) => Fallback::Ask,
-                }
+                timeout(NETWORKD_RECHECK, next_sign(&mut items, &owner_rule, state))
+                    .await
+                    .map_or(Moved::To(Fallback::Ask), Moved::Sign)
             }
             Fallback::Stopped { until } | Fallback::NmFailed { until } => {
-                match timeout_at(until, next_sign(&mut items, &owner_rule)).await {
-                    Ok(sign) => state.on_sign(sign, Instant::now(), grace),
-                    Err(_) => Fallback::ReadNm,
-                }
+                timeout_at(until, next_sign(&mut items, &owner_rule, state))
+                    .await
+                    .map_or(Moved::To(Fallback::ReadNm), Moved::Sign)
             }
             Fallback::RecheckNetworkd { until, undecided } => {
-                match timeout_at(until, next_sign(&mut items, &owner_rule)).await {
-                    Ok(sign) => state.on_sign(sign, Instant::now(), grace),
-                    Err(_) => Fallback::CheckNetworkd { undecided },
-                }
+                timeout_at(until, next_sign(&mut items, &owner_rule, state))
+                    .await
+                    .map_or(Moved::To(Fallback::CheckNetworkd { undecided }), Moved::Sign)
             }
             Fallback::CheckNetworkd { undecided } => {
                 tokio::select! {
-                    reading = read_networkd() => {
-                        Fallback::after_checking(&reading, undecided, Instant::now(), grace)
-                    }
-                    sign = next_sign(&mut items, &owner_rule) => {
-                        state.on_sign(sign, Instant::now(), grace)
-                    }
+                    reading = read_networkd() => Moved::To(
+                        Fallback::after_checking(&reading, undecided, Instant::now(), grace),
+                    ),
+                    sign = next_sign(&mut items, &owner_rule, state) => Moved::Sign(sign),
                 }
             }
             Fallback::ReadNm | Fallback::ReadNmForIdle => {
@@ -1948,14 +1960,16 @@ where
                         Err(e) => {
                             let next = state.after_failed_read(&e, Instant::now());
                             say_failed_read(&e, next, &mut nm_failing);
-                            next
+                            Moved::To(next)
                         }
                     },
-                    sign = next_sign(&mut items, &owner_rule) => {
-                        state.on_sign(sign, Instant::now(), grace)
-                    }
+                    sign = next_sign(&mut items, &owner_rule, state) => Moved::Sign(sign),
                 }
             }
+        };
+        let (next, sign) = match moved {
+            Moved::Sign(sign) => (state.on_sign(sign, Instant::now(), grace), Some(sign)),
+            Moved::To(next) => (next, None),
         };
         if next == Fallback::Running {
             // networkd is the source again (back, or kept beside a
@@ -1964,9 +1978,17 @@ where
             // one, said again.
             nm_failing = retry::FailureLatch::new();
         }
-        say_fallback_step(state, next, grace);
+        say_fallback_step(state, next, sign, grace);
         state = next;
     }
+}
+
+/// What ended one step of [`fallback_reading`]: a sign off its
+/// subscription, which [`Fallback::on_sign`] turns into the next step, or
+/// the step's own outcome.
+enum Moved {
+    Sign(OwnerSign),
+    To(Fallback),
 }
 
 /// Say a read of `NetworkManager` by [`fallback_reading`] that failed with
@@ -2052,6 +2074,16 @@ enum Fallback {
 }
 
 impl Fallback {
+    /// Whether `NetworkManager` losing its name is a sign to this step
+    /// ([`next_sign`]): only to a check of networkd for it, which it ends
+    /// (#1718 review, LOW-2).
+    fn takes_nm_loss(self) -> bool {
+        matches!(
+            self,
+            Self::CheckNetworkd { .. } | Self::RecheckNetworkd { .. } | Self::ReadNmForIdle
+        )
+    }
+
     /// Where the bus's answer to "does networkd's name have an owner?" leaves
     /// the watch, asked at `now`: a networkd without one starts the grace
     /// period there.
@@ -2077,14 +2109,29 @@ impl Fallback {
     /// - none, and none undecided: read `NetworkManager`;
     /// - none, but a link undecided (`pending`, or its `Describe` failed):
     ///   read networkd again after [`recheck_after`]`(undecided)`, counting
-    ///   one more. The source that has the list keeps it until a decided
-    ///   reading says otherwise, as the takeover watch keeps
-    ///   `NetworkManager`'s, since an undecided link may be one networkd is
-    ///   about to configure;
+    ///   one more. The source that has the list keeps it while a decided
+    ///   reading may still come, since an undecided link may be one networkd
+    ///   is about to configure;
+    /// - still undecided after [`NETWORKD_RECHECK_FAST_TRIES`] re-reads in a
+    ///   row (`undecided` at that count, 30 s on): read as none managed, so
+    ///   read `NetworkManager` (#1718 review, LOW-2). udev answers for a
+    ///   link in well under a second, so such a link stays undecided
+    ///   ([`NETWORKD_RECHECK_FAST_TRIES`]): a systemd older than 249, with no
+    ///   `Describe`, leaves every link so, as does a link stuck `pending`.
+    ///   Until the review the check re-read such a networkd a minute apart
+    ///   for the session, and `NetworkManager` never got the list, although
+    ///   the start-up probe picks `NetworkManager` on that same host;
     /// - networkd not running: it has stopped, so the grace period starts
     ///   here, as for an answer that it has no owner;
     /// - a read that failed otherwise: again after the first interval, the
     ///   count unchanged, as the takeover watch reads a failed read again.
+    ///
+    /// Giving way on an undecided reading cannot flap. The takeover watch
+    /// that runs once `NetworkManager` has the list takes it back only on a
+    /// decided [`Manages::Yes`] ([`takes_over`]), and an undecided reading is
+    /// not one: it reads such a networkd on its own back-off
+    /// ([`recheck_after`]) and takes the list back once a link is managed,
+    /// which is a networkd the probe would pick too.
     fn after_checking(
         reading: &Result<Vec<NetworkdLink>>,
         undecided: u32,
@@ -2095,6 +2142,9 @@ impl Fallback {
             Ok(links) => match networkd_manages(links) {
                 Manages::Yes => Self::Running,
                 Manages::No => Self::ReadNmForIdle,
+                Manages::NotYet if undecided >= NETWORKD_RECHECK_FAST_TRIES => {
+                    Self::ReadNmForIdle
+                }
                 Manages::NotYet => Self::RecheckNetworkd {
                     until: now + recheck_after(undecided),
                     undecided: undecided.saturating_add(1),
@@ -2145,6 +2195,16 @@ impl Fallback {
                 | Self::ReadNmForIdle,
                 OwnerSign::NetworkdLost,
             ) => Self::Stopped { until: now + grace },
+            // `NetworkManager` has given its name up again while the watch
+            // checks networkd for it: there is nothing to hand the list to,
+            // so the check ends and networkd stays the source (#1718 review,
+            // LOW-2). Until the review this was no sign at all, and an
+            // undecided networkd went on being read for a `NetworkManager`
+            // that was gone.
+            (
+                Self::CheckNetworkd { .. } | Self::RecheckNetworkd { .. } | Self::ReadNmForIdle,
+                OwnerSign::NmLost,
+            ) => Self::Running,
             // `NetworkManager` has taken its name while networkd has its own,
             // or while the watch is about to ask (#1688): see whether networkd
             // manages a link. The read answers whether networkd has an owner
@@ -2184,15 +2244,17 @@ impl Fallback {
             // networkd's grace period runs (it is read at the end of it) or
             // while it is being read (it is read again), networkd losing a
             // name it has lost already, and `NetworkManager` losing its own
-            // (which [`next_sign`] does not hand the stop watch).
+            // anywhere but in a check (which [`next_sign`] passes over, so a
+            // read of it in flight is not sent again).
             (state, OwnerSign::NetworkdLost | OwnerSign::NmOwned | OwnerSign::NmLost) => state,
         }
     }
 }
 
-/// Say one step of [`fallback_reading`] that is worth saying.
-fn say_fallback_step(from: Fallback, to: Fallback, grace: Duration) {
-    match (from, to) {
+/// Say one step of [`fallback_reading`] that is worth saying: from `from` to
+/// `to`, moved by `sign` if a sign moved it.
+fn say_fallback_step(from: Fallback, to: Fallback, sign: Option<OwnerSign>, grace: Duration) {
+    match (from, to, sign) {
         (
             Fallback::Running
             | Fallback::Ask
@@ -2200,35 +2262,51 @@ fn say_fallback_step(from: Fallback, to: Fallback, grace: Duration) {
             | Fallback::RecheckNetworkd { .. }
             | Fallback::ReadNmForIdle,
             Fallback::Stopped { .. },
+            _,
         ) => tracing::info!(
             ?grace,
             "networkd: systemd-networkd has no bus name; reading NetworkManager in place of it \
              unless it is back within the grace period"
         ),
-        (Fallback::Running | Fallback::Ask | Fallback::Unsure, Fallback::CheckNetworkd { .. }) => {
+        (
+            Fallback::Running | Fallback::Unsure,
+            Fallback::CheckNetworkd { .. },
+            Some(OwnerSign::NmOwned),
+        ) => {
             tracing::info!(
                 "networkd: NetworkManager has started; reading systemd-networkd's links to see \
                  whether it manages one"
             );
         }
-        (Fallback::Stopped { .. }, Fallback::CheckNetworkd { .. }) => tracing::info!(
+        (Fallback::Stopped { .. }, Fallback::CheckNetworkd { .. }, _) => tracing::info!(
             "networkd: systemd-networkd is back within the grace period; reading its links to see \
              whether it manages one"
         ),
         (
             Fallback::ReadNm | Fallback::NmAbsent | Fallback::NmFailed { .. },
             Fallback::CheckNetworkd { .. },
+            _,
         ) => tracing::info!(
             "networkd: systemd-networkd is back; reading its links to see whether it manages one"
         ),
-        (Fallback::CheckNetworkd { .. }, Fallback::Running) => tracing::info!(
+        (
+            Fallback::CheckNetworkd { .. }
+            | Fallback::RecheckNetworkd { .. }
+            | Fallback::ReadNmForIdle,
+            Fallback::Running,
+            Some(OwnerSign::NmLost),
+        ) => tracing::info!(
+            "networkd: NetworkManager has given its bus name up again; keeping systemd-networkd \
+             as the link source"
+        ),
+        (Fallback::CheckNetworkd { .. }, Fallback::Running, _) => tracing::info!(
             "networkd: systemd-networkd manages a link; keeping it as the link source"
         ),
-        (Fallback::CheckNetworkd { .. }, Fallback::ReadNmForIdle) => tracing::info!(
-            "networkd: systemd-networkd manages none of its links; reading NetworkManager to take \
-             its place"
+        (Fallback::CheckNetworkd { .. }, Fallback::ReadNmForIdle, _) => tracing::info!(
+            "networkd: systemd-networkd manages none of its links (or has left one undecided \
+             through every re-read); reading NetworkManager to take its place"
         ),
-        (Fallback::CheckNetworkd { .. }, Fallback::RecheckNetworkd { until, undecided }) => {
+        (Fallback::CheckNetworkd { .. }, Fallback::RecheckNetworkd { until, undecided }, _) => {
             tracing::debug!(
                 undecided,
                 again_in = ?until.saturating_duration_since(tokio::time::Instant::now()),
@@ -2236,15 +2314,17 @@ fn say_fallback_step(from: Fallback, to: Fallback, grace: Duration) {
                  keeping it as the link source and reading it again"
             );
         }
-        (Fallback::ReadNmForIdle, Fallback::Running) => tracing::info!(
+        (Fallback::ReadNmForIdle, Fallback::Running, _) => tracing::info!(
             "networkd: NetworkManager is not running after all; keeping systemd-networkd as the \
              link source"
         ),
-        (Fallback::ReadNm, Fallback::NmAbsent) => tracing::info!(
+        (Fallback::ReadNm, Fallback::NmAbsent, _) => tracing::info!(
             "networkd: systemd-networkd has stopped and NetworkManager is not running; keeping \
              networkd's last links, marked as unanswered, until one of them starts"
         ),
-        (from, to) if from != to => tracing::debug!(?from, ?to, "networkd: stop watch"),
+        (from, to, sign) if from != to => {
+            tracing::debug!(?from, ?to, ?sign, "networkd: stop watch");
+        }
         _ => {}
     }
 }
@@ -2307,19 +2387,26 @@ where
     std::future::pending().await
 }
 
-/// The stop watch's next sign: [`next_owner_sign`], or the owner rule
-/// landing late, which is a [`OwnerSign::Hole`]: an owner change before it
-/// reached nobody ([`OwnerRule::or_landed`], #1713 review, LOW-3).
-/// `NetworkManager` losing its name is passed over: nothing the stop watch
-/// waits for turns on it.
-async fn next_sign<H, S>(items: &mut S, rule: &OwnerRule<H>) -> OwnerSign
+/// The stop watch's next sign for a step at `state`: [`next_owner_sign`],
+/// or the owner rule landing late, which is a [`OwnerSign::Hole`]: an owner
+/// change before it reached nobody ([`OwnerRule::or_landed`], #1713 review,
+/// LOW-3).
+///
+/// `NetworkManager` losing its name is a sign only to a check of networkd
+/// for it ([`Fallback::takes_nm_loss`]), which it ends (#1718 review,
+/// LOW-2). Anywhere else it is passed over rather than handed on as a sign
+/// that changes nothing, since such a sign would drop a read in flight and
+/// send it again: a `NetworkManager` that leaves in the middle of being read
+/// after networkd stopped fails that read as a whole, as before (`n11`,
+/// `n12` in `real_bus`).
+async fn next_sign<H, S>(items: &mut S, rule: &OwnerRule<H>, state: Fallback) -> OwnerSign
 where
     H: Handshake,
     S: Stream<Item = SignalItem> + Unpin,
 {
     loop {
         match rule.or_landed(next_owner_sign(items)).await {
-            Some(OwnerSign::NmLost) => {}
+            Some(OwnerSign::NmLost) if !state.takes_nm_loss() => {}
             Some(sign) => return sign,
             None => return OwnerSign::Hole,
         }
@@ -5162,39 +5249,42 @@ mod tests {
         );
     }
 
-    /// The re-reads back off as the takeover watch's do ([`recheck_after`]):
-    /// three undecided readings in a row 10 s apart, then a minute apart. A
-    /// read that fails is read again after 10 s and neither adds to the
-    /// count nor ends it. A sign from the bus (here `NetworkManager` taking
-    /// its name again) reads networkd at once and starts the count over.
+    /// A networkd that never decides gives way after the fast re-reads
+    /// (#1718 review, LOW-2): three undecided re-reads 10 s apart, and the
+    /// fourth undecided reading in a row, 30 s after the first, is read as
+    /// none managed, so `NetworkManager` is read and takes the list. A read
+    /// that fails is read again after 10 s and neither adds to the count
+    /// nor ends it. A sign from the bus (here `NetworkManager` taking its
+    /// name again) reads networkd at once and starts the count over.
     ///
-    /// - Four undecided readings, then nothing managed: reads at 30, 40, 50,
-    ///   60 and 120 s.
-    /// - Three undecided, a failed read, one more undecided, then nothing
-    ///   managed: 30, 40, 50, 60 (fails), 70, and 130 s, since the failed
-    ///   read left the count at three.
-    /// - Four undecided, `NetworkManager` taking its name again at 100 s,
-    ///   one undecided, then nothing managed: 30, 40, 50, 60, 100 and 110 s.
+    /// - Undecided for good: reads at 30, 40, 50 and 60 s, and
+    ///   `NetworkManager` at 60 s.
+    /// - Three undecided, a failed read, one more undecided: 30, 40, 50, 60
+    ///   (fails) and 70 s, since the failed read left the count at three.
+    /// - Two undecided, `NetworkManager` taking its name again at 45 s, then
+    ///   undecided for good: 30, 40, 45, 55, 65 and 75 s.
     ///
-    /// **Falsification:** drop the back-off (`recheck_after` always 10 s)
-    /// and the first case ends at 70 s; reset the count on a failed read and
-    /// the second ends at 80 s; keep the count across a sign and the third
-    /// ends at 160 s.
+    /// Each script holds exactly the reads it should take, so a read past
+    /// them fails the test.
+    ///
+    /// **Falsification:** let the re-check run unbounded (no cap in
+    /// `Fallback::after_checking`) and each case reads networkd past its
+    /// script; reset the count on a failed read and the second does; keep
+    /// the count across a sign and the third ends at 55 s.
     #[tokio::test(start_paused = true)]
-    async fn the_re_reads_of_an_undecided_networkd_back_off() {
+    async fn an_undecided_networkd_gives_way_after_the_fast_re_reads() {
         let failed = || Err(anyhow::anyhow!("ListLinks: call timeout"));
         for (case, items, reads, want) in [
             (
-                "four undecided",
+                "undecided for good",
                 vec![sign(30, NM_STARTS)],
                 vec![
                     Ok(undecided()),
                     Ok(undecided()),
                     Ok(undecided()),
                     Ok(undecided()),
-                    Ok(idle()),
                 ],
-                vec![30, 40, 50, 60, 120],
+                vec![30, 40, 50, 60],
             ),
             (
                 "a failed read among them",
@@ -5205,22 +5295,21 @@ mod tests {
                     Ok(undecided()),
                     failed(),
                     Ok(undecided()),
-                    Ok(idle()),
                 ],
-                vec![30, 40, 50, 60, 70, 130],
+                vec![30, 40, 50, 60, 70],
             ),
             (
                 "a sign among them",
-                vec![sign(30, NM_STARTS), sign(100, NM_STARTS)],
+                vec![sign(30, NM_STARTS), sign(45, NM_STARTS)],
                 vec![
                     Ok(undecided()),
                     Ok(undecided()),
                     Ok(undecided()),
                     Ok(undecided()),
                     Ok(undecided()),
-                    Ok(idle()),
+                    Ok(undecided()),
                 ],
-                vec![30, 40, 50, 60, 100, 110],
+                vec![30, 40, 45, 55, 65, 75],
             ),
         ] {
             let (ended, log) = drive_fallback_with_networkd(
@@ -5255,6 +5344,65 @@ mod tests {
                 "{case}"
             );
         }
+    }
+
+    /// `NetworkManager` giving its name up while the watch checks networkd
+    /// for it ends the check: there is nothing to hand the list to, so
+    /// networkd stays the source and is not read again, and the watch is
+    /// back to waiting (#1718 review, LOW-2). Until the review this was no
+    /// sign, so an undecided networkd went on being read for a
+    /// `NetworkManager` that was gone.
+    ///
+    /// - Gone at 35 s while an undecided networkd waits to be read again:
+    ///   no read at 40 s, and networkd stopping at 100 s is replaced at
+    ///   110 s, as from `Running`.
+    /// - Gone at 32 s while `NetworkManager` is read beside an idle
+    ///   networkd: the read is dropped and nothing ends.
+    ///
+    /// **Falsification:** read `NetworkManager` losing its name as no sign
+    /// (or as any other sign during a check) and both cases read networkd
+    /// past their scripts.
+    #[tokio::test(start_paused = true)]
+    async fn a_networkmanager_gone_during_the_check_ends_it() {
+        let (ended, log) = drive_fallback_with_networkd(
+            vec![sign(30, NM_STARTS), sign(35, NM_LOST), sign(100, LOST)],
+            vec![Ok(true)],
+            vec![Ok(undecided())],
+            vec![nm_links()],
+            NETWORKD_STOP_GRACE * 20,
+        )
+        .await;
+        assert_eq!(
+            ended,
+            Some((
+                Handover::Stopped,
+                vec!["nm0".to_owned()],
+                Duration::from_secs(110)
+            )),
+            "{log:?}"
+        );
+        assert_eq!(
+            log.iter()
+                .filter(|l| l.starts_with("read"))
+                .collect::<Vec<_>>(),
+            ["read networkd @30s", "read nm @110s"]
+        );
+
+        let (ended, log) = drive_fallback_with_networkd(
+            vec![sign(30, NM_STARTS), sign(32, NM_LOST)],
+            vec![Ok(true)],
+            vec![Ok(idle())],
+            vec![(Duration::from_secs(5), Ok(vec!["nm0".to_owned()]))],
+            NETWORKD_STOP_GRACE * 20,
+        )
+        .await;
+        assert_eq!(ended, None, "{log:?}");
+        assert_eq!(
+            log.iter()
+                .filter(|l| l.starts_with("read"))
+                .collect::<Vec<_>>(),
+            ["read networkd @30s", "read nm @30s"]
+        );
     }
 
     /// networkd stopping while the watch checks it is a stop like any other:
@@ -5636,7 +5784,7 @@ mod tests {
     /// `(Stopped, NetworkdOwned) → Running` and its row does.
     #[test]
     fn the_fallback_rule() {
-        use OwnerSign::{Hole, NetworkdLost, NetworkdOwned, NmOwned};
+        use OwnerSign::{Hole, NetworkdLost, NetworkdOwned, NmLost, NmOwned};
 
         let now = tokio::time::Instant::now();
         let grace = NETWORKD_STOP_GRACE;
@@ -5704,6 +5852,14 @@ mod tests {
             ),
             (Fallback::ReadNmForIdle, NetworkdOwned, check),
             (Fallback::ReadNmForIdle, NmOwned, check),
+            (check, NmLost, Fallback::Running),
+            (rechecking, NmLost, Fallback::Running),
+            (Fallback::ReadNmForIdle, NmLost, Fallback::Running),
+            (Fallback::Running, NmLost, Fallback::Running),
+            (stopped, NmLost, stopped),
+            (Fallback::ReadNm, NmLost, Fallback::ReadNm),
+            (Fallback::NmAbsent, NmLost, Fallback::NmAbsent),
+            (failed, NmLost, failed),
             (Fallback::ReadNmForIdle, Hole, check),
             (stopped, NetworkdOwned, check),
             (stopped, NetworkdLost, stopped),
@@ -5732,14 +5888,15 @@ mod tests {
     /// its name, moves the stop watch to, as a table (#1688): a link
     /// networkd manages keeps it; none, and none undecided, reads
     /// `NetworkManager`; an undecided one reads networkd again on the
-    /// takeover watch's back-off, counting one more; networkd not running
+    /// takeover watch's back-off, counting one more, and after
+    /// three re-reads in a row is read as none managed (#1718 review, LOW-2); networkd not running
     /// starts the grace period; another failure reads it again after the
     /// first interval, the count unchanged.
     ///
     /// **Falsification:** each arm of `Fallback::after_checking` changed
     /// fails its row here: read `NotYet` as `No` and the undecided rows read
-    /// `ReadNmForIdle`; drop the back-off and the third row's interval is
-    /// 10 s; reset the count on a failed read and the last row does.
+    /// `ReadNmForIdle`; let the undecided re-check run unbounded and the
+    /// fourth and fifth undecided rows read `RecheckNetworkd`; reset the count on a failed read and the last row does.
     #[test]
     fn the_check_of_a_networkd_beside_a_networkmanager_that_started() {
         let now = tokio::time::Instant::now();
@@ -5783,8 +5940,14 @@ mod tests {
             (
                 read(vec![unmanaged("lo"), pending("eth0")]),
                 3,
-                recheck(NETWORKD_RECHECK_SLOW, 4),
+                Fallback::ReadNmForIdle,
                 "a pending link, fourth",
+            ),
+            (
+                read(vec![unmanaged("lo"), unread("eth0")]),
+                7,
+                Fallback::ReadNmForIdle,
+                "an unread link, eighth",
             ),
             (
                 not_running(),

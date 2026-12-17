@@ -71,10 +71,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::Duration as StdDuration;
 
-use chrono::{DateTime, Local, NaiveDate, Utc};
 use futures_signals::signal::{Mutable, Signal};
 use hytte_ecal::sys::ECalClientSourceType;
-use hytte_ecal::{CalClient, EventInstance, Registry, Source};
+use hytte_ecal::{CalClient, EventInstance, Registry};
 use hytte_reactive::{Service, registry, spawn_supervised};
 use icalendar::{Calendar, CalendarComponent, Component, EventLike, EventStatus};
 
@@ -88,6 +87,12 @@ use crate::eds_retry::{
 
 /// One upcoming calendar event ready for rendering. Times are normalised
 /// to local time at parse time so the UI never re-runs timezone math.
+///
+/// `start` and `end` are jiff's since #1696 (chrono's `DateTime<Local>`
+/// before). Each is the instant in the viewer's zone the pass that read it
+/// had ([`fresh_system_zone`]), so its wall clock (`date()`, `%H:%M`) reads in
+/// that zone, as the chrono value read in the offset it was built with.
+/// Equality and order compare the instants alone, as chrono's did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CalendarEvent {
     /// VEVENT UID. Stable across edits to the same event; used by future
@@ -95,11 +100,12 @@ pub struct CalendarEvent {
     pub uid: String,
     /// SUMMARY field, trimmed. Empty SUMMARYs become `"(no title)"`.
     pub summary: String,
-    /// Local-time start. For all-day events this is midnight on the date.
-    pub start: DateTime<Local>,
+    /// Local-time start. For all-day events this is the first instant of the
+    /// date ([`local_midnight`]).
+    pub start: jiff::ZonedDateTime,
     /// Local-time end. For all-day events this is the end-of-day boundary
     /// derived from DTEND or DTSTART+1d.
-    pub end: DateTime<Local>,
+    pub end: jiff::ZonedDateTime,
     /// LOCATION field if present and non-empty.
     pub location: Option<String>,
     /// True when DTSTART was a DATE (no time-of-day). Drives the "All day"
@@ -379,66 +385,104 @@ impl Worker {
         let viewed = *VIEWED_MONTH
             .lock()
             .expect("calendar VIEWED_MONTH lock poisoned");
-        let (zone, scan_start, scan_end) = begin_pass(viewed);
-
-        let start_unix = scan_start.as_second();
-        let end_unix = scan_end.as_second();
-        // `CalendarEvent` still holds chrono's `DateTime<Local>` (#1696 moves
-        // it), so the window's start is compared in that type. A start chrono
-        // cannot hold keeps every event.
-        let window_start = local_datetime(scan_start)
-            .unwrap_or_else(|| DateTime::<Utc>::MIN_UTC.with_timezone(&Local));
 
         // Re-read the source list each pass so a calendar added/removed at
         // runtime (e.g. a new Nextcloud calendar discovered under the
         // collection source) is picked up without a restart.
-        let sources = self.registry.calendars();
+        let sources: Vec<PassSource> = self
+            .registry
+            .calendars()
+            .iter()
+            .map(|src| PassSource {
+                uid: src.uid(),
+                name: src.display_name(),
+                // Read once per source per scan, not once per instance — the
+                // colour is a property of the source, and every event it
+                // yields carries the same one.
+                color: src.color(),
+            })
+            .collect();
         // Drop cached clients for sources that no longer exist — a removed
         // calendar's handle would otherwise sit dead in the cache forever
         // (#432).
-        let live: HashSet<String> = sources.iter().map(Source::uid).collect();
-        self.clients.retain(|uid, _| live.contains(uid));
-        let mut failed = 0usize;
-        let mut out: Vec<CalendarEvent> = Vec::new();
-        for src in &sources {
-            let source_uid = src.uid();
-            let calendar_name = src.display_name();
-            // Read once per source per scan, not once per instance — the
-            // colour is a property of the source, and every event it yields
-            // carries the same one.
-            let calendar_color = src.color();
-            // Ask libecal to EXPAND every component over the window: each
-            // recurring event yields one instance per occurrence inside
-            // [start_unix, end_unix), with authoritative per-instance
-            // start/end (RRULE/RDATE applied, EXDATE removed). Non-recurring
-            // events come back as a single instance. This replaces the old
-            // `get_object_strings("#t")` master-only path — see the
-            // module-level "Recurrence expansion" note (#29).
-            let instances = match self.instances(&source_uid, start_unix, end_unix, &zone) {
-                Ok(v) => v,
-                Err(e) => {
-                    tracing::warn!(source = %source_uid, error = %e, "calendar: source scan failed; will reconnect on the next refresh");
-                    failed += 1;
-                    continue;
-                }
-            };
-            out.extend(source_instances_to_events(
-                &instances,
-                &calendar_name,
-                calendar_color.as_deref(),
-                window_start,
-                out.len(),
-                &zone,
-            ));
-        }
+        let live: HashSet<&str> = sources.iter().map(|src| src.uid.as_str()).collect();
+        self.clients.retain(|uid, _| live.contains(uid.as_str()));
+        let (out, failed) = scan_pass(viewed, &sources, |uid, start, end, zone| {
+            self.instances(uid, start, end, zone)
+        });
         // Every source failing repeatedly means the registry session itself
         // is likely dead — schedule a full rebuild (#432).
         if self.failure_streak.record(sources.len(), failed) {
             self.rebuild_pending = true;
         }
-        out.sort_by_key(|e| e.start);
         out
     }
+}
+
+/// One calendar source as a pass reads it: what [`Worker::scan_all`] takes off
+/// each [`hytte_ecal::Source`] before the pass, so [`scan_pass`] runs without
+/// a live EDS.
+struct PassSource {
+    /// The source's UID, which [`Worker::instances`] connects by.
+    uid: String,
+    /// Its `DisplayName=`, every event's [`CalendarEvent::calendar_name`].
+    name: String,
+    /// Its `[Calendar] Color=`, every event's
+    /// [`CalendarEvent::calendar_color`] (#1223 item 1).
+    color: Option<String>,
+}
+
+/// One calendar pass over `sources`, sorted ascending by start, and how many
+/// sources failed. `instances` is [`Worker::instances`]: a source's expanded
+/// instances over `[start, end)`, its floating times read in the zone handed.
+///
+/// The pass reads the viewer's zone once ([`begin_pass`]) and hands **that**
+/// zone to every source it asks about and to every event it builds, never the
+/// system zone: jiff's cache of the system zone is process-wide, so a reset
+/// by another thread (the tasks pass, the due picker, the clock's tick) can
+/// land between two sources, and a second read would split the pass across
+/// two zones (#1703 review). Pinned by
+/// `local_midnight_local_tests::a_pass_hands_its_one_zone_to_every_source_and_event`,
+/// whose child moves the system zone in the middle of a pass; out of
+/// [`Worker::scan_all`] so that needs no EDS (#1703 re-review: there,
+/// passing `TimeZone::system()` instead stayed green).
+fn scan_pass(
+    viewed: Option<(i32, u32)>,
+    sources: &[PassSource],
+    mut instances: impl FnMut(&str, i64, i64, &jiff::tz::TimeZone) -> anyhow::Result<Vec<EventInstance>>,
+) -> (Vec<CalendarEvent>, usize) {
+    let (zone, scan_start, scan_end) = begin_pass(viewed);
+    let start_unix = scan_start.as_second();
+    let end_unix = scan_end.as_second();
+    let mut failed = 0usize;
+    let mut out: Vec<CalendarEvent> = Vec::new();
+    for src in sources {
+        // Ask libecal to EXPAND every component over the window: each
+        // recurring event yields one instance per occurrence inside
+        // [start_unix, end_unix), with authoritative per-instance
+        // start/end (RRULE/RDATE applied, EXDATE removed). Non-recurring
+        // events come back as a single instance. This replaces the old
+        // `get_object_strings("#t")` master-only path — see the
+        // module-level "Recurrence expansion" note (#29).
+        let found = match instances(&src.uid, start_unix, end_unix, &zone) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(source = %src.uid, error = %e, "calendar: source scan failed; will reconnect on the next refresh");
+                failed += 1;
+                continue;
+            }
+        };
+        out.extend(source_instances_to_events(
+            &found,
+            &src.name,
+            src.color.as_deref(),
+            scan_start,
+            out.len(),
+            &zone,
+        ));
+    }
+    out.sort_by(|a, b| a.start.cmp(&b.start));
+    (out, failed)
 }
 
 /// The viewer's zone as the host has it now: jiff's
@@ -446,15 +490,20 @@ impl Worker {
 /// cached. A calendar or tasks pass reads it once, at its start, and hands it
 /// down to every item; so does the due picker, once per save.
 ///
-/// **Reread.** jiff keeps the system zone it last read for up to 5 minutes,
-/// while chrono's `Local`, which [`CalendarEvent`] and
-/// [`Task`](crate::tasks::Task) still hold until #1696, rereads it about once
-/// a second. Across a host time-zone change the two would disagree for those
-/// minutes, an instant computed in the old zone and shown in the new one: the
-/// #1703 review moved a running shell from Berlin to New York and saw an
-/// all-day event land on the day before, a floating 09:00 show at 03:00 and
-/// the due picker store an already-overdue "Today". So this drops jiff's cache
-/// (`reset_system_time_zone_cache`) before it reads.
+/// **Reread.** jiff keeps the system zone it last read for up to 5 minutes.
+/// Until #1696 [`CalendarEvent`] and [`Task`](crate::tasks::Task) were shown
+/// through chrono's `Local`, which rereads it about once a second, so across a
+/// host time-zone change the two disagreed for those minutes, an instant
+/// computed in the old zone and shown in the new one: the #1703 review moved a
+/// running shell from Berlin to New York and saw an all-day event land on the
+/// day before, a floating 09:00 show at 03:00 and the due picker store an
+/// already-overdue "Today". Both are jiff now and carry the zone they were
+/// read in, but a stale read would still put a host's zone change up to 5
+/// minutes behind, so this drops jiff's cache
+/// (`reset_system_time_zone_cache`) before it reads. The calendar drawer and
+/// the due picker read it too (`widgets::calendar::zoned_now` in
+/// `trollshell`), once per refresh or pick; the drawer's clock refreshes once
+/// a minute.
 ///
 /// **Once, handed down.** That cache is process-wide, and so is a reset of it:
 /// another thread's (another pass, the due picker, the clock's tick), or its
@@ -544,9 +593,10 @@ fn scan_window(
 /// so the synthesised UIDs [`instance_to_calendar_event`] mints for
 /// UID-less components stay unique across sources.
 ///
-/// Hoisted out of [`Worker::scan_all`]'s loop to give "the colour is read once
-/// per source per scan and threaded onto *every* event that source yields" a
-/// pure home a test can call: dropping `calendar_color` on the way in fails
+/// Hoisted out of the pass's loop (then in [`Worker::scan_all`], now in
+/// [`scan_pass`]) to give "the colour is read once per source per scan and
+/// threaded onto *every* event that source yields" a pure home a test can
+/// call: dropping `calendar_color` on the way in fails
 /// `every_event_of_a_source_carries_that_sources_colour`, where inside the loop
 /// it was green (#1223 review, MED-4).
 ///
@@ -559,7 +609,7 @@ fn source_instances_to_events(
     instances: &[EventInstance],
     calendar_name: &str,
     calendar_color: Option<&str>,
-    window_start: DateTime<Local>,
+    window_start: jiff::Timestamp,
     base_index: usize,
     viewer: &jiff::tz::TimeZone,
 ) -> Vec<CalendarEvent> {
@@ -602,7 +652,7 @@ fn instance_to_calendar_event(
     inst: &EventInstance,
     calendar_name: &str,
     calendar_color: Option<&str>,
-    window_start: DateTime<Local>,
+    window_start: jiff::Timestamp,
     anon_index: usize,
     viewer: &jiff::tz::TimeZone,
 ) -> Option<CalendarEvent> {
@@ -612,20 +662,16 @@ fn instance_to_calendar_event(
     // the row isn't a coincident edge — same spirit as the raw-parse path.
     let raw_end = unix_to_zone(inst.end_unix, inst.all_day, viewer)?;
     let end = if raw_end > start {
-        raw_end.timestamp()
+        raw_end
     } else if inst.all_day {
-        next_day_start(&start).timestamp()
+        next_day_start(&start)
     } else {
         start
             .timestamp()
             .saturating_add(jiff::SignedDuration::from_hours(1))
             .unwrap_or(jiff::Timestamp::MAX)
+            .to_zoned_datetime(viewer.clone())
     };
-    // `CalendarEvent` still holds chrono's `DateTime<Local>` (#1696 moves it).
-    // The instants carry over as they are: a plain UTC → local reading, with
-    // no wall clock and so no DST choice left to make.
-    let start = local_datetime(start.timestamp())?;
-    let end = local_datetime(end)?;
 
     // Drop only if the event ended before the scan window start.
     // This is always a no-op for a forward-only window (window_start == now,
@@ -634,7 +680,7 @@ fn instance_to_calendar_event(
     // For a past-covering window (viewed month), past events within the
     // grid are kept; events before the grid start are already excluded by
     // the generate_instances call itself.
-    if end < window_start {
+    if end.timestamp() < window_start {
         return None;
     }
 
@@ -684,13 +730,20 @@ fn instance_to_calendar_event(
 ///
 /// Total: it never panics, for any date and zone. Where the day's start is
 /// not an instant jiff can represent, at the far ends of its range, this
-/// answers the nearest one it can. jiff has one other error here, which is
-/// not a range error and which a well-formed zone never gives: its search for
+/// answers the nearest one it can: jiff's first instant for a day that starts
+/// at or before it, its last for one that starts after it.
+///
+/// jiff has one other error here, which is not a range error: its search for
 /// the transition a skipped midnight falls in can come back empty
-/// (`StartOfDayInGap`). Saturating that would start a 2026 day in 9999, so
-/// midnight's `compatible` reading comes first there (the offset before the
-/// gap, an instant on that day), and only a reading that is itself out of
-/// range saturates.
+/// (`StartOfDayInGap`). POSIX rules build it at both ends of the range (the
+/// #1703 re-review), where that transition is itself past the end, and there
+/// the day's start is out of range too, so the same nearest instant answers
+/// (pinned by `a_skipped_midnight_at_either_end_of_the_range_starts_at_the_nearest_instant`).
+/// Inside the range no zone a test can build gives it (the #1703 review saw
+/// none in about 2.9 million tzdb days, and the tzdb midnight sweep below
+/// would fail on one); were one to, saturating would start a 2026 day in
+/// 9999, so midnight's `compatible` reading answers instead (the offset
+/// before the gap, an instant on that day).
 ///
 /// The sites it replaced each lost a day on one of these (#1554): `.single()`
 /// is `None` on a fold, which dropped a task's due date or an all-day event;
@@ -702,30 +755,34 @@ fn instance_to_calendar_event(
 /// jiff's `start_of_day` reads the zone's own transitions instead.
 #[must_use]
 pub fn local_midnight(date: jiff::civil::Date, tz: &jiff::tz::TimeZone) -> jiff::ZonedDateTime {
-    date.to_zoned_datetime(tz.clone())
-        // jiff's `start_of_day` fails on range at the ends of the calendar, and
-        // with `StartOfDayInGap` where its walk back from a skipped midnight
-        // finds no transition into the post-gap offset. A well-formed zone
-        // never gives the second (the #1703 review saw none in about 2.9
-        // million tzdb days, and the tzdb midnight sweep below would fail on
-        // one), and no test here can build a zone that does, so this arm is
-        // argued rather than pinned (#1703 review): in a gap, the `compatible`
-        // reading is midnight read with the offset before the gap, a later
-        // time on that day (the next day's start for a whole skipped day);
-        // and where `start_of_day` failed on range, it is the same instant or
-        // past the same end, so it fails too and the day saturates as before.
-        .or_else(|_| {
-            tz.to_ambiguous_zoned_datetime(date.to_datetime(jiff::civil::Time::midnight()))
-                .compatible()
-        })
-        .unwrap_or_else(|_| {
-            let nearest = if date.year() < 0 {
-                jiff::Timestamp::MIN
-            } else {
-                jiff::Timestamp::MAX
-            };
-            nearest.to_zoned_datetime(tz.clone())
-        })
+    date.to_zoned_datetime(tz.clone()).unwrap_or_else(|_| {
+        // jiff's `start_of_day` fails on range where the day starts past an
+        // end of the range, and with `StartOfDayInGap` where its walk back
+        // from a skipped midnight finds no transition into the post-gap
+        // offset. Where the first instant jiff has already reads the day (or
+        // a later one), the day started at or before it; where the last one
+        // still reads an earlier day, the day starts after it. Either way the
+        // nearest instant is that end, for both errors (#1703 re-review: the
+        // `compatible` reading came first, and at the start of the range it
+        // answered midnight read with the pre-gap offset, up to the gap's
+        // length after the first instant jiff has, which reads the day).
+        let first = jiff::Timestamp::MIN.to_zoned_datetime(tz.clone());
+        if first.date() >= date {
+            return first;
+        }
+        let last = jiff::Timestamp::MAX.to_zoned_datetime(tz.clone());
+        if last.date() < date {
+            return last;
+        }
+        // Inside the range only `StartOfDayInGap`, which no zone a test can
+        // build gives there, so this arm is argued rather than pinned (#1703
+        // review): the `compatible` reading is midnight read with the offset
+        // before the gap, a later time on that day (the next day's start for
+        // a whole skipped day).
+        tz.to_ambiguous_zoned_datetime(date.to_datetime(jiff::civil::Time::midnight()))
+            .compatible()
+            .unwrap_or_else(|_| if date.year() < 0 { first } else { last })
+    })
 }
 
 /// The first instant of the calendar day after `start`'s, by
@@ -758,14 +815,18 @@ fn next_day_start(start: &jiff::ZonedDateTime) -> jiff::ZonedDateTime {
 /// The zone is a parameter, so the all-day anchor can be tested against a
 /// real DST rule without touching the process-wide `TZ`, and so a pass reads
 /// every instance in one zone. Until the #1703 review each instance read
-/// jiff's system zone itself (`unix_to_local`). `None` only for a timestamp
-/// outside jiff's range, which ends at 9999-12-30T22:00Z so that every
-/// instant has a civil reading in every offset: an all-day instance on
-/// 9999-12-31, which libecal hands back as that day's midnight UTC, is past
-/// it and dropped (chrono's `DateTime` held it until #1694; #1703 review).
-/// The all-day arm was
+/// jiff's system zone itself (`unix_to_local`). The all-day arm was
 /// `.single()`, which is `None` when the date's midnight happens twice
 /// (Havana's November fall-back), and that dropped the event (#1554).
+///
+/// `None` only for a timestamp outside jiff's range, which ends at
+/// 9999-12-30T22:00Z so that every instant has a civil reading in every
+/// offset. libecal hands a DATE back as that day's midnight UTC, so the last
+/// two days lose their all-day events (chrono's `DateTime` held both until
+/// #1694; #1703 review and re-review): one on 9999-12-31 starts past the end,
+/// and one on 9999-12-30 starts inside it but ends at 9999-12-31's midnight
+/// UTC, past it, and [`instance_to_calendar_event`] reads the end here too.
+/// Pinned by `an_all_day_event_on_either_of_the_last_two_days_is_dropped`.
 fn unix_to_zone(unix: i64, all_day: bool, tz: &jiff::tz::TimeZone) -> Option<jiff::ZonedDateTime> {
     let at = jiff::Timestamp::from_second(unix).ok()?;
     if all_day {
@@ -774,20 +835,6 @@ fn unix_to_zone(unix: i64, all_day: bool, tz: &jiff::tz::TimeZone) -> Option<jif
     } else {
         Some(at.to_zoned_datetime(tz.clone()))
     }
-}
-
-/// `at` as chrono's `DateTime<Local>`, the type [`CalendarEvent`] and
-/// [`Task`](crate::tasks::Task) still hold until #1696 moves them to jiff. A
-/// plain UTC → local reading: an instant has one wall clock, so there is no
-/// DST choice left to make here. `None` outside chrono's range.
-pub(crate) fn local_datetime(at: jiff::Timestamp) -> Option<DateTime<Local>> {
-    // jiff gives a negative instant's fraction the instant's sign; chrono
-    // wants it non-negative, with the second below.
-    let (secs, nanos) = match at.subsec_nanosecond() {
-        nanos if nanos < 0 => (at.as_second().checked_sub(1)?, nanos + 1_000_000_000),
-        nanos => (at.as_second(), nanos),
-    };
-    DateTime::from_timestamp(secs, u32::try_from(nanos).ok()?).map(|utc| utc.with_timezone(&Local))
 }
 
 /// Per-component metadata pulled out of an instance's iCal serialisation —
@@ -891,24 +938,34 @@ fn run_worker(rx: &mpsc::Receiver<()>, writer: &Mutable<Vec<CalendarEvent>>) {
 /// Format an event's start (and optionally end) for an `AdwActionRow`
 /// subtitle. Public so the page can use it without re-implementing the
 /// rules; format choices match the user-visible spec in the task brief.
+///
+/// "Today" is read in the zone the event's own times are in (the pass's,
+/// [`fresh_system_zone`]), so both sides of "Today"/"Tomorrow" are one zone's
+/// dates even just after a host time-zone change, before the next pass. Until
+/// #1696 it was chrono's `Local`, read afresh, against dates read in the
+/// offset the pass had.
 #[must_use]
 pub fn format_when(event: &CalendarEvent) -> String {
-    format_when_on(event, Local::now().date_naive())
+    let today = jiff::Timestamp::now()
+        .to_zoned_datetime(event.start.time_zone().clone())
+        .date();
+    format_when_on(event, today)
 }
 
 /// [`format_when`] with "today" supplied, so the labels can be tested
 /// without depending on the real date. Everything here is calendar-date
-/// arithmetic on [`NaiveDate`]s, never elapsed time, so the length of a DST
-/// day cannot shift a label.
-fn format_when_on(event: &CalendarEvent, today: NaiveDate) -> String {
-    let start_date = event.start.date_naive();
-    let end_date = event.end.date_naive();
+/// arithmetic on [`jiff::civil::Date`]s, never elapsed time, so the length of
+/// a DST day cannot shift a label. Byte for byte what the chrono version
+/// wrote (#1696): `format_when_matches_the_chrono_labels_literally`.
+fn format_when_on(event: &CalendarEvent, today: jiff::civil::Date) -> String {
+    let start_date = event.start.date();
+    let end_date = event.end.date();
 
     if event.all_day {
         // iCal DTEND for DATE-typed events is exclusive (the day *after*
         // the last day). Subtract 1 day to recover the inclusive last-day
         // for display.
-        let inclusive_end = end_date - chrono::Duration::days(1);
+        let inclusive_end = end_date.yesterday().unwrap_or(end_date);
         if inclusive_end > start_date {
             return format!(
                 "All day, {} \u{2192} {}",
@@ -920,16 +977,16 @@ fn format_when_on(event: &CalendarEvent, today: NaiveDate) -> String {
     }
 
     let start_label = short_date(start_date, today);
-    let start_hm = event.start.format("%H:%M");
+    let start_hm = event.start.strftime("%H:%M");
     if start_date == end_date {
-        let end_hm = event.end.format("%H:%M");
+        let end_hm = event.end.strftime("%H:%M");
         return format!("{start_label} {start_hm}\u{2013}{end_hm}");
     }
 
     // Multi-day timed event: show both endpoints so a Sat 09:00 → Mon
     // 17:00 conference doesn't lose its Monday.
     let end_label = short_date(end_date, today);
-    let end_hm = event.end.format("%H:%M");
+    let end_hm = event.end.strftime("%H:%M");
     format!("{start_label} {start_hm} \u{2192} {end_label} {end_hm}")
 }
 
@@ -940,9 +997,11 @@ fn format_when_on(event: &CalendarEvent, today: NaiveDate) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{Duration, NaiveTime, TimeZone};
+    use jiff::civil::{Date, Time, date};
+    use jiff::tz::TimeZone;
+    use jiff::{SignedDuration, Timestamp, ZonedDateTime};
 
-    fn ev_at(start: DateTime<Local>, end: DateTime<Local>, all_day: bool) -> CalendarEvent {
+    fn ev_at(start: ZonedDateTime, end: ZonedDateTime, all_day: bool) -> CalendarEvent {
         CalendarEvent {
             uid: "u".into(),
             summary: "s".into(),
@@ -955,22 +1014,22 @@ mod tests {
         }
     }
 
+    /// `at` moved by `hours` of elapsed time.
+    fn plus(at: Timestamp, hours: i64) -> Timestamp {
+        at.checked_add(SignedDuration::from_hours(hours)).unwrap()
+    }
+
     /// Build an `EventInstance` from a UID/summary plus explicit instance
     /// bounds — mirrors what libecal's expansion hands the worker.
-    fn inst(
-        uid: &str,
-        summary: &str,
-        start: DateTime<Local>,
-        end: DateTime<Local>,
-    ) -> EventInstance {
+    fn inst(uid: &str, summary: &str, start: Timestamp, end: Timestamp) -> EventInstance {
         let ical = format!(
             "BEGIN:VEVENT\r\nUID:{uid}\r\nSUMMARY:{summary}\r\nDTSTART:{}\r\nEND:VEVENT\r\n",
-            start.naive_utc().format("%Y%m%dT%H%M%SZ"),
+            start.strftime("%Y%m%dT%H%M%SZ"),
         );
         EventInstance {
             ical: ical.into(),
-            start_unix: start.timestamp(),
-            end_unix: end.timestamp(),
+            start_unix: start.as_second(),
+            end_unix: end.as_second(),
             all_day: false,
         }
     }
@@ -980,18 +1039,18 @@ mod tests {
         // The instance's embedded DTSTART is the SERIES ORIGIN (2 days ago);
         // the authoritative occurrence is in two days. The CalendarEvent must
         // follow the instance bounds, not the embedded master DTSTART.
-        let now = Local::now();
-        let series_origin = now - Duration::days(2);
-        let occurrence = now + Duration::days(2);
+        let now = Timestamp::now();
+        let series_origin = plus(now, -48);
+        let occurrence = plus(now, 48);
         let ical = format!(
             "BEGIN:VEVENT\r\nUID:daily-1\r\nSUMMARY:Standup\r\nDTSTART:{}\r\n\
              RRULE:FREQ=DAILY\r\nEND:VEVENT\r\n",
-            series_origin.naive_utc().format("%Y%m%dT%H%M%SZ"),
+            series_origin.strftime("%Y%m%dT%H%M%SZ"),
         );
         let instance = EventInstance {
             ical: ical.into(),
-            start_unix: occurrence.timestamp(),
-            end_unix: (occurrence + Duration::hours(1)).timestamp(),
+            start_unix: occurrence.as_second(),
+            end_unix: plus(occurrence, 1).as_second(),
             all_day: false,
         };
         // window_start is now - 1h (simulates a past-covering window)
@@ -999,15 +1058,19 @@ mod tests {
             &instance,
             "test-cal",
             None,
-            now - Duration::hours(1),
+            plus(now, -1),
             0,
-            &jiff::tz::TimeZone::system(),
+            &TimeZone::system(),
         )
         .expect("occurrence is in-window");
         assert_eq!(ev.summary, "Standup");
         assert!(ev.uid.starts_with("daily-1@"), "uid was {}", ev.uid);
         // Within a second of the occurrence start, not the series origin.
-        assert!((ev.start - occurrence).num_seconds().abs() <= 1);
+        assert!(
+            (ev.start.timestamp().as_second() - occurrence.as_second()).abs() <= 1,
+            "{} vs {occurrence}",
+            ev.start
+        );
         assert_eq!(ev.calendar_name, "test-cal");
         // A source with no `[Calendar] Color=` yields no colour — the UI then
         // falls back to its name-hashed palette (#1223 item 1).
@@ -1019,28 +1082,28 @@ mod tests {
     /// property of the source rather than of the instance.
     #[test]
     fn instance_carries_the_sources_colour_when_it_has_one() {
-        let now = Local::now();
-        let day1 = now + Duration::days(1);
-        let day2 = now + Duration::days(2);
+        let now = Timestamp::now();
+        let day1 = plus(now, 24);
+        let day2 = plus(now, 48);
 
         let coloured = instance_to_calendar_event(
-            &inst("series", "Daily", day1, day1 + Duration::hours(1)),
+            &inst("series", "Daily", day1, plus(day1, 1)),
             "cal",
             Some("#ff8800"),
             now,
             0,
-            &jiff::tz::TimeZone::system(),
+            &TimeZone::system(),
         )
         .expect("in-window");
         assert_eq!(coloured.calendar_color.as_deref(), Some("#ff8800"));
 
         let also_coloured = instance_to_calendar_event(
-            &inst("series", "Daily", day2, day2 + Duration::hours(1)),
+            &inst("series", "Daily", day2, plus(day2, 1)),
             "cal",
             Some("#ff8800"),
             now,
             1,
-            &jiff::tz::TimeZone::system(),
+            &TimeZone::system(),
         )
         .expect("in-window");
         assert_eq!(also_coloured.calendar_color.as_deref(), Some("#ff8800"));
@@ -1048,31 +1111,31 @@ mod tests {
         // Same instance, colourless source: `None` stays `None` — the whole
         // fallback contract the widget relies on.
         let plain = instance_to_calendar_event(
-            &inst("series", "Daily", day1, day1 + Duration::hours(1)),
+            &inst("series", "Daily", day1, plus(day1, 1)),
             "cal",
             None,
             now,
             0,
-            &jiff::tz::TimeZone::system(),
+            &TimeZone::system(),
         )
         .expect("in-window");
         assert_eq!(plain.calendar_color, None);
     }
 
     /// Every event a source yields in one scan carries **that source's**
-    /// colour — the fan-out `scan_all` performs, with the colour read once per
+    /// colour — the fan-out `scan_pass` performs, with the colour read once per
     /// source and threaded onto each instance. Dropping the argument on the way
     /// through was green before this existed (#1223 review, MED-4); the
     /// `base_index` assertion keeps the anon-UID counter honest across sources
     /// at the same time.
     #[test]
     fn every_event_of_a_source_carries_that_sources_colour() {
-        let now = Local::now();
-        let day1 = now + Duration::days(1);
-        let day2 = now + Duration::days(2);
+        let now = Timestamp::now();
+        let day1 = plus(now, 24);
+        let day2 = plus(now, 48);
         let instances = vec![
-            inst("series", "Daily", day1, day1 + Duration::hours(1)),
-            inst("series", "Daily", day2, day2 + Duration::hours(1)),
+            inst("series", "Daily", day1, plus(day1, 1)),
+            inst("series", "Daily", day2, plus(day2, 1)),
         ];
 
         let coloured = source_instances_to_events(
@@ -1081,7 +1144,7 @@ mod tests {
             Some("#ff8800"),
             now,
             0,
-            &jiff::tz::TimeZone::system(),
+            &TimeZone::system(),
         );
         assert_eq!(coloured.len(), 2, "both occurrences are in-window");
         for ev in &coloured {
@@ -1101,7 +1164,7 @@ mod tests {
             None,
             now,
             coloured.len(),
-            &jiff::tz::TimeZone::system(),
+            &TimeZone::system(),
         );
         assert_eq!(plain.len(), 2);
         assert!(
@@ -1115,14 +1178,12 @@ mod tests {
         // can tell them apart.
         let anon = vec![EventInstance {
             ical: "BEGIN:VEVENT\r\nSUMMARY:Anon\r\nEND:VEVENT\r\n".into(),
-            start_unix: day1.timestamp(),
-            end_unix: (day1 + Duration::hours(1)).timestamp(),
+            start_unix: day1.as_second(),
+            end_unix: plus(day1, 1).as_second(),
             all_day: false,
         }];
-        let first =
-            source_instances_to_events(&anon, "Work", None, now, 0, &jiff::tz::TimeZone::system());
-        let second =
-            source_instances_to_events(&anon, "Work", None, now, 7, &jiff::tz::TimeZone::system());
+        let first = source_instances_to_events(&anon, "Work", None, now, 0, &TimeZone::system());
+        let second = source_instances_to_events(&anon, "Work", None, now, 7, &TimeZone::system());
         assert!(
             first[0].uid.starts_with("anon:Work:0@"),
             "uid was {}",
@@ -1140,40 +1201,46 @@ mod tests {
     /// test process is not in, and one with no length of its own ends at the
     /// next midnight there. Each instance used to read jiff's system zone
     /// itself, whose process-wide cache another thread can reset between two
-    /// of them, so one pass could read two zones.
+    /// of them, so one pass could read two zones. Since #1696 the events also
+    /// carry that zone, so they show in it.
     #[test]
     fn every_instance_of_a_pass_is_read_in_the_zone_it_was_handed() {
         let handed = jiff::tz::Offset::from_seconds(3 * 3_600 + 17 * 60)
             .unwrap()
             .to_time_zone();
-        let midnight_in = |tz: &jiff::tz::TimeZone, day: i8| {
-            tz.to_timestamp(jiff::civil::date(2026, 7, day).at(0, 0, 0, 0))
+        let midnight_in = |tz: &TimeZone, day: i8| {
+            tz.to_timestamp(date(2026, 7, day).at(0, 0, 0, 0))
                 .unwrap()
                 .as_second()
         };
         assert_ne!(
-            midnight_in(&jiff::tz::TimeZone::system(), 22),
+            midnight_in(&TimeZone::system(), 22),
             midnight_in(&handed, 22),
             "fixture: the system zone's midnight is another instant"
         );
         // libecal hands a DATE back as that date's midnight UTC.
         let all_day = |day: i8, end_day: i8| EventInstance {
             ical: format!("BEGIN:VEVENT\r\nUID:off-{day}\r\nSUMMARY:Off\r\nEND:VEVENT\r\n").into(),
-            start_unix: midnight_in(&jiff::tz::TimeZone::UTC, day),
-            end_unix: midnight_in(&jiff::tz::TimeZone::UTC, end_day),
+            start_unix: midnight_in(&TimeZone::UTC, day),
+            end_unix: midnight_in(&TimeZone::UTC, end_day),
             all_day: true,
         };
         let events = source_instances_to_events(
             &[all_day(22, 23), all_day(24, 24)],
             "Cal",
             None,
-            DateTime::<Utc>::MIN_UTC.with_timezone(&Local),
+            Timestamp::MIN,
             0,
             &handed,
         );
         let got: Vec<(i64, i64)> = events
             .iter()
-            .map(|e| (e.start.timestamp(), e.end.timestamp()))
+            .map(|e| {
+                (
+                    e.start.timestamp().as_second(),
+                    e.end.timestamp().as_second(),
+                )
+            })
             .collect();
         assert_eq!(
             got,
@@ -1182,31 +1249,42 @@ mod tests {
                 (midnight_in(&handed, 24), midnight_in(&handed, 25)),
             ]
         );
+        for e in &events {
+            assert_eq!(
+                (e.start.offset(), e.end.offset()),
+                (
+                    handed.to_offset(Timestamp::UNIX_EPOCH),
+                    handed.to_offset(Timestamp::UNIX_EPOCH)
+                ),
+                "an event shows in the zone it was read in"
+            );
+            assert_eq!(e.start.time(), Time::midnight());
+        }
     }
 
     #[test]
     fn instance_recurring_distinct_uids_per_occurrence() {
         // Two occurrences of one series (same UID) must produce DISTINCT
         // CalendarEvent uids so per-row identity holds.
-        let now = Local::now();
-        let day1 = now + Duration::days(1);
-        let day2 = now + Duration::days(2);
+        let now = Timestamp::now();
+        let day1 = plus(now, 24);
+        let day2 = plus(now, 48);
         let a = instance_to_calendar_event(
-            &inst("series", "Daily", day1, day1 + Duration::hours(1)),
+            &inst("series", "Daily", day1, plus(day1, 1)),
             "cal",
             None,
             now,
             0,
-            &jiff::tz::TimeZone::system(),
+            &TimeZone::system(),
         )
         .unwrap();
         let b = instance_to_calendar_event(
-            &inst("series", "Daily", day2, day2 + Duration::hours(1)),
+            &inst("series", "Daily", day2, plus(day2, 1)),
             "cal",
             None,
             now,
             1,
-            &jiff::tz::TimeZone::system(),
+            &TimeZone::system(),
         )
         .unwrap();
         assert_ne!(a.uid, b.uid);
@@ -1214,28 +1292,21 @@ mod tests {
 
     #[test]
     fn instance_skips_cancelled() {
-        let now = Local::now();
-        let start = now + Duration::days(1);
+        let now = Timestamp::now();
+        let start = plus(now, 24);
         let ical = format!(
             "BEGIN:VEVENT\r\nUID:cx\r\nSUMMARY:Off\r\nSTATUS:CANCELLED\r\nDTSTART:{}\r\nEND:VEVENT\r\n",
-            start.naive_utc().format("%Y%m%dT%H%M%SZ"),
+            start.strftime("%Y%m%dT%H%M%SZ"),
         );
         let instance = EventInstance {
             ical: ical.into(),
-            start_unix: start.timestamp(),
-            end_unix: (start + Duration::hours(1)).timestamp(),
+            start_unix: start.as_second(),
+            end_unix: plus(start, 1).as_second(),
             all_day: false,
         };
         assert!(
-            instance_to_calendar_event(
-                &instance,
-                "cal",
-                None,
-                now,
-                0,
-                &jiff::tz::TimeZone::system()
-            )
-            .is_none()
+            instance_to_calendar_event(&instance, "cal", None, now, 0, &TimeZone::system())
+                .is_none()
         );
     }
 
@@ -1244,18 +1315,18 @@ mod tests {
         // An occurrence that ended before `now` is KEPT when window_start is
         // set to a past time (i.e. the viewed-month window covers the past).
         // This is the #100 fix: past events in the viewed month must be kept.
-        let now = Local::now();
-        let start = now - Duration::days(2);
-        let end = now - Duration::days(2) + Duration::hours(1);
+        let now = Timestamp::now();
+        let start = plus(now, -48);
+        let end = plus(start, 1);
         // window_start is 3 days ago — the event falls inside the window.
-        let window_start = now - Duration::days(3);
+        let window_start = plus(now, -72);
         let ev = instance_to_calendar_event(
             &inst("past-visible", "Old", start, end),
             "cal",
             None,
             window_start,
             0,
-            &jiff::tz::TimeZone::system(),
+            &TimeZone::system(),
         );
         assert!(
             ev.is_some(),
@@ -1268,9 +1339,9 @@ mod tests {
         // An event that ended before window_start is always dropped.
         // In a forward-only window (window_start == now), this is the same
         // behaviour as before — the eds-nixos-test probe path is unaffected.
-        let now = Local::now();
-        let start = now - Duration::days(5);
-        let end = now - Duration::days(5) + Duration::hours(1);
+        let now = Timestamp::now();
+        let start = plus(now, -5 * 24);
+        let end = plus(start, 1);
         // window_start == now: event ended 5 days before the window start.
         assert!(
             instance_to_calendar_event(
@@ -1279,7 +1350,7 @@ mod tests {
                 None,
                 now,
                 0,
-                &jiff::tz::TimeZone::system()
+                &TimeZone::system()
             )
             .is_none(),
             "event before window_start must be dropped"
@@ -1290,16 +1361,16 @@ mod tests {
     fn instance_keeps_ongoing_multiday() {
         // Started in the past but still running ⇒ kept (the "hasn't ended"
         // half of the window check).
-        let now = Local::now();
-        let start = now - Duration::days(1);
-        let end = now + Duration::days(1);
+        let now = Timestamp::now();
+        let start = plus(now, -24);
+        let end = plus(now, 24);
         let ev = instance_to_calendar_event(
             &inst("ongoing", "Trip", start, end),
             "cal",
             None,
             now,
             0,
-            &jiff::tz::TimeZone::system(),
+            &TimeZone::system(),
         )
         .expect("still running");
         assert_eq!(ev.summary, "Trip");
@@ -1308,49 +1379,86 @@ mod tests {
     #[test]
     fn instance_zero_length_gets_fabricated_end() {
         // libecal can hand back end == start for a DATE-TIME with no DTEND.
-        let now = Local::now();
-        let start = now + Duration::days(1);
+        let now = Timestamp::now();
+        let start = plus(now, 24);
         let ev = instance_to_calendar_event(
             &inst("z", "Ping", start, start),
             "cal",
             None,
             now,
             0,
-            &jiff::tz::TimeZone::system(),
+            &TimeZone::system(),
         )
         .expect("in-window");
-        assert_eq!(ev.end - ev.start, Duration::hours(1));
+        assert_eq!(
+            ev.start.timestamp().duration_until(ev.end.timestamp()),
+            SignedDuration::from_hours(1)
+        );
     }
 
     #[test]
     fn instance_all_day_anchors_local_midnight() {
-        let now = Local::now();
-        let date = (now + Duration::days(1)).date_naive();
-        let midnight_utc = date
-            .and_time(NaiveTime::from_hms_opt(0, 0, 0).unwrap())
-            .and_utc();
+        let now = Timestamp::now();
+        let date = plus(now, 24).to_zoned_datetime(TimeZone::system()).date();
+        let midnight_utc = jiff::tz::Offset::UTC
+            .to_timestamp(date.to_datetime(Time::midnight()))
+            .unwrap();
         let instance = EventInstance {
             ical: format!(
                 "BEGIN:VEVENT\r\nUID:ad\r\nSUMMARY:Holiday\r\nDTSTART;VALUE=DATE:{}\r\nEND:VEVENT\r\n",
-                date.format("%Y%m%d"),
+                date.strftime("%Y%m%d"),
             )
             .into(),
-            start_unix: midnight_utc.timestamp(),
-            end_unix: midnight_utc.timestamp(),
+            start_unix: midnight_utc.as_second(),
+            end_unix: midnight_utc.as_second(),
             all_day: true,
         };
-        let ev = instance_to_calendar_event(
-            &instance,
-            "cal",
-            None,
-            now,
-            0,
-            &jiff::tz::TimeZone::system(),
-        )
-        .expect("in-window");
+        let ev = instance_to_calendar_event(&instance, "cal", None, now, 0, &TimeZone::system())
+            .expect("in-window");
         assert!(ev.all_day);
-        assert_eq!(ev.start.time(), NaiveTime::from_hms_opt(0, 0, 0).unwrap());
-        assert_eq!(ev.start.date_naive(), date);
+        assert_eq!(ev.start.time(), Time::midnight());
+        assert_eq!(ev.start.date(), date);
+    }
+
+    /// libecal hands a DATE back as that day's midnight UTC, and jiff's range
+    /// ends at 9999-12-30T22:00Z (#1703 re-review): an all-day event on
+    /// 9999-12-31 starts past the end, and one on 9999-12-30 ends past it, so
+    /// both are dropped, while one on 9999-12-29 is kept. chrono's range held
+    /// all three until #1694; the doc at [`unix_to_zone`] says so.
+    #[test]
+    fn an_all_day_event_on_either_of_the_last_two_days_is_dropped() {
+        // Midnight UTC of a December 9999 day, counted without a `Timestamp`,
+        // which cannot hold the last one.
+        let midnight = |day: i8| {
+            date(9999, 12, day)
+                .duration_since(date(1970, 1, 1))
+                .as_secs()
+        };
+        let all_day = |day: i8| EventInstance {
+            ical: format!("BEGIN:VEVENT\r\nUID:end-{day}\r\nSUMMARY:End\r\nEND:VEVENT\r\n").into(),
+            start_unix: midnight(day),
+            end_unix: midnight(day) + 86_400,
+            all_day: true,
+        };
+        let kept: Vec<Date> = [29, 30, 31]
+            .into_iter()
+            .filter_map(|day| {
+                instance_to_calendar_event(
+                    &all_day(day),
+                    "cal",
+                    None,
+                    Timestamp::MIN,
+                    0,
+                    &TimeZone::UTC,
+                )
+            })
+            .map(|ev| ev.start.date())
+            .collect();
+        assert_eq!(kept, [date(9999, 12, 29)]);
+        assert!(
+            Timestamp::from_second(midnight(30)).is_ok(),
+            "fixture: the 30th's start is inside the range, only its end is past it"
+        );
     }
 
     #[test]
@@ -1374,52 +1482,47 @@ mod tests {
 
     #[test]
     fn instance_missing_summary_falls_back_to_no_title() {
-        let now = Local::now();
-        let start = now + Duration::days(1);
+        let now = Timestamp::now();
+        let start = plus(now, 24);
         let instance = EventInstance {
             ical: "BEGIN:VEVENT\r\nUID:nt\r\nEND:VEVENT\r\n".into(),
-            start_unix: start.timestamp(),
-            end_unix: (start + Duration::hours(1)).timestamp(),
+            start_unix: start.as_second(),
+            end_unix: plus(start, 1).as_second(),
             all_day: false,
         };
-        let ev = instance_to_calendar_event(
-            &instance,
-            "cal",
-            None,
-            now,
-            0,
-            &jiff::tz::TimeZone::system(),
-        )
-        .unwrap();
+        let ev = instance_to_calendar_event(&instance, "cal", None, now, 0, &TimeZone::system())
+            .unwrap();
         assert_eq!(ev.summary, "(no title)");
     }
 
     /// Local wall-clock `h:00` on `date`. Dates, not elapsed time: adding
-    /// `Duration::days(n)` to a `DateTime<Local>` is wrong across a DST
-    /// transition (the wall-clock time shifts by an hour).
-    fn local_at(date: NaiveDate, h: u32) -> DateTime<Local> {
-        Local
-            .from_local_datetime(&date.and_hms_opt(h, 0, 0).unwrap())
-            .earliest()
+    /// 24 hours to a local time is wrong across a DST transition (the
+    /// wall-clock time shifts by an hour).
+    fn local_at(date: Date, h: i8) -> ZonedDateTime {
+        TimeZone::system()
+            .to_ambiguous_zoned_datetime(date.at(h, 0, 0, 0))
+            .compatible()
             .unwrap()
     }
 
-    fn ymd(y: i32, m: u32, d: u32) -> NaiveDate {
-        NaiveDate::from_ymd_opt(y, m, d).unwrap()
+    /// `date` plus `days` calendar days.
+    fn days_after(date: Date, days: i64) -> Date {
+        date.checked_add(SignedDuration::from_hours(24 * days))
+            .unwrap()
     }
 
     /// The 2026 EU transitions, plus an ordinary day for contrast. On the
     /// fall-back day local midnight + 24 h is 23:00 the *same* date, which
     /// is what this suite's fixture used to build "tomorrow" from.
-    const DAYS: [(i32, u32, u32); 3] = [(2026, 3, 29), (2026, 10, 25), (2026, 6, 10)];
+    const DAYS: [(i16, i8, i8); 3] = [(2026, 3, 29), (2026, 10, 25), (2026, 6, 10)];
 
     #[test]
     fn format_when_all_day() {
         for (y, m, d) in DAYS {
-            let today = ymd(y, m, d);
-            let tomorrow = today.succ_opt().unwrap();
+            let today = date(y, m, d);
+            let tomorrow = today.tomorrow().unwrap();
             let start = local_at(tomorrow, 0);
-            let end = local_at(tomorrow.succ_opt().unwrap(), 0);
+            let end = local_at(tomorrow.tomorrow().unwrap(), 0);
             let s = format_when_on(&ev_at(start, end, true), today);
             assert_eq!(s, "All day, Tomorrow", "today = {today}");
         }
@@ -1428,9 +1531,9 @@ mod tests {
     #[test]
     fn format_when_all_day_today() {
         for (y, m, d) in DAYS {
-            let today = ymd(y, m, d);
+            let today = date(y, m, d);
             let start = local_at(today, 0);
-            let end = local_at(today.succ_opt().unwrap(), 0);
+            let end = local_at(today.tomorrow().unwrap(), 0);
             let s = format_when_on(&ev_at(start, end, true), today);
             assert_eq!(s, "All day, Today", "today = {today}");
         }
@@ -1439,7 +1542,7 @@ mod tests {
     #[test]
     fn format_when_today_timed() {
         for (y, m, d) in DAYS {
-            let today = ymd(y, m, d);
+            let today = date(y, m, d);
             let event = ev_at(local_at(today, 14), local_at(today, 15), false);
             let s = format_when_on(&event, today);
             assert!(s.starts_with("Today"), "got {s}");
@@ -1452,9 +1555,9 @@ mod tests {
     fn format_when_multi_day_timed() {
         // Sat 09:00 -> Mon 17:00 must show both endpoints.
         for (y, m, d) in DAYS {
-            let today = ymd(y, m, d);
-            let start = local_at(today + chrono::Days::new(2), 9);
-            let end = local_at(today + chrono::Days::new(4), 17);
+            let today = date(y, m, d);
+            let start = local_at(days_after(today, 2), 9);
+            let end = local_at(days_after(today, 4), 17);
             let s = format_when_on(&ev_at(start, end, false), today);
             assert!(s.contains("09:00"), "got {s}");
             assert!(s.contains("17:00"), "got {s}");
@@ -1465,13 +1568,130 @@ mod tests {
     #[test]
     fn format_when_multi_day_all_day() {
         for (y, m, d) in DAYS {
-            let today = ymd(y, m, d);
-            let start = local_at(today + chrono::Days::new(1), 0);
+            let today = date(y, m, d);
+            let start = local_at(days_after(today, 1), 0);
             // 3-day span: DTEND is exclusive => start + 3 calendar days.
-            let end = local_at(today + chrono::Days::new(4), 0);
+            let end = local_at(days_after(today, 4), 0);
             let s = format_when_on(&ev_at(start, end, true), today);
             assert!(s.starts_with("All day, Tomorrow"), "got {s}");
             assert!(s.contains('\u{2192}'), "expected arrow in {s}");
+        }
+    }
+
+    /// **The byte-identity pin (#1696).** Every label shape [`format_when`]
+    /// produces, as literals the chrono version wrote for these events on
+    /// `main` before the port (recorded under `TZ` = the same POSIX
+    /// CET/CEST rule these are built in): all-day one day, a span, today, a
+    /// far day and a past span; timed today, a zero-length one, a span, one
+    /// across a year end, one in the fall-back fold (02:30 CEST, the first
+    /// occurrence) and one across midnight. A changed `%H:%M`, a swapped
+    /// weekday or month table, a lost en dash or arrow, or a "today" read in
+    /// another place reddens a row.
+    #[test]
+    fn format_when_matches_the_chrono_labels_literally() {
+        let cet = TimeZone::posix("CET-1CEST,M3.5.0,M10.5.0/3").unwrap();
+        let at = |y: i16, m: i8, d: i8, h: i8, mi: i8| {
+            cet.to_ambiguous_zoned_datetime(date(y, m, d).at(h, mi, 0, 0))
+                .earlier()
+                .unwrap()
+        };
+        let today = date(2026, 7, 22);
+        for (start, end, all_day, want) in [
+            (
+                at(2026, 7, 23, 0, 0),
+                at(2026, 7, 24, 0, 0),
+                true,
+                "All day, Tomorrow",
+            ),
+            (
+                at(2026, 7, 23, 0, 0),
+                at(2026, 7, 26, 0, 0),
+                true,
+                "All day, Tomorrow \u{2192} Sat 25 Jul",
+            ),
+            (
+                at(2026, 7, 22, 0, 0),
+                at(2026, 7, 23, 0, 0),
+                true,
+                "All day, Today",
+            ),
+            (
+                at(2026, 8, 5, 0, 0),
+                at(2026, 8, 6, 0, 0),
+                true,
+                "All day, Wed 5 Aug",
+            ),
+            (
+                at(2026, 7, 18, 0, 0),
+                at(2026, 7, 21, 0, 0),
+                true,
+                "All day, Sat 18 Jul \u{2192} Mon 20 Jul",
+            ),
+            (
+                at(2026, 7, 22, 14, 0),
+                at(2026, 7, 22, 15, 30),
+                false,
+                "Today 14:00\u{2013}15:30",
+            ),
+            (
+                at(2026, 7, 23, 9, 5),
+                at(2026, 7, 23, 9, 5),
+                false,
+                "Tomorrow 09:05\u{2013}09:05",
+            ),
+            (
+                at(2026, 7, 25, 9, 0),
+                at(2026, 7, 27, 17, 0),
+                false,
+                "Sat 25 Jul 09:00 \u{2192} Mon 27 Jul 17:00",
+            ),
+            (
+                at(2026, 12, 31, 22, 0),
+                at(2027, 1, 1, 2, 0),
+                false,
+                "Thu 31 Dec 22:00 \u{2192} Fri 1 Jan 02:00",
+            ),
+            (
+                at(2026, 10, 25, 2, 30),
+                at(2026, 10, 25, 3, 30),
+                false,
+                "Sun 25 Oct 02:30\u{2013}03:30",
+            ),
+            (
+                at(2026, 7, 20, 23, 59),
+                at(2026, 7, 21, 0, 1),
+                false,
+                "Mon 20 Jul 23:59 \u{2192} Tue 21 Jul 00:01",
+            ),
+        ] {
+            assert_eq!(
+                format_when_on(&ev_at(start.clone(), end, all_day), today),
+                want,
+                "{start}"
+            );
+        }
+    }
+
+    /// `%H:%M` for every minute of a day, against a hand-built `HH:MM`: the
+    /// one format string the timed labels carry, checked where it could
+    /// drift (a 12-hour clock, a dropped pad, seconds).
+    #[test]
+    fn format_when_writes_every_minute_as_hh_mm() {
+        let today = date(2026, 7, 22);
+        for minute in 0..24 * 60 {
+            let (h, m) = (minute / 60, minute % 60);
+            let at = TimeZone::UTC
+                .to_zoned_datetime(today.at(
+                    i8::try_from(h).unwrap(),
+                    i8::try_from(m).unwrap(),
+                    59,
+                    999_999_999,
+                ))
+                .unwrap();
+            assert_eq!(
+                format_when_on(&ev_at(at.clone(), at, false), today),
+                format!("Today {h:02}:{m:02}\u{2013}{h:02}:{m:02}")
+            );
         }
     }
 
@@ -1479,17 +1699,12 @@ mod tests {
     fn next_day_start_is_the_next_calendar_date() {
         // Only bites when the host zone observes DST (e.g. Europe/Berlin);
         // under UTC it still pins the contract.
-        let system = jiff::tz::TimeZone::system();
+        let system = TimeZone::system();
         for (y, m, d) in DAYS {
-            let today = jiff::civil::Date::new(
-                i16::try_from(y).unwrap(),
-                i8::try_from(m).unwrap(),
-                i8::try_from(d).unwrap(),
-            )
-            .unwrap();
+            let today = date(y, m, d);
             let next = next_day_start(&local_midnight(today, &system));
             assert_eq!(next.date(), today.tomorrow().unwrap());
-            assert_eq!(next.time(), jiff::civil::Time::midnight());
+            assert_eq!(next.time(), Time::midnight());
         }
     }
 
@@ -1498,25 +1713,22 @@ mod tests {
         // libecal can hand back end == start; the fabricated end must be the
         // next local midnight even when that day is 23 or 25 hours long.
         for (y, m, d) in DAYS {
-            let day = ymd(y, m, d);
-            let ts = day.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
+            let day = date(y, m, d);
+            let ts = jiff::tz::Offset::UTC
+                .to_timestamp(day.to_datetime(Time::midnight()))
+                .unwrap()
+                .as_second();
             let instance = EventInstance {
                 ical: "BEGIN:VEVENT\r\nUID:x\r\nSUMMARY:s\r\nEND:VEVENT\r\n".into(),
                 start_unix: ts,
                 end_unix: ts,
                 all_day: true,
             };
-            let before = local_at(day, 0) - Duration::days(1);
-            let ev = instance_to_calendar_event(
-                &instance,
-                "c",
-                None,
-                before,
-                0,
-                &jiff::tz::TimeZone::system(),
-            )
-            .expect("event kept");
-            assert_eq!(ev.end.date_naive(), day.succ_opt().unwrap());
+            let before = plus(local_at(day, 0).timestamp(), -24);
+            let ev =
+                instance_to_calendar_event(&instance, "c", None, before, 0, &TimeZone::system())
+                    .expect("event kept");
+            assert_eq!(ev.end.date(), day.tomorrow().unwrap());
         }
     }
 }
@@ -1948,6 +2160,50 @@ pub(crate) mod local_midnight_tests {
         );
     }
 
+    /// jiff's `StartOfDayInGap`, which POSIX rules build at both ends of its
+    /// range (#1703 re-review), answers the nearest instant jiff has, as a
+    /// day starting past either end does. At the start, a −02:00 zone that
+    /// springs forward at 23:59 on 1 January skips −9999-01-02's midnight, and
+    /// the transition (01:59Z) is a second before `Timestamp::MIN`: the day's
+    /// first instant jiff has is `MIN` itself, which reads 00:59:59 that day.
+    /// The `compatible` reading this used to answer is 02:00Z, which reads
+    /// 01:00, a second later. At the end, a −10:00 zone skipping
+    /// 9999-12-31's midnight has its transition at 10:00Z, past
+    /// `Timestamp::MAX`, and so does that midnight's every reading: `MAX`.
+    #[test]
+    fn a_skipped_midnight_at_either_end_of_the_range_starts_at_the_nearest_instant() {
+        let start = TimeZone::posix("<-02>2<-01>,J1/23:59,J300/0").unwrap();
+        let day = ymd(-9999, 1, 2);
+        assert!(
+            matches!(
+                start
+                    .to_ambiguous_timestamp(day.to_datetime(jiff::civil::Time::midnight()))
+                    .offset(),
+                AmbiguousOffset::Gap { .. }
+            ),
+            "fixture: the day's midnight is skipped"
+        );
+        assert!(
+            day.to_zoned_datetime(start.clone()).is_err(),
+            "fixture: jiff finds no start of that day"
+        );
+        let first = local_midnight(day, &start);
+        assert_eq!(first.timestamp(), Timestamp::MIN);
+        assert_eq!(
+            first.date(),
+            day,
+            "the first instant jiff has reads the day"
+        );
+
+        let end = TimeZone::posix("<-10>10<-09>,J365/0,J1/0").unwrap();
+        let day = ymd(9999, 12, 31);
+        assert!(
+            day.to_zoned_datetime(end.clone()).is_err(),
+            "fixture: jiff finds no start of that day"
+        );
+        assert_eq!(local_midnight(day, &end).timestamp(), Timestamp::MAX);
+    }
+
     #[test]
     fn next_day_start_lands_on_the_next_days_first_instant() {
         // Into a doubled midnight.
@@ -2249,5 +2505,107 @@ mod local_midnight_local_tests {
         );
         assert_eq!(start, utc(27, 5), "the next pass, in -05:00");
         println!("{PASS_CHILD_OK}");
+    }
+
+    const SCAN_CHILD: &str = "HYTTE_1696_SCAN_ZONE_CHILD";
+    const SCAN_CHILD_OK: &str = "hytte-1696-scan-zone-child-reached-the-end";
+
+    /// One pass hands the zone it read to every source it asks libecal about
+    /// and to every event it builds, not the system zone (#1703 re-review:
+    /// the hand-down in `scan_all` was unpinned, so passing
+    /// `TimeZone::system()` there stayed green). The child runs with `TZ`
+    /// naming a scratch `TZif` file in +01:00; while the pass asks its first
+    /// source, the file becomes a −05:00 zone and jiff's cache is reset, as
+    /// another thread's pass or the clock's tick can do mid-pass. The second
+    /// source must still be asked in +01:00, and both sources' all-day events
+    /// must start at +01:00's midnight.
+    #[test]
+    fn a_pass_hands_its_one_zone_to_every_source_and_event() {
+        let dir = tempfile::tempdir().expect("a scratch dir");
+        let zone = dir.path().join("localtime");
+        std::fs::write(&zone, fixed_offset_tzif(3_600)).expect("write the zone");
+        let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+                "calendar::local_midnight_local_tests::scan_zone_child",
+            ])
+            .env("TZ", &zone)
+            .env(SCAN_CHILD, &zone)
+            .output()
+            .expect("re-exec the test binary");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains(SCAN_CHILD_OK) && stdout.contains("1 passed"),
+            "--- stdout ---\n{stdout}\n--- stderr ---\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// The child half of the test above; a no-op outside its child.
+    #[test]
+    fn scan_zone_child() {
+        let Some(zone) = std::env::var_os(SCAN_CHILD) else {
+            return;
+        };
+        let zone = std::path::Path::new(&zone);
+        let offset = |seconds| jiff::tz::Offset::from_seconds(seconds).unwrap();
+        let utc = |d: i8, h: i8| {
+            jiff::tz::Offset::UTC
+                .to_timestamp(jiff::civil::date(2000, 1, d).at(h, 0, 0, 0))
+                .unwrap()
+        };
+        // libecal hands a DATE back as that date's midnight UTC; a zero-length
+        // instance gets the next day as its end.
+        let all_day = |d: i8| EventInstance {
+            ical: format!("BEGIN:VEVENT\r\nUID:day-{d}\r\nSUMMARY:Off\r\nEND:VEVENT\r\n").into(),
+            start_unix: utc(d, 0).as_second(),
+            end_unix: utc(d, 0).as_second(),
+            all_day: true,
+        };
+        let sources = ["first", "second"].map(|uid| PassSource {
+            uid: uid.to_string(),
+            name: uid.to_string(),
+            color: None,
+        });
+        let mut asked = Vec::new();
+        let (events, failed) = scan_pass(Some((2000, 1)), &sources, |uid, _, _, handed| {
+            asked.push((
+                uid.to_string(),
+                handed.to_offset(jiff::Timestamp::UNIX_EPOCH),
+            ));
+            if uid == "first" {
+                switch_zone(zone, -5 * 3_600);
+                jiff::tz::reset_system_time_zone_cache();
+                assert_eq!(
+                    jiff::tz::TimeZone::system().to_offset(jiff::Timestamp::UNIX_EPOCH),
+                    offset(-5 * 3_600),
+                    "fixture: the system zone moved mid-pass"
+                );
+                Ok(vec![all_day(5)])
+            } else {
+                Ok(vec![all_day(6)])
+            }
+        });
+        assert_eq!(failed, 0);
+        assert_eq!(
+            asked,
+            [
+                ("first".to_string(), offset(3_600)),
+                ("second".to_string(), offset(3_600)),
+            ],
+            "every source is asked in the zone the pass read"
+        );
+        let starts: Vec<(jiff::Timestamp, jiff::tz::Offset)> = events
+            .iter()
+            .map(|e| (e.start.timestamp(), e.start.offset()))
+            .collect();
+        assert_eq!(
+            starts,
+            [(utc(4, 23), offset(3_600)), (utc(5, 23), offset(3_600))],
+            "every event starts at the pass's midnight, and shows in its zone"
+        );
+        println!("{SCAN_CHILD_OK}");
     }
 }

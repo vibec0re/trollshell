@@ -1004,7 +1004,9 @@ pub fn install() {
     // The signal replays its current value on subscribe, so a plugin dialing in
     // later still gets a seed.
     glib::MainContext::default().spawn_local(calendar::events().for_each(|events| {
-        let now_unix = chrono::Local::now().timestamp();
+        // Whole seconds, as chrono's `timestamp()` gave them (#1696): the
+        // clock is past 1970, so jiff's `as_second` is the same floor.
+        let now_unix = jiff::Timestamp::now().as_second();
         pump::set_calendar(pump::to_upcoming_events(&events, now_unix));
         std::future::ready(())
     }));

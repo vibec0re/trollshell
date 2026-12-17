@@ -171,20 +171,25 @@ pub(super) fn publish_locked(locked: bool) {
 /// capped at [`MAX_UPCOMING_EVENTS`]. The calendar signal is sorted ascending by
 /// start, so taking the first survivors of the filter yields the *next* events.
 /// Pure, so the windowing/cap is unit-testable without the calendar service.
+///
+/// The unix seconds are floored, as chrono's `timestamp()` gave them while
+/// [`CalendarEvent`] held chrono's `DateTime<Local>` (#1696), so the wire
+/// digest is byte for byte what it was:
+/// `plugins/tests.rs`' `the_calendar_digest_is_byte_identical_on_the_wire`.
 pub(super) fn to_upcoming_events(events: &[CalendarEvent], now_unix: i64) -> Vec<UpcomingEvent> {
     let window_end = now_unix.saturating_add(CALENDAR_WINDOW_SECS);
     events
         .iter()
         .filter(|e| {
-            let start = e.start.timestamp();
-            let end = e.end.timestamp();
+            let start = floor_second(e.start.timestamp());
+            let end = floor_second(e.end.timestamp());
             // Not already over, and it starts inside the window.
             end > now_unix && start < window_end
         })
         .take(MAX_UPCOMING_EVENTS)
         .map(|e| UpcomingEvent {
-            start_unix: e.start.timestamp(),
-            end_unix: e.end.timestamp(),
+            start_unix: floor_second(e.start.timestamp()),
+            end_unix: floor_second(e.end.timestamp()),
             title: e.summary.clone(),
             calendar: e.calendar_name.clone(),
         })

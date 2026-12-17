@@ -49,7 +49,7 @@ use std::sync::mpsc;
 use std::sync::{OnceLock, PoisonError, RwLock};
 use std::time::Duration as StdDuration;
 
-use chrono::{DateTime, Local, NaiveDateTime};
+use chrono::{DateTime, NaiveDateTime};
 use futures_signals::signal::{Mutable, Signal};
 use hytte_ecal::sys::ECalClientSourceType;
 use hytte_ecal::{CalClient, CalClientView, MainContext, Registry, Source, Waker};
@@ -58,7 +58,7 @@ use icalendar::{
     Calendar, CalendarComponent, CalendarDateTime, Component, DatePerhapsTime, Todo, TodoStatus,
 };
 
-use crate::eds_labels::short_date as day_label;
+use crate::eds_labels::{days_between, short_date as day_label};
 use crate::eds_retry::{
     INIT_BACKOFF_START, SourceFailureStreak, maybe_rebuild_session, next_backoff, spawn_eds_worker,
     wait_backoff, with_client, with_client_retry,
@@ -76,8 +76,14 @@ pub struct Task {
     pub summary: String,
     /// DESCRIPTION field, trimmed. `None` when absent or whitespace-only.
     pub description: Option<String>,
-    /// Local-time due, if DUE was present on the VTODO.
-    pub due: Option<DateTime<Local>>,
+    /// Local-time due, if DUE was present on the VTODO: the instant, in the
+    /// viewer's zone the pass that read it had
+    /// ([`fresh_system_zone`](crate::calendar::fresh_system_zone)), so its
+    /// wall clock reads in that zone. jiff's since #1696 (chrono's
+    /// `DateTime<Local>` before); equality and order compare the instant
+    /// alone, as chrono's did. Whether a pass republishes the list compares
+    /// the zone too (`needs_publish`).
+    pub due: Option<jiff::ZonedDateTime>,
     /// True when DUE was a DATE (no time-of-day).
     pub due_all_day: bool,
     /// Coarse STATUS bucket — Completed and Cancelled are dropped at
@@ -126,7 +132,7 @@ enum Op {
         list_uid: String,
         uid: String,
         summary: String,
-        due: Option<DateTime<Local>>,
+        due: Option<jiff::ZonedDateTime>,
     },
     /// Flip an existing VTODO between NEEDS-ACTION and COMPLETED (with
     /// PERCENT-COMPLETE=100 + COMPLETED stamp on the way to done).
@@ -142,7 +148,7 @@ enum Op {
         list_uid: String,
         uid: String,
         summary: String,
-        due: Option<DateTime<Local>>,
+        due: Option<jiff::ZonedDateTime>,
     },
     /// Remove a VTODO. No undo.
     Delete { list_uid: String, uid: String },
@@ -293,8 +299,11 @@ pub fn refresh() {
 /// due. The returned UID is generated client-side and burned into the
 /// VTODO before submission, so the caller can correlate the new row
 /// without waiting for the refresh round-trip.
+///
+/// The due is written as the UTC instant it names (`DUE:…Z`), whatever zone
+/// it carries, byte for byte as before #1696 (`new_todo`).
 #[must_use = "the returned UID is the only way to address the new task"]
-pub fn create_task(list_uid: String, summary: String, due: Option<DateTime<Local>>) -> String {
+pub fn create_task(list_uid: String, summary: String, due: Option<jiff::ZonedDateTime>) -> String {
     let uid = generate_uid();
     send_op(Op::Create {
         list_uid,
@@ -317,8 +326,9 @@ pub fn set_completed(list_uid: &str, uid: &str, completed: bool) {
 }
 
 /// Edit a task's SUMMARY + DUE. Same read-modify-write cycle as
-/// [`set_completed`].
-pub fn edit_task(list_uid: &str, uid: &str, summary: String, due: Option<DateTime<Local>>) {
+/// [`set_completed`]. A due is written as the UTC instant it names, and
+/// `None` removes the `DUE` (`edit_todo`).
+pub fn edit_task(list_uid: &str, uid: &str, summary: String, due: Option<jiff::ZonedDateTime>) {
     send_op(Op::Edit {
         list_uid: list_uid.to_string(),
         uid: uid.to_string(),
@@ -520,10 +530,7 @@ impl Worker {
             // failed pass and waiting out another poll interval.
             (tasks, lists) = self.scan_all();
         }
-        let tasks_changed = {
-            let cur = tasks_writer.lock_ref();
-            *cur != tasks
-        };
+        let tasks_changed = needs_publish(&tasks_writer.lock_ref(), &tasks);
         if tasks_changed {
             tasks_writer.set(tasks);
         }
@@ -594,17 +601,9 @@ impl Worker {
         list_uid: &str,
         uid: &str,
         summary: &str,
-        due: Option<DateTime<Local>>,
+        due: Option<&jiff::ZonedDateTime>,
     ) -> anyhow::Result<()> {
-        let mut todo = Todo::new();
-        todo.uid(uid);
-        todo.summary(summary);
-        todo.status(TodoStatus::NeedsAction);
-        stamp_now(&mut todo);
-        if let Some(dt) = due {
-            todo.due(date_perhaps_time_from_local(dt));
-        }
-        let ical = wrap(&todo);
+        let ical = wrap(&new_todo(uid, summary, due, jiff::Timestamp::now()));
         // Evict-on-error only (no auto-retry): a timed-out-but-applied
         // create must not be replayed into a duplicate. The eviction still
         // means the *next* attempt reconnects fresh (#432).
@@ -638,7 +637,7 @@ impl Worker {
             })
             .ok_or_else(|| anyhow::anyhow!("current iCal has no VTODO"))?;
         mutate(&mut todo);
-        bump_last_modified(&mut todo);
+        bump_last_modified(&mut todo, jiff::Timestamp::now());
         let ical = wrap(&todo);
         // Write phase — evict-on-error only: a timed-out-but-applied modify
         // must not be replayed. The read phase above just proved the
@@ -753,7 +752,7 @@ fn handle(
             due,
         } => {
             tracing::info!(list = %list_uid, uid = %uid, %summary, "tasks: creating");
-            if let Err(e) = worker.create(&list_uid, &uid, &summary, due) {
+            if let Err(e) = worker.create(&list_uid, &uid, &summary, due.as_ref()) {
                 tracing::warn!(error = %e, "tasks: create failed");
             }
             worker.refresh(tasks_writer, lists_writer);
@@ -764,13 +763,7 @@ fn handle(
             completed,
         } => {
             let res = worker.modify_in_place(&list_uid, &uid, |todo| {
-                if completed {
-                    todo.status(TodoStatus::Completed);
-                    todo.percent_complete(100);
-                    todo.completed(chrono::Utc::now());
-                } else {
-                    todo.mark_uncompleted();
-                }
+                complete_todo(todo, completed, jiff::Timestamp::now());
             });
             if let Err(e) = res {
                 tracing::warn!(error = %e, "tasks: set_completed failed");
@@ -784,12 +777,7 @@ fn handle(
             due,
         } => {
             let res = worker.modify_in_place(&list_uid, &uid, |todo| {
-                todo.summary(&summary);
-                if let Some(dt) = due {
-                    todo.due(date_perhaps_time_from_local(dt));
-                } else {
-                    todo.remove_due();
-                }
+                edit_todo(todo, &summary, due.as_ref());
             });
             if let Err(e) = res {
                 tracing::warn!(error = %e, "tasks: edit failed");
@@ -868,19 +856,43 @@ fn parse_one(
     })
 }
 
+/// Whether a pass's `scanned` list must be published over `published`, the
+/// list the last publish left: when any task differs, or when any due is in
+/// another zone.
+///
+/// [`Task`]'s equality compares a due's instant alone, as chrono's did, but
+/// since #1696 a due also carries the zone its pass read
+/// ([`fresh_system_zone`](crate::calendar::fresh_system_zone)), and
+/// [`format_due`] and the due picker read "today" in it. After a host
+/// time-zone change a pass reads every due at the same instant, so the two
+/// lists compared equal and the published one kept the old zone until some
+/// task changed: in the #1715 review's run, a due at 00:00 on the 17th in New
+/// York, last published by a Berlin pass, read "Today, 06:00" at 19:00 on the
+/// 16th in New York, and the edit popover opened on "Today" and saved the due
+/// a day early. Comparing the zones too republishes on the first pass after
+/// the change. Two reads of one zone compare equal (jiff compares a tzdb zone
+/// by its name and its data's checksum, a POSIX rule by its rule), so a pass
+/// in an unchanged zone does not republish.
+fn needs_publish(published: &[Task], scanned: &[Task]) -> bool {
+    published != scanned
+        || published.iter().zip(scanned).any(|(a, b)| {
+            a.due.as_ref().map(jiff::ZonedDateTime::time_zone)
+                != b.due.as_ref().map(jiff::ZonedDateTime::time_zone)
+        })
+}
+
 fn sort_tasks(a: &Task, b: &Task) -> std::cmp::Ordering {
-    match (a.due, b.due) {
-        (Some(x), Some(y)) => x.cmp(&y),
+    match (&a.due, &b.due) {
+        (Some(x), Some(y)) => x.cmp(y),
         (Some(_), None) => std::cmp::Ordering::Less,
         (None, Some(_)) => std::cmp::Ordering::Greater,
         (None, None) => a.summary.cmp(&b.summary),
     }
 }
 
-/// A task's `DUE` in the viewer's zone `viewer` by [`dpt_to_zone`], as the
-/// chrono `DateTime<Local>` [`Task`] still holds until #1696: a plain UTC →
-/// local reading of the instant, with no DST choice left to make
-/// ([`local_datetime`](crate::calendar::local_datetime)).
+/// A task's `DUE` by [`dpt_to_zone`], as the instant in the viewer's zone
+/// `viewer` the [`Task`] holds: its wall clock reads in that zone. A plain
+/// UTC → local reading of the instant, with no DST choice left to make.
 ///
 /// `viewer` is the system zone the pass read once
 /// ([`fresh_system_zone`](crate::calendar::fresh_system_zone)) and hands to
@@ -890,9 +902,9 @@ fn sort_tasks(a: &Task, b: &Task) -> std::cmp::Ordering {
 fn dpt_to_local(
     dpt: DatePerhapsTime,
     viewer: &jiff::tz::TimeZone,
-) -> Option<(DateTime<Local>, bool)> {
+) -> Option<(jiff::ZonedDateTime, bool)> {
     let (due, all_day) = dpt_to_zone(dpt, viewer)?;
-    Some((crate::calendar::local_datetime(due)?, all_day))
+    Some((due.to_zoned_datetime(viewer.clone()), all_day))
 }
 
 /// [`dpt_to_local`] in an explicit viewer zone `tz`, so the DST edges can be
@@ -928,9 +940,23 @@ fn dpt_to_local(
 /// zone, including the ones whose rules changed after chrono-tz's copy. And
 /// the name is matched without regard to case, as jiff matches it.
 ///
-/// `None` only when the instant is outside jiff's range. A date-only `DUE`
-/// whose day starts past that range's end (9999-12-31 in any zone west of
-/// +02:00) is the last instant jiff has, by
+/// `None` only where the due names no instant jiff can hold:
+///
+/// - a date or wall clock past jiff's civil range (years −9999 to 9999),
+///   which chrono's is wider than ([`civil_date`], [`civil_datetime`]);
+/// - a UTC `DUE` past jiff's [`Timestamp`](jiff::Timestamp) range, which
+///   ends at 9999-12-30T22:00Z so that every instant has a civil reading in
+///   every offset;
+/// - a floating or `TZID` wall clock whose instant is past that range,
+///   which [`hytte_ecal::wall_clock_to_unix`] decides by the instant alone
+///   since #1696: a wall clock after 9999-12-30T22:00 in a zone east of UTC
+///   (or before −9999-01-02T01:59:59 in one west of it) still names one
+///   inside it. Until then it read the wall clock as a UTC instant first,
+///   which had none there (#1703 re-review).
+///
+/// A date-only `DUE` inside the civil range is never `None`: one whose day
+/// starts past the range's end (9999-12-31 in any zone west of +02:00) is the
+/// last instant jiff has, by
 /// [`local_midnight`](crate::calendar::local_midnight)'s saturation, which
 /// reads 9999-12-30 in those zones (#1703 review).
 fn dpt_to_zone(dpt: DatePerhapsTime, tz: &jiff::tz::TimeZone) -> Option<(jiff::Timestamp, bool)> {
@@ -987,9 +1013,12 @@ fn wall_clock_in(tz: &jiff::tz::TimeZone, wall: jiff::civil::DateTime) -> Option
 // ── The `icalendar` boundary ─────────────────────────────────────────────────
 //
 // `icalendar` hands a `DUE` back in chrono's types and has no jiff option, so
-// it stays on chrono (#1685); these three are where its values cross into the
-// jiff time-zone core. Each is exact: chrono's and jiff's civil types name the
-// same proleptic Gregorian dates and times, and an instant is an instant.
+// it stays on chrono (#1685); the first three below are where its values cross
+// into the jiff time-zone core, and `ical_utc` is the one crossing back out,
+// for the UTC values this module writes (`DUE`, `COMPLETED` and the stamps).
+// Each is exact: chrono's and jiff's civil types name the same proleptic
+// Gregorian dates and times, and an instant is an instant. Nothing outside
+// this section converts between the two (#1696).
 
 /// A `DUE` date as a jiff date. `None` outside jiff's range (years −9999 to
 /// 9999), which chrono's is wider than.
@@ -1024,19 +1053,95 @@ fn utc_timestamp(at: DateTime<chrono::Utc>) -> Option<jiff::Timestamp> {
     jiff::Timestamp::new(at.timestamp(), i32::try_from(nanos).ok()?).ok()
 }
 
-fn date_perhaps_time_from_local(dt: DateTime<Local>) -> DatePerhapsTime {
-    DatePerhapsTime::DateTime(CalendarDateTime::Utc(dt.with_timezone(&chrono::Utc)))
+/// An instant as the chrono UTC value `icalendar`'s setters take, to the
+/// nanosecond: the inverse of [`utc_timestamp`]. `None` never happens in
+/// practice, since chrono's range is wider than jiff's.
+fn ical_utc(at: jiff::Timestamp) -> Option<DateTime<chrono::Utc>> {
+    // jiff gives a negative instant's fraction the instant's sign; chrono
+    // wants it non-negative, with the second below.
+    let (secs, nanos) = match at.subsec_nanosecond() {
+        nanos if nanos < 0 => (at.as_second().checked_sub(1)?, nanos + 1_000_000_000),
+        nanos => (at.as_second(), nanos),
+    };
+    DateTime::from_timestamp(secs, u32::try_from(nanos).ok()?)
 }
 
-fn stamp_now(todo: &mut Todo) {
-    let now = chrono::Utc::now();
+// ── What the writes put on a VTODO ──────────────────────────────────────────
+//
+// Pure, with the clock passed in, so the bytes each write produces are pinned
+// literally (`the_written_due_and_completed_lines_are_byte_identical`): until
+// #1696 they were inline in `Worker::create` and `handle`, on chrono's clock.
+
+/// The VTODO [`create_task`] writes: UID, SUMMARY, `STATUS:NEEDS-ACTION`, the
+/// three stamps at `now`, and the due if there is one.
+fn new_todo(
+    uid: &str,
+    summary: &str,
+    due: Option<&jiff::ZonedDateTime>,
+    now: jiff::Timestamp,
+) -> Todo {
+    let mut todo = Todo::new();
+    todo.uid(uid);
+    todo.summary(summary);
+    todo.status(TodoStatus::NeedsAction);
+    stamp_now(&mut todo, now);
+    if let Some(due) = due {
+        set_due(&mut todo, due);
+    }
+    todo
+}
+
+/// What [`edit_task`] changes on the VTODO it read back: SUMMARY, and the
+/// `DUE`, which `None` removes. Every other property is kept.
+fn edit_todo(todo: &mut Todo, summary: &str, due: Option<&jiff::ZonedDateTime>) {
+    todo.summary(summary);
+    match due {
+        Some(due) => set_due(todo, due),
+        None => {
+            todo.remove_due();
+        }
+    }
+}
+
+/// What [`set_completed`] changes on the VTODO it read back: on the way to
+/// done `STATUS:COMPLETED`, `PERCENT-COMPLETE:100` and `COMPLETED` at `now`;
+/// on the way back, icalendar's `mark_uncompleted`.
+fn complete_todo(todo: &mut Todo, completed: bool, now: jiff::Timestamp) {
+    if completed {
+        todo.status(TodoStatus::Completed);
+        todo.percent_complete(100);
+        if let Some(now) = ical_utc(now) {
+            todo.completed(now);
+        }
+    } else {
+        todo.mark_uncompleted();
+    }
+}
+
+/// Write `due` as the UTC instant it names (`DUE:YYYYMMDDTHHMMSSZ`), in
+/// icalendar's own spelling of a UTC `DATE-TIME`, whatever zone `due` carries:
+/// a date-only pick is the first instant of that day, as it always was.
+fn set_due(todo: &mut Todo, due: &jiff::ZonedDateTime) {
+    if let Some(utc) = ical_utc(due.timestamp()) {
+        todo.due(DatePerhapsTime::DateTime(CalendarDateTime::Utc(utc)));
+    } else {
+        tracing::warn!(%due, "tasks: a due chrono cannot hold; DUE left as it was");
+    }
+}
+
+fn stamp_now(todo: &mut Todo, now: jiff::Timestamp) {
+    let Some(now) = ical_utc(now) else {
+        return;
+    };
     todo.add_property("DTSTAMP", format_utc(now).as_str());
     todo.add_property("CREATED", format_utc(now).as_str());
     todo.add_property("LAST-MODIFIED", format_utc(now).as_str());
 }
 
-fn bump_last_modified(todo: &mut Todo) {
-    let now = chrono::Utc::now();
+fn bump_last_modified(todo: &mut Todo, now: jiff::Timestamp) {
+    let Some(now) = ical_utc(now) else {
+        return;
+    };
     todo.add_property("LAST-MODIFIED", format_utc(now).as_str());
     todo.add_property("DTSTAMP", format_utc(now).as_str());
 }
@@ -1104,21 +1209,40 @@ fn generate_uid() -> String {
 
 /// Format a task's due for an `AdwActionRow` subtitle. Empty string when
 /// the task has no due.
+///
+/// "Today" is read in the zone the due itself is in (the pass's,
+/// [`fresh_system_zone`](crate::calendar::fresh_system_zone)), so "Today",
+/// "Tomorrow" and "Overdue" compare one zone's dates even just after a host
+/// time-zone change, before the next pass. Until #1696 it was chrono's
+/// `Local`, read afresh, against a date read in the offset the pass had. The
+/// first pass after a zone change republishes the list in the new zone
+/// (`needs_publish`), so a due is in the old zone for one pass at most.
 #[must_use]
 pub fn format_due(task: &Task) -> String {
-    format_due_on(task, Local::now().date_naive())
+    format_due_at(task, jiff::Timestamp::now())
+}
+
+/// [`format_due`] at the instant `now`: "today" is `now`'s date in the due's
+/// own zone. A seam, so which zone "today" is read in can be tested without
+/// depending on the real clock.
+fn format_due_at(task: &Task, now: jiff::Timestamp) -> String {
+    let Some(due) = &task.due else {
+        return String::new();
+    };
+    format_due_on(task, now.to_zoned_datetime(due.time_zone().clone()).date())
 }
 
 /// [`format_due`] with "today" supplied, so the labels can be tested
 /// without depending on the real date. Calendar-date arithmetic on
-/// [`chrono::NaiveDate`]s throughout, never elapsed time, so the length of a
-/// DST day cannot shift a label.
-fn format_due_on(task: &Task, today: chrono::NaiveDate) -> String {
-    let Some(due) = task.due else {
+/// [`jiff::civil::Date`]s throughout, never elapsed time, so the length of a
+/// DST day cannot shift a label. Byte for byte what the chrono version wrote
+/// (#1696): `format_due_matches_the_chrono_labels_literally`.
+fn format_due_on(task: &Task, today: jiff::civil::Date) -> String {
+    let Some(due) = &task.due else {
         return String::new();
     };
-    let due_date = due.date_naive();
-    let delta_days = due_date.signed_duration_since(today).num_days();
+    let due_date = due.date();
+    let delta_days = days_between(today, due_date);
     let day_label_str = day_label(due_date, today);
 
     if delta_days < 0 {
@@ -1127,7 +1251,7 @@ fn format_due_on(task: &Task, today: chrono::NaiveDate) -> String {
     if task.due_all_day {
         return day_label_str;
     }
-    format!("{day_label_str}, {}", due.format("%H:%M"))
+    format!("{day_label_str}, {}", due.strftime("%H:%M"))
 }
 
 fn overdue_label(delta_days: i64, day_label_str: &str) -> String {
@@ -1146,9 +1270,8 @@ fn overdue_label(delta_days: i64, day_label_str: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{Duration, TimeZone as _};
 
-    fn task_with(due: Option<DateTime<Local>>) -> Task {
+    fn task_with(due: Option<jiff::ZonedDateTime>) -> Task {
         Task {
             uid: "u".into(),
             summary: "s".into(),
@@ -1163,14 +1286,19 @@ mod tests {
 
     #[test]
     fn sort_dated_before_undated() {
-        let now = Local::now();
+        let now = jiff::ZonedDateTime::now();
+        let hours = |h: i64| {
+            now.checked_add(jiff::SignedDuration::from_hours(h))
+                .unwrap()
+        };
         let mut v = [
             task_with(None),
-            task_with(Some(now + Duration::days(2))),
-            task_with(Some(now - Duration::days(1))),
+            task_with(Some(hours(48))),
+            task_with(Some(hours(-24))),
         ];
         v.sort_by(sort_tasks);
-        assert_eq!(v[0].due, Some(now - Duration::days(1)));
+        assert_eq!(v[0].due, Some(hours(-24)));
+        assert_eq!(v[1].due, Some(hours(48)));
         assert!(v[2].due.is_none());
     }
 
@@ -1258,10 +1386,88 @@ mod tests {
             );
             parse_one(&body, "l", "L", &handed)
                 .and_then(|t| t.due)
-                .map(|due| due.timestamp())
+                .map(|due| (due.timestamp().as_second(), due.offset()))
         };
-        assert_eq!(due("DUE:20260722T090000"), Some(at_in(&handed, 9)));
-        assert_eq!(due("DUE;VALUE=DATE:20260722"), Some(at_in(&handed, 0)));
+        // Since #1696 a due also carries that zone, so it shows in it.
+        let shown_in = handed.to_offset(jiff::Timestamp::UNIX_EPOCH);
+        assert_eq!(
+            due("DUE:20260722T090000"),
+            Some((at_in(&handed, 9), shown_in))
+        );
+        assert_eq!(
+            due("DUE;VALUE=DATE:20260722"),
+            Some((at_in(&handed, 0), shown_in))
+        );
+    }
+
+    /// **The first pass after a host zone change republishes the list**
+    /// (#1715 review, MED). The review's run: a task due
+    /// `DUE:20261217T050000Z` (00:00 on the 17th in New York) was last
+    /// published by a pass in Berlin, and the host moved to New York. The New
+    /// York pass reads the due at the same instant, so [`Task`]'s equality
+    /// (the instant alone) called the two lists equal, nothing was published,
+    /// and the list kept Berlin's zone until some task changed: at 19:00 on
+    /// the 16th in New York (01:00 on the 17th in Berlin) the due read "Today,
+    /// 06:00", and the edit popover opened on "Today" and saved it a day early
+    /// (the picker's half is `widgets::tasks`'
+    /// `a_due_republished_in_the_new_zone_seeds_tomorrow_and_saves_unchanged`).
+    /// [`needs_publish`] compares the zones too, so that pass republishes, and
+    /// the label then reads New York's today: "Tomorrow, 00:00".
+    ///
+    /// Two reads of one zone compare equal, so a pass in an unchanged zone
+    /// publishes nothing: two lookups of a tzdb zone, two reads of the host's
+    /// own ([`fresh_system_zone`](crate::calendar::fresh_system_zone), which
+    /// drops jiff's cache and rereads it), and one POSIX rule parsed twice.
+    #[test]
+    fn the_first_pass_after_a_zone_change_republishes_the_list() {
+        let Some([berlin, new_york]) = tzdb_zones_or_skip(["Europe/Berlin", "America/New_York"])
+        else {
+            return;
+        };
+        let body = vtodo_with("DUE:20261217T050000Z");
+        let pass = |zone: &jiff::tz::TimeZone| {
+            vec![parse_one(&body, "l", "L", zone).expect("a live task")]
+        };
+        let published = pass(&berlin);
+        let scanned = pass(&new_york);
+        assert_eq!(
+            published, scanned,
+            "fixture: the due is one instant, so the lists compare equal"
+        );
+        assert!(
+            needs_publish(&published, &scanned),
+            "a pass in New York republishes a list a Berlin pass published"
+        );
+
+        let now: jiff::Timestamp = "2026-12-17T00:00:00Z".parse().unwrap();
+        assert_eq!(
+            format_due_at(&published[0], now),
+            "Today, 06:00",
+            "fixture: the list the Berlin pass left reads Berlin's today"
+        );
+        assert_eq!(
+            format_due_at(&scanned[0], now),
+            "Tomorrow, 00:00",
+            "the republished list reads New York's today"
+        );
+
+        assert!(
+            !needs_publish(
+                &scanned,
+                &pass(&jiff::tz::TimeZone::get("America/New_York").unwrap())
+            ),
+            "two lookups of one tzdb zone"
+        );
+        let host = pass(&crate::calendar::fresh_system_zone());
+        assert!(
+            !needs_publish(&host, &pass(&crate::calendar::fresh_system_zone())),
+            "two reads of the host's zone"
+        );
+        let cet = || jiff::tz::TimeZone::posix(CET).unwrap();
+        assert!(
+            !needs_publish(&pass(&cet()), &pass(&cet())),
+            "one POSIX rule, parsed twice"
+        );
     }
 
     #[test]
@@ -1275,11 +1481,11 @@ mod tests {
         // `now - 24 h` can land on the same date, which is what this test
         // used to build "yesterday" from.
         for (y, m, d) in [(2026, 3, 29), (2026, 10, 25), (2026, 6, 10)] {
-            let today = chrono::NaiveDate::from_ymd_opt(y, m, d).unwrap();
-            let yesterday = today.pred_opt().unwrap();
-            let due = Local
-                .from_local_datetime(&yesterday.and_hms_opt(12, 0, 0).unwrap())
-                .earliest()
+            let today = jiff::civil::date(y, m, d);
+            let yesterday = today.yesterday().unwrap();
+            let due = jiff::tz::TimeZone::system()
+                .to_ambiguous_zoned_datetime(yesterday.at(12, 0, 0, 0))
+                .earlier()
                 .unwrap();
             let s = format_due_on(
                 &Task {
@@ -1290,6 +1496,286 @@ mod tests {
             );
             assert_eq!(s, "Overdue \u{00b7} Yesterday", "today = {today}");
         }
+    }
+
+    /// A VTODO with `line` as its only date property, as libecal hands one.
+    fn vtodo_with(line: &str) -> String {
+        format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//\r\n\
+             BEGIN:VTODO\r\nUID:a\r\nSUMMARY:Task\r\n{line}\r\nEND:VTODO\r\n\
+             END:VCALENDAR\r\n"
+        )
+    }
+
+    /// The POSIX rule for Europe/Berlin's current clocks, the zone the
+    /// literals below were recorded in on `main` before #1696 (under that
+    /// `TZ`, through chrono's `Local`): no tzdata needed, and no tzdb release
+    /// can move it.
+    const CET: &str = "CET-1CEST,M3.5.0,M10.5.0/3";
+
+    /// The `DUE` shapes the literals below cover, each as libecal hands it:
+    /// date-only, floating, UTC, a `TZID` (a plain IANA name) and libical's
+    /// prefixed one in its own zone's fold, a date-only due on a fall-back
+    /// day and on a spring-forward day, and a floating time in the fold.
+    const DUE_SHAPES: [&str; 8] = [
+        "DUE;VALUE=DATE:20260722",
+        "DUE:20260722T090000",
+        "DUE:20260722T090000Z",
+        "DUE;TZID=America/New_York:20260722T090000",
+        "DUE;TZID=/freeassociation.sourceforge.net/Europe/Berlin:20261025T023000",
+        "DUE;VALUE=DATE:20261025",
+        "DUE:20261025T023000",
+        "DUE;VALUE=DATE:20260329",
+    ];
+
+    /// `line`'s task, read in [`CET`]. The two `TZID` rows need the host
+    /// tzdb: `None` (with a skip line) where there is none, a failure under
+    /// `TROLLSHELL_REQUIRE_TZDATA=1` (#1595).
+    fn cet_task(line: &str) -> Option<Task> {
+        if line.contains("TZID=") {
+            tzdb_zones_or_skip(["America/New_York", "Europe/Berlin"])?;
+        }
+        let cet = jiff::tz::TimeZone::posix(CET).unwrap();
+        Some(parse_one(&vtodo_with(line), "l", "L", &cet).expect("a live task"))
+    }
+
+    /// The eight "today"s [`DUE_LABELS`] are read on: on, before, after, a
+    /// few days on, far on, far before, and the EU fall-back day and the day
+    /// after it.
+    const LABEL_TODAYS: [(i16, i8, i8); 8] = [
+        (2026, 7, 22),
+        (2026, 7, 21),
+        (2026, 7, 23),
+        (2026, 7, 25),
+        (2026, 8, 5),
+        (2026, 7, 1),
+        (2026, 10, 25),
+        (2026, 10, 26),
+    ];
+
+    /// Each [`DUE_SHAPES`] task's label on each of [`LABEL_TODAYS`], as the
+    /// chrono version wrote it on `main` before #1696.
+    const DUE_LABELS: [(&str, [&str; 8]); 8] = [
+        (
+            DUE_SHAPES[0],
+            [
+                "Today",
+                "Tomorrow",
+                "Overdue \u{b7} Yesterday",
+                "Overdue \u{b7} 3 days ago",
+                "Overdue \u{b7} Wed 22 Jul",
+                "Wed 22 Jul",
+                "Overdue \u{b7} Wed 22 Jul",
+                "Overdue \u{b7} Wed 22 Jul",
+            ],
+        ),
+        (
+            DUE_SHAPES[1],
+            [
+                "Today, 09:00",
+                "Tomorrow, 09:00",
+                "Overdue \u{b7} Yesterday",
+                "Overdue \u{b7} 3 days ago",
+                "Overdue \u{b7} Wed 22 Jul",
+                "Wed 22 Jul, 09:00",
+                "Overdue \u{b7} Wed 22 Jul",
+                "Overdue \u{b7} Wed 22 Jul",
+            ],
+        ),
+        (
+            DUE_SHAPES[2],
+            [
+                "Today, 11:00",
+                "Tomorrow, 11:00",
+                "Overdue \u{b7} Yesterday",
+                "Overdue \u{b7} 3 days ago",
+                "Overdue \u{b7} Wed 22 Jul",
+                "Wed 22 Jul, 11:00",
+                "Overdue \u{b7} Wed 22 Jul",
+                "Overdue \u{b7} Wed 22 Jul",
+            ],
+        ),
+        (
+            DUE_SHAPES[3],
+            [
+                "Today, 15:00",
+                "Tomorrow, 15:00",
+                "Overdue \u{b7} Yesterday",
+                "Overdue \u{b7} 3 days ago",
+                "Overdue \u{b7} Wed 22 Jul",
+                "Wed 22 Jul, 15:00",
+                "Overdue \u{b7} Wed 22 Jul",
+                "Overdue \u{b7} Wed 22 Jul",
+            ],
+        ),
+        (
+            DUE_SHAPES[4],
+            [
+                "Sun 25 Oct, 02:30",
+                "Sun 25 Oct, 02:30",
+                "Sun 25 Oct, 02:30",
+                "Sun 25 Oct, 02:30",
+                "Sun 25 Oct, 02:30",
+                "Sun 25 Oct, 02:30",
+                "Today, 02:30",
+                "Overdue \u{b7} Yesterday",
+            ],
+        ),
+        (
+            DUE_SHAPES[5],
+            [
+                "Sun 25 Oct",
+                "Sun 25 Oct",
+                "Sun 25 Oct",
+                "Sun 25 Oct",
+                "Sun 25 Oct",
+                "Sun 25 Oct",
+                "Today",
+                "Overdue \u{b7} Yesterday",
+            ],
+        ),
+        (
+            DUE_SHAPES[6],
+            [
+                "Sun 25 Oct, 02:30",
+                "Sun 25 Oct, 02:30",
+                "Sun 25 Oct, 02:30",
+                "Sun 25 Oct, 02:30",
+                "Sun 25 Oct, 02:30",
+                "Sun 25 Oct, 02:30",
+                "Today, 02:30",
+                "Overdue \u{b7} Yesterday",
+            ],
+        ),
+        (DUE_SHAPES[7], ["Overdue \u{b7} Sun 29 Mar"; 8]),
+    ];
+
+    /// **The byte-identity pin for the due labels (#1696).** Every
+    /// [`DUE_SHAPES`] task's [`format_due_on`] label on eight "today"s
+    /// (before, on, after, a week out, far out, the DST days), as literals
+    /// the chrono version wrote for the same tasks on `main`: "Today",
+    /// "Tomorrow", the weekday form, `, HH:MM` for a timed due (in the
+    /// viewer's zone, so a UTC 09:00 reads 11:00), and the three overdue
+    /// forms. The weekday numbering, the tables, `%H:%M` and the day count
+    /// across a DST change are each a row here.
+    #[test]
+    fn format_due_matches_the_chrono_labels_literally() {
+        for (line, labels) in DUE_LABELS {
+            let Some(task) = cet_task(line) else {
+                continue;
+            };
+            for ((y, m, d), want) in LABEL_TODAYS.into_iter().zip(labels) {
+                let today = jiff::civil::date(y, m, d);
+                assert_eq!(format_due_on(&task, today), want, "{line}, today {today}");
+            }
+        }
+    }
+
+    /// **The byte-identity pin for what the writes put on a VTODO (#1696).**
+    /// Each [`DUE_SHAPES`] due, read in [`CET`] and written back by
+    /// [`edit_todo`] (what the edit popover's Save sends) and by [`new_todo`]
+    /// (the create popover's Add), is the `DUE` line the chrono version
+    /// wrote for it on `main`: always the UTC instant, `DUE:…Z`. `None`
+    /// removes it on an edit and writes none on a create; `COMPLETED` and
+    /// the three stamps are the instant they were handed, in the same
+    /// spelling; and a whole created VTODO is pinned, so a property gained or
+    /// lost on the way reddens too.
+    #[test]
+    fn the_written_due_and_completed_lines_are_byte_identical() {
+        let line_of = |todo: &Todo, key: &str| {
+            wrap(todo)
+                .lines()
+                .find(|l| l.starts_with(key))
+                .map(str::to_string)
+        };
+        for (line, want) in DUE_SHAPES.into_iter().zip([
+            "DUE:20260721T220000Z",
+            "DUE:20260722T070000Z",
+            "DUE:20260722T090000Z",
+            "DUE:20260722T130000Z",
+            "DUE:20261025T003000Z",
+            "DUE:20261024T220000Z",
+            "DUE:20261025T003000Z",
+            "DUE:20260328T230000Z",
+        ]) {
+            let Some(task) = cet_task(line) else {
+                continue;
+            };
+            let due = task.due.expect("a due");
+            let mut edited = vtodo_with(line)
+                .parse::<Calendar>()
+                .ok()
+                .and_then(|cal| {
+                    cal.components.into_iter().find_map(|c| match c {
+                        CalendarComponent::Todo(t) => Some(t),
+                        _ => None,
+                    })
+                })
+                .expect("a VTODO");
+            edit_todo(&mut edited, "Task", Some(&due));
+            assert_eq!(
+                line_of(&edited, "DUE").as_deref(),
+                Some(want),
+                "{line}, edited"
+            );
+            let created = new_todo("u", "s", Some(&due), jiff::Timestamp::UNIX_EPOCH);
+            assert_eq!(
+                line_of(&created, "DUE").as_deref(),
+                Some(want),
+                "{line}, created"
+            );
+            edit_todo(&mut edited, "Task", None);
+            assert_eq!(line_of(&edited, "DUE"), None, "{line}: no date removes it");
+        }
+
+        let at = jiff::Timestamp::from_second(1_797_456_600).unwrap();
+        let mut todo = Todo::new();
+        complete_todo(&mut todo, true, at);
+        assert_eq!(
+            line_of(&todo, "COMPLETED").as_deref(),
+            Some("COMPLETED:20261216T213000Z")
+        );
+        assert_eq!(
+            line_of(&todo, "STATUS").as_deref(),
+            Some("STATUS:COMPLETED")
+        );
+        assert_eq!(
+            line_of(&todo, "PERCENT-COMPLETE").as_deref(),
+            Some("PERCENT-COMPLETE:100")
+        );
+        complete_todo(&mut todo, false, at);
+        assert_eq!(line_of(&todo, "COMPLETED"), None);
+        assert_eq!(line_of(&todo, "STATUS"), None);
+
+        let due = jiff::tz::TimeZone::posix(CET)
+            .unwrap()
+            .to_zoned_datetime(jiff::civil::date(2026, 12, 16).at(0, 0, 0, 0))
+            .unwrap();
+        assert_eq!(
+            wrap(&new_todo("u-1", "Buy milk", Some(&due), at)),
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:ICALENDAR-RS\r\nCALSCALE:GREGORIAN\r\n\
+             BEGIN:VTODO\r\nCREATED:20261216T213000Z\r\nDTSTAMP:20261216T213000Z\r\n\
+             DUE:20261215T230000Z\r\nLAST-MODIFIED:20261216T213000Z\r\n\
+             STATUS:NEEDS-ACTION\r\nSUMMARY:Buy milk\r\nUID:u-1\r\nEND:VTODO\r\n\
+             END:VCALENDAR\r\n"
+        );
+        assert_eq!(
+            line_of(&new_todo("u-1", "Buy milk", None, at), "DUE"),
+            None,
+            "no date writes none"
+        );
+        let mut bumped = Todo::new();
+        bump_last_modified(&mut bumped, at);
+        assert_eq!(
+            (
+                line_of(&bumped, "LAST-MODIFIED").as_deref(),
+                line_of(&bumped, "DTSTAMP").as_deref()
+            ),
+            (
+                Some("LAST-MODIFIED:20261216T213000Z"),
+                Some("DTSTAMP:20261216T213000Z")
+            )
+        );
     }
 
     // ── A due on a DST transition (#1554, #1579) ─────────────────────────
@@ -1609,18 +2095,28 @@ mod tests {
         let (due, got_all_day) =
             dpt_to_local(dpt, &jiff::tz::TimeZone::system()).expect("the due date is kept");
         assert_eq!(
-            due.with_timezone(&chrono::Utc).to_rfc3339(),
-            want,
+            due.timestamp(),
+            want.parse::<jiff::Timestamp>().expect("an instant"),
             "{kind} {at}"
         );
         assert_eq!(got_all_day, all_day, "{kind} {at}");
-        // Read back through chrono's `Local`, a second parser of the same `TZ`
-        // and the zone the `Task` it lands in still displays in: the wall
-        // clock itself, or for a date-only due, that date.
-        let reads = due.with_timezone(&Local).naive_local();
+        // The wall clock the `Task` shows (its own zone, since #1696), and the
+        // same read back through chrono's `Local`, a second parser of the same
+        // `TZ`: the wall clock itself, or for a date-only due, that date.
+        let shown = civil_datetime(at).unwrap();
+        let reads = chrono::DateTime::from_timestamp(due.timestamp().as_second(), 0)
+            .unwrap()
+            .with_timezone(&chrono::Local)
+            .naive_local();
         if all_day {
+            assert_eq!(due.date(), shown.date(), "{kind} {at}: shows another day");
             assert_eq!(reads.date(), at.date(), "{kind} {at}: reads another day");
         } else {
+            assert_eq!(
+                due.datetime(),
+                shown,
+                "{kind} {at}: shows another wall clock"
+            );
             assert_eq!(reads, at, "{kind} {at}: reads another wall clock");
         }
         println!("{LOCAL_CHILD_OK}");
@@ -1899,7 +2395,7 @@ mod tests {
                     "gap" => gaps += 1,
                     _ => ordinary += 1,
                 }
-                at += Duration::minutes(30);
+                at += chrono::Duration::minutes(30);
             }
         }
         // Two 30-minute slots in each one-hour fold and gap of Chicago, New
@@ -2034,8 +2530,8 @@ mod tests {
         let (due, all_day) = dpt_to_local(with_tzid(tzid, at), &jiff::tz::TimeZone::system())
             .expect("the due date is kept");
         assert_eq!(
-            due.with_timezone(&chrono::Utc).to_rfc3339(),
-            want,
+            due.timestamp(),
+            want.parse::<jiff::Timestamp>().expect("an instant"),
             "TZID={tzid} {at}"
         );
         assert!(!all_day, "TZID={tzid} {at}");
@@ -2358,9 +2854,9 @@ mod tests {
         );
     }
 
-    /// The three `icalendar` boundary conversions are exact: a date, a wall
+    /// The four `icalendar` boundary conversions are exact: a date, a wall
     /// clock to the nanosecond, and an instant to the nanosecond, before and
-    /// after the epoch.
+    /// after the epoch, and the write side (`ical_utc`) undoes the read side.
     #[test]
     fn the_icalendar_boundary_conversions_are_exact() {
         assert_eq!(
@@ -2392,10 +2888,7 @@ mod tests {
                 },
                 "{at}"
             );
-            assert_eq!(
-                crate::calendar::local_datetime(got),
-                Some(at.with_timezone(&Local))
-            );
+            assert_eq!(ical_utc(got), Some(at),);
         }
     }
 }

@@ -14,14 +14,14 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use chrono::{DateTime, Datelike, Local, NaiveDate};
 use hytte::adw::{self, prelude::*};
 use hytte::gtk::{self, glib};
 use hytte::prelude::*;
-use hytte::services::calendar::{fresh_system_zone, local_midnight};
+use hytte::services::calendar::local_midnight;
 use hytte::services::tasks::{self, Task, TaskList};
+use jiff::civil::{Date, Weekday};
 
-use super::calendar::{civil_date, local_of};
+use super::calendar::zoned_now;
 
 /// Build the sidebar tasks widget. Owns its own subscription to
 /// `tasks::tasks()`; refreshes on each sidebar open like the calendar
@@ -513,7 +513,7 @@ fn open_edit_popover(parent: &gtk::Widget, task: &Task, monitor: &Monitor) {
     column.append(&entry);
 
     let due_picker = DuePicker::new();
-    due_picker.set_value(task.due, task.due_all_day);
+    due_picker.set_value(task.due.as_ref(), task.due_all_day);
     column.append(due_picker.widget());
 
     let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
@@ -624,7 +624,7 @@ fn open_edit_popover(parent: &gtk::Widget, task: &Task, monitor: &Monitor) {
 struct DuePicker {
     container: gtk::Box,
     mode: Rc<RefCell<DueMode>>,
-    selected: Rc<RefCell<Option<NaiveDate>>>,
+    selected: Rc<RefCell<Option<Date>>>,
     summary_label: gtk::Label,
     calendar: gtk::Calendar,
     calendar_wrap: gtk::Revealer,
@@ -650,7 +650,7 @@ struct DuePicker {
 struct WeakDuePicker {
     container: glib::WeakRef<gtk::Box>,
     mode: Rc<RefCell<DueMode>>,
-    selected: Rc<RefCell<Option<NaiveDate>>>,
+    selected: Rc<RefCell<Option<Date>>>,
     summary_label: glib::WeakRef<gtk::Label>,
     calendar: glib::WeakRef<gtk::Calendar>,
     calendar_wrap: glib::WeakRef<gtk::Revealer>,
@@ -748,19 +748,40 @@ fn due_value(
 /// "Pick" mode, `selected`) stands for, by [`due_value`], with today and the
 /// day's start read in the viewer's zone as of this call.
 ///
-/// The zone is [`fresh_system_zone`], read once and used for the whole
-/// answer. Reread: jiff keeps the system zone for up to 5 minutes, while the
-/// chrono `Local` the answer is shown and stored through rereads it about once
-/// a second, so just after a host time-zone change a "Today" would be today's
+/// The zone is [`fresh_system_zone`](hytte::services::calendar::fresh_system_zone)
+/// (through [`zoned_now`]), read once and
+/// used for the whole answer. Reread: jiff keeps the system zone for up to 5
+/// minutes, so just after a host time-zone change a "Today" would be today's
 /// start in the old zone: the #1703 review moved a running shell from Berlin
 /// to New York at 20:00 on 2026-12-15 and the picker wrote
 /// `DUE:20261215T230000Z`, 18:00 that day in New York, already overdue. Read
 /// once: today and the day's start come from the same zone even if another
 /// thread resets jiff's process-wide cache in between. Once per read, which is
-/// once per save, not per task row.
-fn picked_due(mode: DueMode, selected: Option<NaiveDate>) -> Option<DateTime<Local>> {
-    let now = jiff::Timestamp::now().to_zoned_datetime(fresh_system_zone());
-    local_of(due_value(mode, selected.and_then(civil_date), &now)?.timestamp())
+/// once per save, not per task row. The answer is what
+/// `tasks::create_task`/`edit_task` take since #1696, and they write it as
+/// the UTC instant it names, byte for byte as before.
+fn picked_due(mode: DueMode, selected: Option<Date>) -> Option<jiff::ZonedDateTime> {
+    due_value(mode, selected, &zoned_now())
+}
+
+/// [`DuePicker::set_value`]'s pure part: the chip `due` seeds the picker
+/// with at the instant `now`, and in "Pick" mode the date it selects.
+/// "Today" is `now`'s date in the zone the due carries (the tasks pass's),
+/// so the two dates compared are one zone's, as [`tasks::format_due`]'s are.
+/// A seam, so the seeding can be tested without GTK or the real clock.
+fn seeded_mode(due: Option<&jiff::ZonedDateTime>, now: jiff::Timestamp) -> (DueMode, Option<Date>) {
+    let Some(due) = due else {
+        return (DueMode::None, None);
+    };
+    let date = due.date();
+    let today = now.to_zoned_datetime(due.time_zone().clone()).date();
+    if date == today {
+        (DueMode::Today, None)
+    } else if today.tomorrow().ok() == Some(date) {
+        (DueMode::Tomorrow, None)
+    } else {
+        (DueMode::Pick, Some(date))
+    }
 }
 
 impl DuePicker {
@@ -861,8 +882,8 @@ impl DuePicker {
             let y = c.year();
             let m = c.month() + 1; // gtk::Calendar months are 0-indexed
             let d = c.day();
-            if let (Ok(m_u32), Ok(d_u32)) = (u32::try_from(m), u32::try_from(d))
-                && let Some(date) = NaiveDate::from_ymd_opt(y, m_u32, d_u32)
+            if let (Ok(y), Ok(m), Ok(d)) = (i16::try_from(y), i8::try_from(m), i8::try_from(d))
+                && let Ok(date) = Date::new(y, m, d)
                 && let Some(p) = p.upgrade()
             {
                 *p.selected.borrow_mut() = Some(date);
@@ -903,7 +924,7 @@ impl DuePicker {
                 self.calendar_wrap.set_reveal_child(true);
                 // Seed the calendar with today if nothing selected yet.
                 if self.selected.borrow().is_none() {
-                    let today = Local::now().date_naive();
+                    let today = zoned_now().date();
                     *self.selected.borrow_mut() = Some(today);
                     if let Some(dt) = glib_date(today) {
                         self.calendar.select_day(&dt);
@@ -940,7 +961,7 @@ impl DuePicker {
             DueMode::Pick => {
                 let label = selected.map_or_else(
                     || "Pick a date".to_string(),
-                    |d| format!("Due {}", short_date(d)),
+                    |d| pick_summary(d, zoned_now().date()),
                 );
                 self.summary_label.set_visible(true);
                 self.summary_label.set_text(&label);
@@ -950,10 +971,8 @@ impl DuePicker {
 
     /// Current value as the start of the chosen day, in local time. Returns
     /// `None` when the picker is in "No date" mode, or in "Pick" mode with no
-    /// date selected yet. See [`picked_due`]. The day starts in jiff (#1694)
-    /// and reaches `tasks::create_task`/`edit_task` as the chrono instant
-    /// they still take until #1696.
-    fn value(&self) -> Option<DateTime<Local>> {
+    /// date selected yet. See [`picked_due`].
+    fn value(&self) -> Option<jiff::ZonedDateTime> {
         picked_due(*self.mode.borrow(), *self.selected.borrow())
     }
 
@@ -961,25 +980,18 @@ impl DuePicker {
     /// the date matches; otherwise falls to "Pick" with the date selected.
     /// Flips the visible chip in sync so the popover doesn't open with
     /// `mode = Today` but the "No date" chip still pressed.
-    fn set_value(&self, due: Option<DateTime<Local>>, _all_day: bool) {
-        let mode = match due {
-            None => DueMode::None,
-            Some(dt) => {
-                let date = dt.date_naive();
-                let today = Local::now().date_naive();
-                if date == today {
-                    DueMode::Today
-                } else if date == today + chrono::Duration::days(1) {
-                    DueMode::Tomorrow
-                } else {
-                    *self.selected.borrow_mut() = Some(date);
-                    if let Some(gdt) = glib_date(date) {
-                        self.calendar.select_day(&gdt);
-                    }
-                    DueMode::Pick
-                }
+    ///
+    /// "Today" is read in the zone the due carries (the tasks pass's), so the
+    /// two dates compared are one zone's, as [`tasks::format_due`]'s are
+    /// ([`seeded_mode`]).
+    fn set_value(&self, due: Option<&jiff::ZonedDateTime>, _all_day: bool) {
+        let (mode, picked) = seeded_mode(due, jiff::Timestamp::now());
+        if let Some(date) = picked {
+            *self.selected.borrow_mut() = Some(date);
+            if let Some(gdt) = glib_date(date) {
+                self.calendar.select_day(&gdt);
             }
-        };
+        }
         *self.mode.borrow_mut() = mode;
         self.set_active_chip(mode);
         self.calendar_wrap.set_reveal_child(mode == DueMode::Pick);
@@ -1008,35 +1020,48 @@ impl DuePicker {
     }
 }
 
-fn glib_date(d: NaiveDate) -> Option<glib::DateTime> {
-    let m = i32::try_from(d.month()).ok()?;
-    let day = i32::try_from(d.day()).ok()?;
-    glib::DateTime::from_local(d.year(), m, day, 0, 0, 0.0).ok()
+fn glib_date(d: Date) -> Option<glib::DateTime> {
+    glib::DateTime::from_local(
+        i32::from(d.year()),
+        i32::from(d.month()),
+        i32::from(d.day()),
+        0,
+        0,
+        0.0,
+    )
+    .ok()
 }
 
-fn short_date(d: NaiveDate) -> String {
-    let today = Local::now().date_naive();
-    let delta = d.signed_duration_since(today).num_days();
-    match delta {
-        0 => "today".to_string(),
-        1 => "tomorrow".to_string(),
-        _ => format!("{} {} {}", weekday(d), d.day(), month(d.month())),
+/// The "Pick" summary line: `"Due today"`, `"Due tomorrow"` or
+/// `"Due Wed 15 Apr"` relative to `today`, byte for byte as before #1696
+/// (`pick_summary_matches_the_chrono_labels`).
+fn pick_summary(d: Date, today: Date) -> String {
+    format!("Due {}", short_date(d, today))
+}
+
+fn short_date(d: Date, today: Date) -> String {
+    if d == today {
+        "today".to_string()
+    } else if today.tomorrow().ok() == Some(d) {
+        "tomorrow".to_string()
+    } else {
+        format!("{} {} {}", weekday(d), d.day(), month(d.month()))
     }
 }
 
-fn weekday(d: NaiveDate) -> &'static str {
+fn weekday(d: Date) -> &'static str {
     match d.weekday() {
-        chrono::Weekday::Mon => "Mon",
-        chrono::Weekday::Tue => "Tue",
-        chrono::Weekday::Wed => "Wed",
-        chrono::Weekday::Thu => "Thu",
-        chrono::Weekday::Fri => "Fri",
-        chrono::Weekday::Sat => "Sat",
-        chrono::Weekday::Sun => "Sun",
+        Weekday::Monday => "Mon",
+        Weekday::Tuesday => "Tue",
+        Weekday::Wednesday => "Wed",
+        Weekday::Thursday => "Thu",
+        Weekday::Friday => "Fri",
+        Weekday::Saturday => "Sat",
+        Weekday::Sunday => "Sun",
     }
 }
 
-fn month(m: u32) -> &'static str {
+fn month(m: i8) -> &'static str {
     match m {
         1 => "Jan",
         2 => "Feb",
@@ -1065,7 +1090,52 @@ mod due_value_tests {
     use super::super::calendar::tz_fixtures::{
         fixed_offset_tzif, havana, tzdb_zone_or_skip, utc, zoned,
     };
-    use super::{DueMode, due_value, picked_due};
+    use super::{DueMode, due_value, pick_summary, picked_due, seeded_mode};
+
+    /// **A due the new zone's pass republished seeds "Tomorrow", and saves
+    /// unchanged** (#1715 review, MED, the picker's half;
+    /// `hytte_services::tasks`' `the_first_pass_after_a_zone_change_republishes_the_list`
+    /// is the list's). `DUE:20261217T050000Z` is 00:00 on the 17th in New
+    /// York. At 19:00 on the 16th there, the due a New York pass publishes
+    /// seeds the edit popover with "Tomorrow", and saving that writes the
+    /// same instant back. The due a Berlin pass read (01:00 on the 17th
+    /// there), which the list kept until some task changed while its dedup
+    /// ignored the zone, seeded "Today", and saving that wrote 05:00Z on the
+    /// 16th: the due moved a day early, as the review's run under libfaketime
+    /// showed. A date three days out seeds "Pick" with that date.
+    #[test]
+    fn a_due_republished_in_the_new_zone_seeds_tomorrow_and_saves_unchanged() {
+        let (Some(berlin), Some(new_york)) = (
+            tzdb_zone_or_skip("Europe/Berlin"),
+            tzdb_zone_or_skip("America/New_York"),
+        ) else {
+            return;
+        };
+        let stored = utc(2026, 12, 17, 5);
+        let now = utc(2026, 12, 17, 0);
+        let now_in_new_york = now.to_zoned_datetime(new_york.clone());
+        let save = |mode| due_value(mode, None, &now_in_new_york).map(|t| t.timestamp());
+
+        let republished = stored.to_zoned_datetime(new_york.clone());
+        let (mode, picked) = seeded_mode(Some(&republished), now);
+        assert_eq!((mode, picked), (DueMode::Tomorrow, None));
+        assert_eq!(save(mode), Some(stored), "saved unchanged");
+
+        let berlin_read = stored.to_zoned_datetime(berlin);
+        let (mode, _) = seeded_mode(Some(&berlin_read), now);
+        assert_eq!(
+            (mode, save(mode)),
+            (DueMode::Today, Some(utc(2026, 12, 16, 5))),
+            "fixture: what the list a Berlin pass left seeded, and saved a day early"
+        );
+
+        let later = utc(2026, 12, 20, 5).to_zoned_datetime(new_york);
+        assert_eq!(
+            seeded_mode(Some(&later), now),
+            (DueMode::Pick, Some(jiff::civil::date(2026, 12, 20)))
+        );
+        assert_eq!(seeded_mode(None, now), (DueMode::None, None));
+    }
 
     /// [`due_value`] in `now`'s zone, as the instant it names.
     fn due(
@@ -1116,6 +1186,37 @@ mod due_value_tests {
         assert_eq!(due(DueMode::Pick, None, &now), None);
     }
 
+    /// **The "Pick" summary line is byte-identical (#1696)**: "Due today",
+    /// "Due tomorrow" (across a year end too), and the weekday form, whose
+    /// weekday and month tables run on jiff's numbering now. Every day from
+    /// 1900 to 2100 is held to chrono's own `%a %-d %b`, which the tables
+    /// spelled out by hand before, until chrono leaves this crate (#1698).
+    #[test]
+    fn pick_summary_matches_the_chrono_labels() {
+        use jiff::civil::date;
+        let today = date(2026, 4, 1);
+        assert_eq!(pick_summary(today, today), "Due today");
+        assert_eq!(pick_summary(date(2026, 4, 2), today), "Due tomorrow");
+        assert_eq!(pick_summary(date(2026, 4, 15), today), "Due Wed 15 Apr");
+        assert_eq!(pick_summary(date(2026, 3, 31), today), "Due Tue 31 Mar");
+        assert_eq!(
+            pick_summary(date(2027, 1, 1), date(2026, 12, 31)),
+            "Due tomorrow"
+        );
+        let far = date(2500, 1, 1);
+        let mut day = date(1900, 1, 1);
+        let mut theirs = chrono::NaiveDate::from_ymd_opt(1900, 1, 1).unwrap();
+        while day < date(2100, 1, 1) {
+            assert_eq!(
+                pick_summary(day, far),
+                format!("Due {}", theirs.format("%a %-d %b")),
+                "{day}"
+            );
+            day = day.tomorrow().unwrap();
+            theirs = theirs.succ_opt().unwrap();
+        }
+    }
+
     const PICKER_CHILD: &str = "TROLLSHELL_1703_DUE_PICKER_CHILD";
     const PICKER_CHILD_OK: &str = "trollshell-1703-due-picker-child-reached-the-end";
 
@@ -1157,8 +1258,8 @@ mod due_value_tests {
             return;
         };
         let zone = std::path::Path::new(&zone);
-        let day = chrono::NaiveDate::from_ymd_opt(2026, 6, 15);
-        let pick = || picked_due(DueMode::Pick, day).map(|due| due.timestamp());
+        let day = Some(jiff::civil::date(2026, 6, 15));
+        let pick = || picked_due(DueMode::Pick, day).map(|due| due.timestamp().as_second());
         assert_eq!(
             pick(),
             Some(utc(2026, 6, 14, 23).as_second()),
@@ -1231,8 +1332,8 @@ mod due_value_tests {
 /// * **`day-selected` tracks the day-of-month only.** `gtk_calendar_select_day`
 ///   sets year, month and day through three change-guarded setters and only
 ///   the day setter emits. So the test date must differ from today *in its
-///   day-of-month*, or the test silently covers nothing. `Local::now() +
-///   5 days` satisfies this unconditionally: it is neither today nor tomorrow
+///   day-of-month*, or the test silently covers nothing. Today plus
+///   5 days satisfies this unconditionally: it is neither today nor tomorrow
 ///   (so `set_value` reaches the `else` branch that calls `select_day` at all)
 ///   and it can never share today's day-of-month, since that would need a
 ///   five-day month. "A month out" or "same day next year" both emit zero.
@@ -1271,30 +1372,35 @@ mod due_value_tests {
 #[cfg(all(test, feature = "system-tests"))]
 mod tests {
     use super::{DueMode, DuePicker};
-    use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, NaiveTime, TimeZone};
     use hytte::adw::{self, prelude::*};
     use hytte::gtk;
+    use jiff::ToSpan as _;
+    use jiff::civil::Date;
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
 
-    /// `set_value` reads only `dt.date_naive()`, so the wall-clock time is
+    /// `set_value` reads only `dt.date()`, so the wall-clock time is
     /// irrelevant to the code under test — but local *midnight* does not exist
-    /// on a spring-forward day in some zones, and `.single()` returns `None`
+    /// on a spring-forward day in some zones, and `.unambiguous()` fails
     /// there. Noon exists everywhere.
-    fn at_noon(date: NaiveDate) -> DateTime<Local> {
-        let noon = NaiveTime::from_hms_opt(12, 0, 0).expect("12:00:00 is a valid wall-clock time");
-        Local
-            .from_local_datetime(&date.and_time(noon))
-            .single()
+    fn at_noon(date: Date) -> jiff::ZonedDateTime {
+        jiff::tz::TimeZone::system()
+            .to_ambiguous_zoned_datetime(date.at(12, 0, 0, 0))
+            .unambiguous()
             .expect("local noon is unambiguous in every real time zone")
+    }
+
+    /// Today, as the picker reads it.
+    fn today() -> Date {
+        super::zoned_now().date()
     }
 
     /// A Pick-mode date whose **day-of-month** is guaranteed to differ from
     /// today's — see the module doc. `+5 days` is neither today nor tomorrow
     /// (so `set_value` takes the branch that calls `select_day`) and cannot
     /// land on today's day-of-month, since that would need a five-day month.
-    fn pick_date() -> NaiveDate {
-        Local::now().date_naive() + Duration::days(5)
+    fn pick_date() -> Date {
+        today().checked_add(5.days()).expect("in range")
     }
 
     /// Count `day-selected` emissions on the picker's own calendar, and record
@@ -1312,6 +1418,46 @@ mod tests {
         (emissions, free_inside)
     }
 
+    /// **`set_value` seeds from the zone the due carries** (#1715 review,
+    /// MED): a due at the start of tomorrow in a zone 3 h 17 min east of the
+    /// host's opens the picker on "Tomorrow", with that chip pressed, on the
+    /// real clock. The rule itself is `due_value_tests`'
+    /// `a_due_republished_in_the_new_zone_seeds_tomorrow_and_saves_unchanged`,
+    /// on a fixed clock; this is its wiring to the picker. A run that crosses
+    /// midnight in that zone while it seeds starts over.
+    #[gtk::test]
+    fn set_value_seeds_tomorrow_in_the_zone_the_due_carries() {
+        adw::init().expect("libadwaita init");
+        let host = jiff::tz::TimeZone::system().to_offset(jiff::Timestamp::now());
+        let east = jiff::tz::Offset::from_seconds(host.seconds() + 3 * 3600 + 17 * 60)
+            .expect("an offset")
+            .to_time_zone();
+        let today = || {
+            jiff::Timestamp::now()
+                .to_zoned_datetime(east.clone())
+                .date()
+        };
+        for _ in 0..3 {
+            let seeded_on = today();
+            let due = hytte::services::calendar::local_midnight(
+                seeded_on.tomorrow().expect("in range"),
+                &east,
+            );
+            let picker = DuePicker::new();
+            picker.set_value(Some(&due), false);
+            if today() != seeded_on {
+                continue;
+            }
+            assert_eq!(*picker.mode.borrow(), DueMode::Tomorrow);
+            assert!(
+                picker.chip_tomorrow.is_active(),
+                "the Tomorrow chip is pressed"
+            );
+            return;
+        }
+        panic!("the clock crossed midnight in the test's zone on three runs");
+    }
+
     /// Leg 1: `set_value` → `Calendar::select_day` → `day-selected` →
     /// `*p.selected.borrow_mut()`.
     ///
@@ -1325,7 +1471,7 @@ mod tests {
         let (emissions, free_inside) = watch_calendar(&picker);
 
         let date = pick_date();
-        picker.set_value(Some(at_noon(date)), false);
+        picker.set_value(Some(&at_noon(date)), false);
 
         assert_eq!(
             emissions.get(),
@@ -1345,7 +1491,7 @@ mod tests {
         assert!(picker.chip_pick.is_active());
 
         emissions.set(0);
-        picker.set_value(Some(at_noon(date)), false);
+        picker.set_value(Some(&at_noon(date)), false);
         assert_eq!(
             emissions.get(),
             0,
@@ -1388,7 +1534,7 @@ mod tests {
             }
         });
 
-        picker.set_value(Some(at_noon(pick_date())), false);
+        picker.set_value(Some(&at_noon(pick_date())), false);
 
         assert_eq!(
             *order.borrow(),
@@ -1458,11 +1604,7 @@ mod tests {
         let due = picker
             .value()
             .expect("Today mode yields a due date without touching `selected`");
-        assert_eq!(
-            due.date_naive(),
-            Local::now().date_naive(),
-            "the \"Today\" chip must mean today"
-        );
+        assert_eq!(due.date(), today(), "the \"Today\" chip must mean today");
         assert!(
             picker.summary_label.is_visible(),
             "`set_mode` also reveals the summary label, so this is a second, independent witness \
@@ -1486,27 +1628,21 @@ mod tests {
         // A fresh gtk::Calendar sits on *today*, so the first move has to
         // differ from today's day-of-month to emit at all. Anchor on a day
         // that exists in every month and is never today's.
-        let anchor = if Local::now().date_naive().day() == 15 {
-            14
-        } else {
-            15
-        };
-        let on = |y, m, d| {
-            NaiveDate::from_ymd_opt(y, m, d).expect("hand-written calendar date is valid")
-        };
+        let anchor = if today().day() == 15 { 14 } else { 15 };
+        let on = |y, m, d| Date::new(y, m, d).expect("hand-written calendar date is valid");
         let take = || {
             let n = emissions.get();
             emissions.set(0);
             n
         };
 
-        picker.set_value(Some(at_noon(on(2020, 3, anchor))), false);
+        picker.set_value(Some(&at_noon(on(2020, 3, anchor))), false);
         assert_eq!(take(), 1, "a first move to a new day-of-month emits");
-        picker.set_value(Some(at_noon(on(2020, 4, anchor))), false);
+        picker.set_value(Some(&at_noon(on(2020, 4, anchor))), false);
         assert_eq!(take(), 0, "month-only change is silent (measured)");
-        picker.set_value(Some(at_noon(on(2021, 4, anchor))), false);
+        picker.set_value(Some(&at_noon(on(2021, 4, anchor))), false);
         assert_eq!(take(), 0, "year-only change is silent (measured)");
-        picker.set_value(Some(at_noon(on(2021, 4, anchor + 1))), false);
+        picker.set_value(Some(&at_noon(on(2021, 4, anchor + 1))), false);
         assert_eq!(take(), 1, "day-of-month change emits");
     }
 }

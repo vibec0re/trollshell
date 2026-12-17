@@ -362,10 +362,12 @@ const BATTERY_PALETTE: [[u8; 3]; 4] = [
 
 /// The colour of the battery at `path` among `history`'s batteries (#1667):
 /// its slot of [`BATTERY_PALETTE`] from [`palette_slots`], keyed by the
-/// battery itself, not by where `UPower` listed it, which graph it is drawn
-/// in, or which other batteries are present. So a battery keeps its colour
-/// across both graphs, in the legend, across reads that list the batteries in
-/// another order, and when another battery is pulled.
+/// battery itself, not by where `UPower` listed it or which graph it is drawn
+/// in. So a battery keeps its colour across both graphs, in the legend,
+/// across reads that list the batteries in another order, and when another
+/// battery is pulled, with one exception: a battery whose name wants a slot
+/// another holds (`BAT4` beside `BAT0`) was moved to the next free one, and
+/// moves again when the batteries around it change (#1720 re-review, NIT).
 fn battery_color(history: &BatteryHistory, path: &str) -> [u8; 3] {
     let slot = palette_slots(history)
         .into_iter()
@@ -1071,11 +1073,14 @@ mod history_text_tests {
     /// `BAT1` and `BAT2` on their colours rather than shifting them down one.
     /// A name that ends in no number ranks among those that end in none, and
     /// two batteries that want one slot are told apart in path order, the
-    /// numbered ones first.
+    /// numbered ones first. With every slot taken, a battery shares the one it
+    /// wants. A battery moved off the slot it wants is the one that can move
+    /// again when another is pulled (#1720 re-review, NIT).
     ///
     /// **Falsified** by ranking every battery by path (pulling `BAT0` turns
-    /// `BAT1` blue), or by letting two batteries share a slot while another is
-    /// free.
+    /// `BAT1` blue), by letting two batteries share a slot while another is
+    /// free, or by sharing slot 0 rather than the wanted one when the palette
+    /// is full.
     #[test]
     fn a_batterys_colour_survives_another_being_pulled() {
         assert_eq!(slots(&[BAT0, BAT1, BAT2]), [0, 1, 2]);
@@ -1110,6 +1115,20 @@ mod history_text_tests {
             slots(&[BAT0, BAT1, BAT2, bat3, bat4]),
             [0, 1, 2, 3, 0],
             "five batteries: one slot is shared"
+        );
+        let bat5 = format!("{devices}/battery_BAT5");
+        assert_eq!(
+            slots(&[BAT0, BAT1, BAT2, bat3, bat5.as_str()]),
+            [0, 1, 2, 3, 1],
+            "a full palette: BAT5 shares the slot its name wants, not the first"
+        );
+        // The documented exception: a battery moved off the slot it wants
+        // moves again when the batteries around it change.
+        assert_eq!(slots(&[BAT0, BAT1, bat4]), [0, 1, 2]);
+        assert_eq!(
+            slots(&[BAT0, bat4]),
+            [0, 1],
+            "BAT1 pulled: BAT4 takes its slot"
         );
     }
 

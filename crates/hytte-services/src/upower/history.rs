@@ -238,9 +238,17 @@ const _: () = assert!(
 const MAX_HOLD: u32 = 15 * 60;
 
 /// `GetHistory`'s `timespan` for the rate: the window plus one [`MAX_HOLD`],
-/// so the reading standing at the window's left edge is in the reply, and over
-/// the 95 % `UPower` cuts every timespan to (`src/up-history.c:224`):
+/// over the 95 % `UPower` cuts every timespan to (`src/up-history.c:224`):
 /// `(86 400 + 900) / 0.95 = 91 894.7`.
+///
+/// The extra [`MAX_HOLD`] is what [`unread`] needs at the left edge: a
+/// stretch starts [`MAX_HOLD`] after the discharging row before it, so for a
+/// suspend that starts in the window's first quarter hour that row is still
+/// in the reply. It does not reach every reading that stands at the left
+/// edge: a rate reading stands until its next row however old it is
+/// ([`Kind::hold`]), and one older than this is not in the reply, so a
+/// discharge rate that has not moved since before it reads 0 W from the
+/// window's start to its next row (see the module docs).
 const RATE_TIMESPAN: u32 = 91_895;
 
 /// `GetHistory`'s `timespan` for the charge: the whole log `UPower` keeps
@@ -1904,7 +1912,11 @@ mod tests {
     /// Any row of either series ends a silence, and that read decides it: a
     /// charge row inside the hold means `UPower` was still reading; one after
     /// a silence is no break on its own, but is with the resume's rate row
-    /// beside it; and a daemon-start marker is a break.
+    /// beside it; and a daemon-start marker in that read is a break, while
+    /// one anywhere else is not.
+    ///
+    /// **Falsified** by reading no marker as a break (the restarts draw as a
+    /// line), or any marker anywhere (the last plateau breaks).
     #[test]
     fn the_read_that_ends_a_silence_decides_it() {
         let rate: Vec<HistoryRow> = vec![(0, 8.0, DISCHARGING), (5_000, 7.0, DISCHARGING)];
@@ -1941,6 +1953,21 @@ mod tests {
             unread_seconds(&[(0, 8.0, DISCHARGING)], &charge_marker, day()),
             vec![0.0, 900.0, 0.0, 0.0, 0.0, 0.0],
             "the marker in the charge series"
+        );
+        // A marker elsewhere in the record breaks nothing: only one in the
+        // read that ends the silence counts. A steady 8 W from 100 s, ended
+        // by the rate moving at 5 000 s, with a restart before it and one
+        // after it (#1720 re-review, NIT).
+        let elsewhere: Vec<HistoryRow> = vec![
+            (0, 0.0, UNKNOWN),
+            (100, 8.0, DISCHARGING),
+            (5_000, 7.0, DISCHARGING),
+        ];
+        let later_marker: Vec<HistoryRow> = vec![(5_300, 0.0, UNKNOWN)];
+        assert_eq!(
+            unread_seconds(&elsewhere, &later_marker, day()),
+            vec![0.0; 6],
+            "a plateau with a restart elsewhere in its record"
         );
     }
 

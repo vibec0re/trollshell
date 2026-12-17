@@ -1512,6 +1512,12 @@ async fn wait_stop_watch(seen: &Mutex<Vec<String>>) {
 /// first call of every read of its links.
 const NM_GET_DEVICES: &str = "org.freedesktop.NetworkManager GetDevices";
 
+/// The takeover watch asking the bus whether `NetworkManager`'s name has an
+/// owner, as [`monitor`] records it: once, from `NetworkManager`, after its
+/// rule is in place and before it first waits (#1718 re-review, LOW 2).
+/// Nothing else in the service asks it.
+const NM_HAS_OWNER: &str = "org.freedesktop.DBus NameHasOwner org.freedesktop.NetworkManager";
+
 /// Whether a recorded link list is `NetworkManager`'s (`nm0`) and whether it
 /// is networkd's (`eth0`, `wlan0`).
 fn whose(links: &[String]) -> (bool, bool) {
@@ -2434,7 +2440,9 @@ async fn n17_an_undecided_networkd_keeps_the_list_until_a_decided_reading() {
 ///
 /// **Falsification:** leave `NetworkManager`'s name out of the takeover
 /// watch and the list stays `nm0`; read networkd at the loss (no grace)
-/// and the restart reads it and moves the list.
+/// and the restart reads it and moves the list; hand
+/// `until_networkd_takes_over` a question that answers `true` without the
+/// bus and the bus never sees it asked.
 #[tokio::test(flavor = "multi_thread")]
 async fn n18_a_networkmanager_that_stops_after_the_switch_gives_the_list_back() {
     const TEST: &str = "n18_a_networkmanager_that_stops_after_the_switch_gives_the_list_back";
@@ -2449,8 +2457,16 @@ async fn n18_a_networkmanager_that_stops_after_the_switch_gives_the_list_back() 
 
     let (nm, _) = fake_networkmanager(&address).await;
     wait_published(&service, LinkSource::NetworkManager, &["nm0"]).await;
-    // The takeover watch's first read is in by then.
+    // The takeover watch's first read is in by then, and its one question
+    // whether `NetworkManager` has its name: the production watch asks it
+    // through the bus (#1718 re-review, LOW 2; the unit tests inject it).
     tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        count(&seen, NM_HAS_OWNER),
+        1,
+        "the takeover watch did not ask once whether NetworkManager has its name: {:?}",
+        seen.lock().expect("seen")
+    );
     let published = record(&service);
     let before = count(&seen, LIST_LINKS);
 

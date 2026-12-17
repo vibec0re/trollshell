@@ -850,8 +850,7 @@ fn due_value(
 /// "Pick" mode, `selected`) stands for, by [`due_value`], with today and the
 /// day's start read in the viewer's zone as of this call.
 ///
-/// The zone is [`fresh_system_zone`](hytte::services::calendar::fresh_system_zone)
-/// (through [`zoned_now`]), read once and
+/// The zone is [`fresh_system_zone`] (through [`zoned_now`]), read once and
 /// used for the whole answer. Reread: jiff keeps the system zone for up to 5
 /// minutes, so just after a host time-zone change a "Today" would be today's
 /// start in the old zone: the #1703 review moved a running shell from Berlin

@@ -1031,7 +1031,11 @@ fn wall_clock_in(tz: &jiff::tz::TimeZone, wall: jiff::civil::DateTime) -> Option
 // for the UTC values this module writes (`DUE`, `COMPLETED` and the stamps).
 // Each is exact: chrono's and jiff's civil types name the same proleptic
 // Gregorian dates and times, and an instant is an instant. Nothing outside
-// this section converts between the two (#1696).
+// this section converts between the two (#1696). Since #1698 `hytte-services`
+// is the only member that depends on chrono, and only for this boundary: these
+// conversions, `format_utc` below, the `DatePerhapsTime` match in
+// `dpt_to_zone` that hands icalendar's values to them, and the tests that
+// build `icalendar` values.
 
 /// A `DUE` date as a jiff date. `None` outside jiff's range (years −9999 to
 /// 9999), which chrono's is wider than.
@@ -2368,24 +2372,20 @@ mod tests {
             "{kind} {at}"
         );
         assert_eq!(got_all_day, all_day, "{kind} {at}");
-        // The wall clock the `Task` shows (its own zone, since #1696), and the
-        // same read back through chrono's `Local`, a second parser of the same
-        // `TZ`: the wall clock itself, or for a date-only due, that date.
+        // The wall clock the `Task` shows (its own zone, since #1696): the
+        // wall clock itself, or for a date-only due, that date. The instant
+        // is the literal `want` above, so the row's `TZ`, wall clock and
+        // instant are all pinned; until #1698 a read back through chrono's
+        // `Local` checked them a second time.
         let shown = civil_datetime(at).unwrap();
-        let reads = chrono::DateTime::from_timestamp(due.timestamp().as_second(), 0)
-            .unwrap()
-            .with_timezone(&chrono::Local)
-            .naive_local();
         if all_day {
             assert_eq!(due.date(), shown.date(), "{kind} {at}: shows another day");
-            assert_eq!(reads.date(), at.date(), "{kind} {at}: reads another day");
         } else {
             assert_eq!(
                 due.datetime(),
                 shown,
                 "{kind} {at}: shows another wall clock"
             );
-            assert_eq!(reads, at, "{kind} {at}: reads another wall clock");
         }
         println!("{LOCAL_CHILD_OK}");
     }

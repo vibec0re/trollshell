@@ -1662,51 +1662,78 @@ mod clock_state_tests {
         assert_eq!(state.iso, "1969-12-31T23:59:59.500+00:00");
     }
 
-    /// Differential: the same instants through chrono's own `to_rfc3339()`
-    /// and `timestamp()`, across every quarter-hour offset from −12:00 to
-    /// +14:00, odd-second offsets either side of a rounding edge, and
-    /// fractions of each width. Goes when chrono leaves this crate (#1698);
-    /// the literal tables above stay.
+    /// The edges the tables above leave out, against literal bytes:
+    /// chrono's own `to_rfc3339()` and `timestamp()` for each instant,
+    /// printed by one last run of the differential that held a grid of
+    /// instants, offsets and fractions to them until #1698. The leap day and
+    /// the epoch, each read from a zone west of it (the date before); the
+    /// year 0 (`0000`) and the year −1 west of it (`-0001`, four digits and a
+    /// sign, where jiff's `%Y` writes `-001`); a year of −998 (`-0998`);
+    /// rounding either side of each edge (−00:44:29 is `-00:44`, ±00:00:30
+    /// and ±00:00:31 are `±00:01`, +05:30:29 is `+05:30`); and an offset
+    /// that rounds to 24:00, which is held at `±23:59` as chrono's was.
     #[test]
-    fn iso_and_unix_match_chrono_byte_for_byte() {
-        let mut offsets: Vec<i32> = (-48..=56).map(|q| q * 15 * 60).collect();
-        offsets.extend([-2670, -2669, -31, -30, -29, 29, 30, 31, 19_829]);
-        // Up to the 24:00 a rounded offset must never reach (chrono clamps).
-        offsets.extend([-86_399, -86_370, 86_370, 86_399]);
-        let fractions = [
-            0,
-            1,
-            999,
-            1_000,
-            12_000,
-            1_000_000,
-            100_000_000,
-            120_000_000,
-            123_400_000,
-            123_456_000,
-            123_456_789,
-            999_999_999,
-        ];
-        // 2000-02-29T00:00:00Z among them, for the leap day; then 0000-01-01
-        // and a year of -998, where chrono writes `-0998` (jiff cannot hold
-        // the year 10000 chrono writes `+10000`).
-        for unix in [UNIX, 951_782_400, 0, -1, -62_167_219_200, -93_660_000_000] {
-            for &offset in &offsets {
-                for nanos in fractions {
-                    let ours = to_clock_state(&zoned(unix, nanos, offset));
-                    let theirs = chrono::DateTime::from_timestamp(
-                        unix,
-                        u32::try_from(nanos).expect("non-negative"),
-                    )
-                    .expect("in range")
-                    .with_timezone(&chrono::FixedOffset::east_opt(offset).expect("in range"));
-                    assert_eq!(
-                        (ours.iso.as_str(), ours.unix),
-                        (theirs.to_rfc3339().as_str(), theirs.timestamp()),
-                        "unix {unix}, nanos {nanos}, offset {offset}"
-                    );
-                }
-            }
+    fn iso_and_unix_at_the_edges_match_the_chrono_bytes() {
+        for ((unix, nanos, offset), (iso, unix_out)) in [
+            (
+                (951_782_400, 0, 0),
+                ("2000-02-29T00:00:00+00:00", 951_782_400),
+            ),
+            (
+                (951_782_400, 0, -3600),
+                ("2000-02-28T23:00:00-01:00", 951_782_400),
+            ),
+            ((0, 0, 0), ("1970-01-01T00:00:00+00:00", 0)),
+            ((0, 0, -1800), ("1969-12-31T23:30:00-00:30", 0)),
+            (
+                (-1, 999_999_999, 0),
+                ("1969-12-31T23:59:59.999999999+00:00", -1),
+            ),
+            ((-1, 1, 3600), ("1970-01-01T00:59:59.000000001+01:00", -1)),
+            (
+                (-62_167_219_200, 0, 0),
+                ("0000-01-01T00:00:00+00:00", -62_167_219_200),
+            ),
+            (
+                (-62_167_219_200, 0, -3600),
+                ("-0001-12-31T23:00:00-01:00", -62_167_219_200),
+            ),
+            (
+                (-62_167_219_200, 123_456_789, 19_829),
+                ("0000-01-01T05:30:29.123456789+05:30", -62_167_219_200),
+            ),
+            (
+                (-93_660_000_000, 0, 0),
+                ("-0998-01-13T05:20:00+00:00", -93_660_000_000),
+            ),
+            (
+                (-93_660_000_000, 500_000_000, -86_399),
+                ("-0998-01-12T05:20:01.500-23:59", -93_660_000_000),
+            ),
+            ((UNIX, 0, -2669), ("2026-07-11T13:04:31-00:44", UNIX)),
+            ((UNIX, 0, -31), ("2026-07-11T13:48:29-00:01", UNIX)),
+            ((UNIX, 0, -30), ("2026-07-11T13:48:30-00:01", UNIX)),
+            ((UNIX, 0, 31), ("2026-07-11T13:49:31+00:01", UNIX)),
+            ((UNIX, 0, 19_829), ("2026-07-11T19:19:29+05:30", UNIX)),
+            ((UNIX, 0, 86_370), ("2026-07-12T13:48:30+23:59", UNIX)),
+            ((UNIX, 0, 86_399), ("2026-07-12T13:48:59+23:59", UNIX)),
+            ((UNIX, 0, -86_370), ("2026-07-10T13:49:30-23:59", UNIX)),
+            ((UNIX, 0, -86_399), ("2026-07-10T13:49:01-23:59", UNIX)),
+            (
+                (UNIX, 999_999_999, -86_399),
+                ("2026-07-10T13:49:01.999999999-23:59", UNIX),
+            ),
+            (
+                (UNIX, 1_000, 86_399),
+                ("2026-07-12T13:48:59.000001+23:59", UNIX),
+            ),
+        ] {
+            let state = to_clock_state(&zoned(unix, nanos, offset));
+            assert_eq!(
+                (state.iso.as_str(), state.unix),
+                (iso, unix_out),
+                "unix {unix}, nanos {nanos}, offset {offset}"
+            );
         }
     }
 }

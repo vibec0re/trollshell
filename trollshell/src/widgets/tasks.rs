@@ -1392,9 +1392,13 @@ mod due_value_tests {
 
     /// **The "Pick" summary line is byte-identical (#1696)**: "Due today",
     /// "Due tomorrow" (across a year end too), and the weekday form, whose
-    /// weekday and month tables run on jiff's numbering now. Every day from
-    /// 1900 to 2100 is held to chrono's own `%a %-d %b`, which the tables
-    /// spelled out by hand before, until chrono leaves this crate (#1698).
+    /// weekday and month tables run on jiff's numbering now. Then, against a
+    /// "today" far from them, the firsts of 1900's months (every weekday and
+    /// every month, so every row of both tables), 1900's 28 February (not a
+    /// leap year), the days either side of the epoch, 2000's leap day and
+    /// 2099's last day, and "Due tomorrow" across both kinds of century end:
+    /// chrono's own `%a %-d %b`, printed by one last run of the differential
+    /// that held every day from 1900 to 2100 to it until #1698.
     #[test]
     fn pick_summary_matches_the_chrono_labels() {
         use jiff::civil::date;
@@ -1408,16 +1412,36 @@ mod due_value_tests {
             "Due tomorrow"
         );
         let far = date(2500, 1, 1);
-        let mut day = date(1900, 1, 1);
-        let mut theirs = chrono::NaiveDate::from_ymd_opt(1900, 1, 1).unwrap();
-        while day < date(2100, 1, 1) {
-            assert_eq!(
-                pick_summary(day, far),
-                format!("Due {}", theirs.format("%a %-d %b")),
-                "{day}"
-            );
-            day = day.tomorrow().unwrap();
-            theirs = theirs.succ_opt().unwrap();
+        for (day, want) in [
+            (date(1900, 1, 1), "Due Mon 1 Jan"),
+            (date(1900, 2, 1), "Due Thu 1 Feb"),
+            (date(1900, 3, 1), "Due Thu 1 Mar"),
+            (date(1900, 4, 1), "Due Sun 1 Apr"),
+            (date(1900, 5, 1), "Due Tue 1 May"),
+            (date(1900, 6, 1), "Due Fri 1 Jun"),
+            (date(1900, 7, 1), "Due Sun 1 Jul"),
+            (date(1900, 8, 1), "Due Wed 1 Aug"),
+            (date(1900, 9, 1), "Due Sat 1 Sep"),
+            (date(1900, 10, 1), "Due Mon 1 Oct"),
+            (date(1900, 11, 1), "Due Thu 1 Nov"),
+            (date(1900, 12, 1), "Due Sat 1 Dec"),
+            (date(1900, 2, 28), "Due Wed 28 Feb"),
+            (date(1969, 12, 31), "Due Wed 31 Dec"),
+            (date(1970, 1, 1), "Due Thu 1 Jan"),
+            (date(2000, 2, 29), "Due Tue 29 Feb"),
+            (date(2099, 12, 31), "Due Thu 31 Dec"),
+        ] {
+            assert_eq!(pick_summary(day, far), want, "{day}");
+        }
+        for (today, day, want) in [
+            (date(1900, 2, 28), date(1900, 3, 1), "Due tomorrow"),
+            (date(1969, 12, 31), date(1970, 1, 1), "Due tomorrow"),
+            (date(2000, 2, 28), date(2000, 2, 29), "Due tomorrow"),
+            (date(2000, 2, 29), date(2000, 3, 1), "Due tomorrow"),
+            (date(2099, 12, 31), date(2100, 1, 1), "Due tomorrow"),
+            (date(1900, 1, 1), date(1900, 1, 1), "Due today"),
+        ] {
+            assert_eq!(pick_summary(day, today), want, "{day} against {today}");
         }
     }
 

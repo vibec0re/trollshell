@@ -130,12 +130,22 @@ adw = { version = "0.9.1", package = "libadwaita", features = ["v1_4"] }
 # RUSTSEC-2026-0190: unsound `Error::downcast_mut()` after `.context()`,
 # fixed in 1.0.103. 1.0.104 is current at time of writing.
 anyhow = "1.0.104"
+# chrono stays for one consumer only: `hytte-services`' `icalendar` boundary
+# (`tasks.rs`'s `civil_date`/`civil_datetime`/`utc_timestamp`/`ical_utc`/
+# `format_utc`). `icalendar` 0.17 hands a VTODO's `DUE` back, and takes the
+# values it writes, in chrono's types, has no jiff option, and depends on
+# chrono unconditionally, so chrono stays in `Cargo.lock` (and
+# RUSTSEC-2026-0543 in `cargo deny check advisories`) for as long as
+# `icalendar` does. Every other member moved to jiff (epic #1685) and no
+# longer depends on chrono (#1698): new time code goes on jiff, never here.
+# Replacing `icalendar` with libical through `hytte-ecal` would drop chrono
+# from the lockfile entirely (#1685's option B).
 chrono = { version = "0.4.44", default-features = false, features = [
   "clock",
   "std",
 ] }
-# jiff (epic #1685): the time library the chrono port moves onto, phase by
-# phase. No bundled tzdb and no serde: named zones read the host tzdb
+# jiff (epic #1685): the workspace's time library since the chrono port
+# (#1693-#1698). No bundled tzdb and no serde: named zones read the host tzdb
 # (`TZDIR`, else the standard zoneinfo dirs). Since #1694 it carries the
 # calendar/tasks time-zone core (`hytte_ecal::wall_clock_to_unix`,
 # `calendar::local_midnight`, a task due's `TZID`) in place of `chrono-tz`,

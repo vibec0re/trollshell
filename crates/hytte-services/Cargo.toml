@@ -26,6 +26,10 @@ anyhow.workspace = true
 # register with (RUSTSEC-2026-0386; see `spawn_mount_watch`). Neither feature
 # resolves a package. `hytte-sensors` takes the baseline alone.
 nix = { workspace = true, features = ["signal", "poll"] }
+# Only for the `icalendar` boundary (`tasks.rs`): `icalendar` reads and writes
+# a VTODO's `DUE`/`COMPLETED`/stamps in chrono's types, and `tasks.rs`
+# converts them to jiff (the crate's time library, below) at that one seam.
+# The last member to depend on chrono (#1698); see the root `Cargo.toml`.
 chrono.workspace = true
 futures-channel.workspace = true
 futures-signals.workspace = true

@@ -291,8 +291,12 @@
 //! running networkd. It does not know when it starts (a `NetworkManager`
 //! may have run since before the shell, or left before the rule was in
 //! place), nor after a hole. The bus answers that question itself, so it
-//! starts nothing, and an answer it cannot give reads as no owner, so the
-//! watch waits on no timer, as before #1724. On a bus that refuses the
+//! starts nothing. An answer it cannot give reads as `NetworkManager`
+//! holding its name, as the takeover watch reads it (#1725 review): wrongly
+//! so, that costs one read of networkd a minute, until a read of
+//! `NetworkManager` finds it not running; taken the other way, it would
+//! leave a networkd that stops managing the source beside a running
+//! `NetworkManager`, which is #1724 again. On a bus that refuses the
 //! watch's rule there is no re-read, since the watch cannot follow
 //! `NetworkManager`'s name there.
 //!
@@ -2417,7 +2421,9 @@ where
 /// `NetworkManager` that left before the watch's rule was in place, or
 /// inside a hole, told nobody; one that is there may have been running
 /// since before the shell, or started inside the hole. The bus driver
-/// answers that itself, so it starts nothing.
+/// answers that itself, so it starts nothing. A question it does not answer
+/// arms the timer, as an answer that `NetworkManager` holds its name does
+/// ([`NmBeside::after_asking`], #1725 review).
 async fn wait_running<H, S, NA, FNA>(
     items: &mut S,
     rule: &OwnerRule<H>,
@@ -2457,16 +2463,24 @@ enum NmBeside {
     /// bus before it next waits in [`Fallback::Running`].
     Unasked,
     /// It holds its name: the bus said so, or the watch has seen it take it.
+    /// Or the bus could not say ([`Self::after_asking`], #1725 review).
     Held,
     /// It does not: the bus said so, the watch has seen it give its name up,
-    /// or a read of it found it not running. Or the bus could not say, and
-    /// the watch reads networkd on no timer, as it did before #1724.
+    /// or a read of it found it not running.
     Absent,
 }
 
 impl NmBeside {
     /// What the bus's `answer` to whether `NetworkManager`'s name has an
-    /// owner says.
+    /// owner says. A question the bus did not answer reads as
+    /// [`Self::Held`], as the takeover watch reads it ([`NmName::after_asking`],
+    /// #1725 review, LOW 2), because the two wrong guesses do not cost the
+    /// same. A wrong [`Self::Held`] costs one read of networkd a minute, and
+    /// undoes itself once networkd manages nothing: the watch then reads
+    /// `NetworkManager`, and a read that finds no owner records it absent
+    /// ([`Self::after_reading`]). A wrong [`Self::Absent`] is #1724 itself: a
+    /// networkd that stops managing keeps the list beside a running
+    /// `NetworkManager` until one of the two changes hands or a hole comes.
     fn after_asking(answer: &Result<bool, hytte_bus::BusError>) -> Self {
         match answer {
             Ok(true) => {
@@ -2481,10 +2495,11 @@ impl NmBeside {
             Err(e) => {
                 tracing::debug!(
                     error = %e,
-                    "networkd: could not ask whether NetworkManager has its bus name; not reading \
-                     systemd-networkd again on a timer until NetworkManager is seen to take it"
+                    every = ?NETWORKD_IDLE_RECHECK,
+                    "networkd: could not ask whether NetworkManager has its bus name; taking it to \
+                     hold it, and reading systemd-networkd again on a timer while it is the source"
                 );
-                Self::Absent
+                Self::Held
             }
         }
     }
@@ -7558,10 +7573,10 @@ mod tests {
     /// What the stop watch knows of `NetworkManager`'s name, as a table
     /// (#1724): each owner change of `NetworkManager`'s says it, a hole says
     /// the watch no longer knows, networkd's own changes say nothing; the
-    /// bus's answer says it, and an answer it could not give reads as no
-    /// owner (no timer, the watch before #1724); a read of `NetworkManager`
-    /// that meets no owner says it is not running, and any other failure
-    /// says nothing.
+    /// bus's answer says it, and an answer it could not give reads as
+    /// `NetworkManager` holding its name, as the takeover watch reads it
+    /// (#1725 review, LOW 2); a read of `NetworkManager` that meets no owner
+    /// says it is not running, and any other failure says nothing.
     ///
     /// **Falsification:** each arm of `NmBeside::on_sign`,
     /// `NmBeside::after_asking` and `NmBeside::after_reading` changed fails
@@ -7598,7 +7613,7 @@ mod tests {
         for (answer, to) in [
             (Ok(true), NmBeside::Held),
             (Ok(false), NmBeside::Absent),
-            (Err(timed_out()), NmBeside::Absent),
+            (Err(timed_out()), NmBeside::Held),
         ] {
             assert_eq!(NmBeside::after_asking(&answer), to, "{answer:?}");
         }
@@ -8309,7 +8324,11 @@ mod tests {
     ///
     /// - idle, with `NetworkManager` read and found not running at once;
     /// - managing a link, with the bus saying `NetworkManager` has no owner;
-    /// - managing a link, with the bus unable to say;
+    /// - managing a link, with the bus unable to say: that reads as a
+    ///   `NetworkManager` that holds its name (#1725 review, LOW 2), so
+    ///   networkd is read once, at 60 s, and, managing nothing then, has
+    ///   `NetworkManager` read, which is not running: the wrong guess undoes
+    ///   itself, and there is no timer after it;
     /// - managing a link beside a `NetworkManager` that gives its name up at
     ///   30 s: the loss ends the wait, and the timer with it;
     /// - the same loss while networkd is away (32 s), which the watch passes
@@ -8323,7 +8342,9 @@ mod tests {
     /// 120 s); pass `NetworkManager`'s loss over in `Running` too and the
     /// fourth does; record in `next_sign` only the signs it hands on and the
     /// fifth does; ignore what a read of `NetworkManager` says of its name
-    /// and the last reads networkd again at 120 s.
+    /// and the third and the last read networkd again at 120 s; read a
+    /// question the bus did not answer as no owner (the arm before the #1725
+    /// review) and the third reads nothing at 60 s.
     #[tokio::test(start_paused = true)]
     async fn without_networkmanager_the_stop_watch_reads_networkd_on_no_timer() {
         for (case, start, nm_owner, items, networkd, nm, want) in [
@@ -8350,9 +8371,9 @@ mod tests {
                 Ok(managing()),
                 vec![Err(timed_out())],
                 Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                vec!["nm has owner @0s"],
+                vec![Ok(idle())],
+                vec![nm_not_running()],
+                vec!["nm has owner @0s", "read networkd @60s", "read nm @60s"],
             ),
             (
                 "managing, NetworkManager gone at 30 s",
@@ -8452,6 +8473,60 @@ mod tests {
                     .iter()
                     .all(|m| m.contains("manages none of its links")),
                 "{case}: {infos:?}"
+            );
+        }
+    }
+
+    /// A question about `NetworkManager`'s name that the bus did not answer
+    /// reads as `NetworkManager` holding it, as the takeover watch reads it
+    /// (#1725 review, LOW 2). networkd manages a link when the watch starts,
+    /// the question errs (a deadline missed with no connection death, so no
+    /// `Resubscribed` follows to ask again), `NetworkManager` in fact runs
+    /// and answers, and networkd manages nothing from the first re-read on.
+    /// The re-read at 60 s finds that, reads `NetworkManager`, and the list
+    /// moves to it, as it does when the bus answers `true` (the control).
+    ///
+    /// **Falsification:** read an unanswered question as no owner (the
+    /// `Err` arm of `NmBeside::after_asking` back to `Absent`, the watch
+    /// before the review) and the first case does not end in ten minutes:
+    /// the watch waits on no timer, and the list stays on a networkd that
+    /// manages nothing beside a running `NetworkManager`, which is #1724.
+    #[tokio::test(start_paused = true)]
+    async fn an_unanswered_question_about_networkmanager_still_arms_the_re_read() {
+        for (case, nm_owner) in [
+            ("the question errs", vec![Err(timed_out())]),
+            ("the control: the bus answers true", vec![Ok(true)]),
+        ] {
+            let script = StopScript {
+                rule: RuleIn::Now,
+                items: Vec::new(),
+                start: Ok(managing()),
+                owner: Vec::new(),
+                nm_owner,
+                networkd: Some(vec![Ok(idle())]),
+                nm: vec![nm_links()],
+            };
+            let (ended, log) = drive_fallback_beside(script, NETWORKD_IDLE_RECHECK * 10).await;
+            assert_eq!(
+                ended,
+                Some((
+                    Handover::ManagesNothing,
+                    vec!["nm0".to_owned()],
+                    NETWORKD_IDLE_RECHECK
+                )),
+                "{case}: {log:?}"
+            );
+            assert_eq!(
+                log,
+                [
+                    "subscribe",
+                    "rule installed",
+                    "first read of networkd @0s",
+                    "nm has owner @0s",
+                    "read networkd @60s",
+                    "read nm @60s",
+                ],
+                "{case}"
             );
         }
     }

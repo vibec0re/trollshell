@@ -336,7 +336,7 @@ pub(crate) enum Op {
 ///
 /// Each series is projected onto the plot box (sample `i` of `n` at
 /// `x = i·w/(n−1)`, gaps keeping their slots), split into the runs
-/// [`runs`](crate::sparkline::runs) finds, and each run smoothed with a
+/// [`runs`] finds, and each run smoothed with a
 /// Catmull-Rom spline whose neighbours clamp at **the run's** ends, then
 /// stroked. For a gapless series that is the one curve the widget drew before
 /// gaps existed (#1667 pins that against a transcription of the old code). A

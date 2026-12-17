@@ -7384,7 +7384,7 @@ mod tests {
     /// **Falsification:** take over from `NetworkManager` on an undecided
     /// reading and the first and third cases end at 60 s; leave the
     /// undecided count running across an idle reading and nothing here
-    /// changes, which `a_reading_that_waits_for_the_bus_ends_the_undecided_count`
+    /// changes, which `an_idle_reading_woken_by_its_own_timer_ends_the_undecided_count`
     /// pins.
     #[tokio::test(start_paused = true)]
     async fn an_idle_networkd_re_read_that_is_undecided_or_fails_does_not_switch() {

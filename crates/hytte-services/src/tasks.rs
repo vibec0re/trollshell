@@ -1222,6 +1222,9 @@ fn generate_uid() -> String {
 /// a zone change republishes the list in the new zone (`needs_publish`), so
 /// a timed due is in the old zone for one pass at most. Until #1696 "today"
 /// was chrono's `Local`, read afresh, for both.
+///
+/// One clock read per call: a list labels its tasks with [`format_due_at`]
+/// at one read instead, as the sidebar's rows do since #1719.
 #[must_use]
 pub fn format_due(task: &Task) -> String {
     format_due_at(
@@ -1231,9 +1234,13 @@ pub fn format_due(task: &Task) -> String {
 }
 
 /// [`format_due`] at `now`, the instant in the zone the host has now: "today"
-/// is [`today_for_due`]'s. A seam, so which zone "today" is read in can be
-/// tested without depending on the real clock or the host's zone.
-fn format_due_at(task: &Task, now: &jiff::ZonedDateTime) -> String {
+/// is [`today_for_due`]'s. For a caller that labels several tasks, which
+/// reads the clock once and labels each at that one read: the sidebar's rows
+/// (`widgets::tasks` in `trollshell`) read it once per render, on a publish
+/// and on their day tick (#1719). Also the seam that tests which zone "today"
+/// is read in without the real clock or the host's zone.
+#[must_use]
+pub fn format_due_at(task: &Task, now: &jiff::ZonedDateTime) -> String {
     let Some(due) = &task.due else {
         return String::new();
     };

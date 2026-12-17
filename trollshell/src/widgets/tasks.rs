@@ -11,21 +11,23 @@
 //! row with title + add-button, then a scrolled list of rows. Sits
 //! immediately under the calendar widget in `overlays::sidebar::build_card`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use hytte::adw::{self, prelude::*};
+use hytte::futures_signals::signal::Signal;
 use hytte::gtk::{self, glib};
 use hytte::prelude::*;
-use hytte::services::calendar::local_midnight;
+use hytte::services::calendar::{fresh_system_zone, local_midnight};
 use hytte::services::tasks::{self, Task, TaskList};
 use jiff::civil::{Date, Weekday};
 
 use super::calendar::zoned_now;
 
-/// Build the sidebar tasks widget. Owns its own subscription to
-/// `tasks::tasks()`; refreshes on each sidebar open like the calendar
-/// widget so the user never sees up-to-60-second-stale data.
+/// Build the sidebar tasks widget. Owns its own subscriptions to
+/// `tasks::tasks()` and, for its rows' day tick (#1719), `clock::now()`;
+/// refreshes on each sidebar open like the calendar widget so the user never
+/// sees up-to-60-second-stale data.
 pub fn widget(monitor: &Monitor) -> gtk::Widget {
     let column = build_block(monitor);
     // Refresh on each sidebar open like the calendar widget, scoped to
@@ -60,6 +62,8 @@ fn build_block(monitor: &Monitor) -> gtk::Box {
     let placeholder_track: Rc<RefCell<Option<adw::ActionRow>>> = Rc::new(RefCell::new(None));
     let overflow_track: Rc<RefCell<Option<adw::ActionRow>>> = Rc::new(RefCell::new(None));
     wire_tasks_bind(
+        tasks::tasks(),
+        hytte::services::clock::now(),
         &group,
         &rows_track,
         &placeholder_track,
@@ -106,20 +110,78 @@ fn build_header(lists_track: &Rc<RefCell<Vec<TaskList>>>, monitor: &Monitor) -> 
     header
 }
 
-// ── Bind: list re-renders on each tasks() emission ───────────────────────────
+// ── Bind: the rows redraw on each tasks() emission, and on a new day ─────────
 
-fn wire_tasks_bind(
+/// What the rows were last drawn from, and on (#1719): the list `tasks` last
+/// emitted, and the date "today" was in the clock they were drawn at. The day
+/// tick ([`day_tick`]) redraws that list when the date moves under it, which
+/// the list never says by itself: the service publishes a list only when it
+/// changed (`needs_publish` in `hytte-services`), so rows drawn yesterday kept
+/// yesterday's "Today" and "Tomorrow" until some task changed or a monitor
+/// hot-plug rebuilt the sidebar.
+#[derive(Clone, Default)]
+struct Drawn {
+    tasks: Rc<RefCell<Vec<Task>>>,
+    on: Rc<Cell<Option<Date>>>,
+}
+
+/// Draw the rows from each list `tasks` emits, and redraw the last one when
+/// `clock` ticks into another day ([`day_tick`], #1719), without the list
+/// being published again. The shell feeds them `tasks::tasks()` and
+/// `clock::now()`; a test, signals it owns.
+///
+/// Each render reads its clock once and hands that one read to every row's
+/// label ([`rebuild_list`]): a publish reads it fresh ([`zoned_now`]), the
+/// day tick reads it at the tick's instant. Both binds hold `group` weakly
+/// and use their own `group` parameter, so neither pins the widget they
+/// draw into; what they capture is the three row tracks, the monitor and
+/// [`Drawn`], none of which holds `group`.
+fn wire_tasks_bind<T, C>(
+    tasks: T,
+    clock: C,
     group: &adw::PreferencesGroup,
     rows_track: &Rc<RefCell<Vec<adw::PreferencesRow>>>,
     placeholder_track: &Rc<RefCell<Option<adw::ActionRow>>>,
     overflow_track: &Rc<RefCell<Option<adw::ActionRow>>>,
     monitor: &Monitor,
-) {
+) where
+    T: Signal<Item = Vec<Task>> + 'static,
+    C: Signal<Item = jiff::ZonedDateTime> + 'static,
+{
+    let drawn = Drawn::default();
+    {
+        let rows_track = rows_track.clone();
+        let placeholder_track = placeholder_track.clone();
+        let overflow_track = overflow_track.clone();
+        let monitor = monitor.clone();
+        let drawn = drawn.clone();
+        bind(tasks, group, move |group, ts| {
+            let now = zoned_now();
+            rebuild_list(
+                group,
+                &rows_track,
+                &placeholder_track,
+                &overflow_track,
+                &ts,
+                &monitor,
+                &now,
+            );
+            drawn.on.set(Some(now.date()));
+            *drawn.tasks.borrow_mut() = ts;
+        });
+    }
     let rows_track = rows_track.clone();
     let placeholder_track = placeholder_track.clone();
     let overflow_track = overflow_track.clone();
     let monitor = monitor.clone();
-    bind(tasks::tasks(), group, move |group, ts| {
+    let last_minute: Cell<Option<i64>> = Cell::new(None);
+    bind(clock, group, move |group, tick| {
+        let Some(now) = day_tick(&last_minute, drawn.on.get(), tick.timestamp()) else {
+            return;
+        };
+        // Cloned out rather than borrowed across the rebuild's GTK calls
+        // (#643); a list is a few `Task`s, and this runs once a day.
+        let ts = drawn.tasks.borrow().clone();
         rebuild_list(
             group,
             &rows_track,
@@ -127,10 +189,42 @@ fn wire_tasks_bind(
             &overflow_track,
             &ts,
             &monitor,
+            &now,
         );
+        drawn.on.set(Some(now.date()));
     });
 }
 
+/// One step of the rows' day tick ([`wire_tasks_bind`], #1719) at the instant
+/// `at`: the clock to redraw the rows at when its date is not `drawn_on`, the
+/// date they were last drawn on; `None` otherwise, and while nothing has been
+/// drawn yet.
+///
+/// Shaped on the calendar drawer's `minute_tick`: the key is the instant's
+/// own minute, so 59 ticks in 60 read no zone at all, and the tick that
+/// passes reads the zone the host has now, past jiff's 5-minute cache of it
+/// ([`fresh_system_zone`], the read [`zoned_now`] makes). So the rows turn
+/// over at the first tick past midnight (a local midnight falls on a minute
+/// wherever the offset is whole minutes), and within a minute of a host
+/// time-zone change that moves the date, with no republish of the list.
+fn day_tick(
+    last_minute: &Cell<Option<i64>>,
+    drawn_on: Option<Date>,
+    at: jiff::Timestamp,
+) -> Option<jiff::ZonedDateTime> {
+    let minute = at.as_second().div_euclid(60);
+    if last_minute.replace(Some(minute)) == Some(minute) {
+        return None;
+    }
+    let drawn_on = drawn_on?;
+    let now = at.to_zoned_datetime(fresh_system_zone());
+    (now.date() != drawn_on).then_some(now)
+}
+
+/// Replace the rows with `ts`'s first [`MAX_VISIBLE_TASKS`], drawn at `now`:
+/// the clock every row's due label reads ([`tasks::format_due_at`]), read
+/// once by the caller for the whole render (#1717 review), so no two rows
+/// can read different days or zones, and a test can draw them at any day.
 fn rebuild_list(
     group: &adw::PreferencesGroup,
     rows_track: &Rc<RefCell<Vec<adw::PreferencesRow>>>,
@@ -138,6 +232,7 @@ fn rebuild_list(
     overflow_track: &Rc<RefCell<Option<adw::ActionRow>>>,
     ts: &[Task],
     monitor: &Monitor,
+    now: &jiff::ZonedDateTime,
 ) {
     // All three cells are taken, not `borrow_mut()`-ed: a chained `RefMut`
     // temporary stays alive across the `remove()` calls below (for a `for` it
@@ -169,7 +264,7 @@ fn rebuild_list(
     let visible = ts.len().min(MAX_VISIBLE_TASKS);
     let mut new_rows: Vec<adw::PreferencesRow> = Vec::with_capacity(visible);
     for t in ts.iter().take(visible) {
-        let row = build_task_row(t, monitor);
+        let row = build_task_row(t, monitor, now);
         group.add(&row);
         new_rows.push(row);
     }
@@ -206,7 +301,14 @@ fn rebuild_list(
 /// `GtkListBoxRow`. The row is `activatable`; clicking its body (anywhere
 /// except the checkbox) opens the edit popover. The checkbox fires
 /// `set_completed` directly.
-fn build_task_row(task: &Task, monitor: &Monitor) -> adw::PreferencesRow {
+///
+/// The due chip reads "today" at `now`, the render's one clock read
+/// ([`rebuild_list`]).
+fn build_task_row(
+    task: &Task,
+    monitor: &Monitor,
+    now: &jiff::ZonedDateTime,
+) -> adw::PreferencesRow {
     let row = adw::PreferencesRow::new();
     row.add_css_class("ts-task-row");
     row.set_activatable(true);
@@ -249,7 +351,7 @@ fn build_task_row(task: &Task, monitor: &Monitor) -> adw::PreferencesRow {
     header.append(&title_lbl);
 
     // Optional due chip — small muted label before the badge.
-    let due_text = tasks::format_due(task);
+    let due_text = tasks::format_due_at(task, now);
     if !due_text.is_empty() {
         let due_lbl = gtk::Label::new(Some(&due_text));
         due_lbl.add_css_class("ts-task-due");
@@ -1473,6 +1575,180 @@ mod due_value_tests {
     }
 }
 
+/// The rows' day tick ([`day_tick`], #1719) without GTK: the step the clock
+/// bind runs on every tick, driven across a midnight at instants the test
+/// picks. [`day_tick`] reads the zone the host has now, so the instants are
+/// built in that zone, whatever `TZ` the run has; the child test pins that
+/// read against a zone changed under a running process. The bind itself is
+/// `day_tests`' GTK test.
+#[cfg(test)]
+mod day_tick_tests {
+    use std::cell::Cell;
+
+    use hytte::services::calendar::{fresh_system_zone, local_midnight};
+    use hytte::services::tasks::{self, Task, TaskStatus};
+    use jiff::civil::date;
+
+    use super::super::calendar::tz_fixtures::{fixed_offset_tzif, zoned};
+    use super::day_tick;
+
+    fn task(due: jiff::ZonedDateTime, all_day: bool) -> Task {
+        Task {
+            uid: "u".to_owned(),
+            summary: "s".to_owned(),
+            description: None,
+            due: Some(due),
+            due_all_day: all_day,
+            status: TaskStatus::NeedsAction,
+            list_uid: "l".to_owned(),
+            list_name: "L".to_owned(),
+        }
+    }
+
+    /// **An unchanged list is redrawn on the next day** (#1719). Rows drawn
+    /// at 23:58:30 on the 16th, from a list with date-only dues on the 16th
+    /// and the 17th and a timed one at 09:00 on the 17th, read "Today",
+    /// "Tomorrow" and "Tomorrow, 09:00". The list is never published again.
+    /// Ticked across midnight, the rows are redrawn once, at the first tick
+    /// of the 17th, and then read "Overdue · Yesterday", "Today" and "Today,
+    /// 09:00". A tick in another minute of the same day redraws nothing, nor
+    /// does one in a minute already seen, nor one before anything is drawn.
+    #[test]
+    fn an_unchanged_list_is_redrawn_on_the_next_day() {
+        let zone = fresh_system_zone();
+        let (sixteenth, seventeenth) = (date(2026, 12, 16), date(2026, 12, 17));
+        let list = [
+            task(local_midnight(sixteenth, &zone), true),
+            task(local_midnight(seventeenth, &zone), true),
+            task(zoned(&zone, 2026, 12, 17, 9), false),
+        ];
+        let labels = |now: &jiff::ZonedDateTime| {
+            list.iter()
+                .map(|t| tasks::format_due_at(t, now))
+                .collect::<Vec<_>>()
+        };
+        let midnight = local_midnight(seventeenth, &zone).timestamp();
+        let at = |seconds: i64| {
+            midnight
+                .checked_add(jiff::SignedDuration::from_secs(seconds))
+                .expect("in range")
+        };
+
+        let last_minute = Cell::new(None);
+        assert_eq!(
+            day_tick(&last_minute, None, at(-150)),
+            None,
+            "nothing drawn yet, nothing to redraw"
+        );
+
+        let drawn_at = at(-90).to_zoned_datetime(zone.clone());
+        let mut drawn_on = Some(drawn_at.date());
+        let mut shown = labels(&drawn_at);
+        assert_eq!(drawn_on, Some(sixteenth), "fixture: drawn on the 16th");
+        assert_eq!(
+            shown,
+            ["Today", "Tomorrow", "Tomorrow, 09:00"],
+            "fixture: the rows as a publish on the 16th drew them"
+        );
+
+        let mut redrawn = Vec::new();
+        for seconds in [-60, -30, -1, 0, 1, 59, 60, 3_600] {
+            if let Some(now) = day_tick(&last_minute, drawn_on, at(seconds)) {
+                drawn_on = Some(now.date());
+                shown = labels(&now);
+                redrawn.push(seconds);
+            }
+        }
+        assert_eq!(redrawn, [0], "one redraw, at the first tick of the 17th");
+        assert_eq!(drawn_on, Some(seventeenth));
+        assert_eq!(
+            shown,
+            ["Overdue \u{b7} Yesterday", "Today", "Today, 09:00"],
+            "the same list, redrawn on the 17th"
+        );
+    }
+
+    const DAY_CHILD: &str = "TROLLSHELL_1719_DAY_TICK_CHILD";
+    const DAY_CHILD_OK: &str = "trollshell-1719-day-tick-child-reached-the-end";
+
+    /// **The day tick reads the zone the host has now** ([`day_tick`],
+    /// #1719), not the one jiff cached. The child runs with `TZ` naming a
+    /// scratch `TZif` file at +12:00, as `/etc/localtime` names the host's,
+    /// and the rows were drawn on +12:00's today. Then the file becomes
+    /// −12:00, and jiff still holds +12:00 (the child checks it). The two
+    /// zones are a day apart at every instant, so the next tick redraws the
+    /// rows, at −12:00's today, only if it rereads the zone: in jiff's cached
+    /// +12:00 the date has not moved.
+    #[test]
+    fn the_day_tick_reads_the_zone_the_host_has_now() {
+        let dir = tempfile::tempdir().expect("a scratch dir");
+        let zone = dir.path().join("localtime");
+        std::fs::write(&zone, fixed_offset_tzif(12 * 3_600)).expect("write the zone");
+        let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+                "widgets::tasks::day_tick_tests::day_tick_child",
+            ])
+            .env("TZ", &zone)
+            .env(DAY_CHILD, &zone)
+            .output()
+            .expect("re-exec the test binary");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains(DAY_CHILD_OK),
+            "--- stdout ---\n{stdout}\n--- stderr ---\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// The child half of the test above; a no-op outside its child. A run
+    /// that crosses midnight in +12:00 while it ticks starts over.
+    #[test]
+    fn day_tick_child() {
+        let Some(zone) = std::env::var_os(DAY_CHILD) else {
+            return;
+        };
+        let zone = std::path::Path::new(&zone);
+        let offset = |hours: i32| jiff::tz::Offset::from_seconds(hours * 3_600).unwrap();
+        assert_eq!(
+            jiff::tz::TimeZone::system().to_offset(jiff::Timestamp::now()),
+            offset(12),
+            "fixture: the zone the rows were drawn in"
+        );
+        let next = zone.with_extension("next");
+        std::fs::write(&next, fixed_offset_tzif(-12 * 3_600)).expect("write the next zone");
+        std::fs::rename(&next, zone).expect("switch the zone");
+        assert_eq!(
+            jiff::tz::TimeZone::system().to_offset(jiff::Timestamp::now()),
+            offset(12),
+            "fixture: jiff still holds the zone the rows were drawn in"
+        );
+        let east = offset(12).to_time_zone();
+        let drawn_on = || {
+            jiff::Timestamp::now()
+                .to_zoned_datetime(east.clone())
+                .date()
+        };
+        for _ in 0..3 {
+            let on = drawn_on();
+            let ticked = day_tick(&Cell::new(None), Some(on), jiff::Timestamp::now());
+            if drawn_on() != on {
+                continue;
+            }
+            assert_eq!(
+                ticked.map(|now| (now.offset(), now.date())),
+                Some((offset(-12), on.yesterday().expect("in range"))),
+                "the tick's read, in -12:00, a day before the rows"
+            );
+            println!("{DAY_CHILD_OK}");
+            return;
+        }
+        panic!("the clock crossed midnight in +12:00 on three runs");
+    }
+}
+
 /// Regression coverage for [`DuePicker`]'s two synchronous re-entry edges
 /// (#762, split out of #759, part of #674's `RefCell`-across-a-GTK-call
 /// sweep). A `BorrowMutError` unwinding out of a GTK signal handler is a
@@ -1895,7 +2171,8 @@ mod tests {
 /// ## Why there is no production change alongside these tests
 ///
 /// `rebuild_list` is already a private free function taking its three cells,
-/// the task slice, and a `&Monitor` as explicit parameters — no seam needed to
+/// the task slice, a `&Monitor` and (since #1719) the clock it draws at as
+/// explicit parameters — no seam needed to
 /// reach it from a colocated test, by module privacy alone. Nothing was
 /// extracted, reordered, or reshaped to make this module compile; see
 /// `rebuild_list`'s own doc comment above for why all three cells are
@@ -1951,7 +2228,7 @@ mod reentrancy_tests {
     use hytte::prelude::*;
     use hytte::services::tasks::{Task, TaskStatus};
 
-    use super::{MAX_VISIBLE_TASKS, rebuild_list};
+    use super::{MAX_VISIBLE_TASKS, rebuild_list, zoned_now};
 
     thread_local! {
         /// The output every `Monitor` in this module is built from, captured
@@ -1987,8 +2264,14 @@ mod reentrancy_tests {
             .expect("the display server must report at least one output; `xvfb-run` provides one")
     }
 
+    /// The clock a render here is drawn at. These tasks have no due, so no
+    /// label reads it; `rebuild_list` takes one per render (#1719).
+    fn now() -> jiff::ZonedDateTime {
+        zoned_now()
+    }
+
     /// A task identified by `uid`/`summary` alone. `rebuild_list` never diffs
-    /// by identity, so no other field matters to these tests — `format_due`
+    /// by identity, so no other field matters to these tests — `format_due_at`
     /// on a `None` due renders an empty chip, and `list_name` only feeds a
     /// label nothing here inspects.
     fn task(uid: &str, summary: &str) -> Task {
@@ -2051,6 +2334,7 @@ mod reentrancy_tests {
             &overflow_track,
             &seed,
             &monitor,
+            &now(),
         );
         assert_eq!(
             rows_track.borrow().len(),
@@ -2087,6 +2371,7 @@ mod reentrancy_tests {
                     &overflow_track,
                     &seed,
                     &monitor,
+                    &now(),
                 );
             });
         }
@@ -2103,6 +2388,7 @@ mod reentrancy_tests {
             &overflow_track,
             &seed,
             &monitor,
+            &now(),
         );
         in_outer.set(false);
 
@@ -2137,6 +2423,7 @@ mod reentrancy_tests {
             &overflow_track,
             &[],
             &monitor,
+            &now(),
         );
         assert!(
             placeholder_track.borrow().is_some(),
@@ -2171,6 +2458,7 @@ mod reentrancy_tests {
                     &overflow_track,
                     &[],
                     &monitor,
+                    &now(),
                 );
             });
         }
@@ -2186,6 +2474,7 @@ mod reentrancy_tests {
             &overflow_track,
             &[],
             &monitor,
+            &now(),
         );
         in_outer.set(false);
 
@@ -2219,6 +2508,7 @@ mod reentrancy_tests {
             &overflow_track,
             &over,
             &monitor,
+            &now(),
         );
         assert!(
             overflow_track.borrow().is_some(),
@@ -2254,6 +2544,7 @@ mod reentrancy_tests {
                     &overflow_track,
                     &over,
                     &monitor,
+                    &now(),
                 );
             });
         }
@@ -2267,6 +2558,7 @@ mod reentrancy_tests {
             &overflow_track,
             &over,
             &monitor,
+            &now(),
         );
         in_outer.set(false);
 
@@ -2614,5 +2906,152 @@ mod lifetime_tests {
         );
 
         window.destroy();
+    }
+}
+
+/// The rows' day tick wired to the rows (#1719): the real
+/// [`wire_tasks_bind`], fed a list and a clock this test owns (the shell's
+/// are `tasks::tasks()` and `clock::now()`), draws into a real group, and
+/// the due labels are read off the rows it drew. `day_tick_tests` drives the
+/// step without GTK; this is what would notice the bind itself going
+/// missing, or a row reading a clock other than the one the render hands it.
+///
+/// Needs a real display server (a `Monitor` and the rows' widgets), hence
+/// the `system-tests` gate.
+#[cfg(all(test, feature = "system-tests"))]
+mod day_tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use hytte::adw::{self, prelude::*};
+    use hytte::futures_signals::signal::Mutable;
+    use hytte::gtk::{self, glib};
+    use hytte::services::calendar::{fresh_system_zone, local_midnight};
+    use hytte::services::tasks::{Task, TaskStatus};
+
+    use super::super::calendar::tz_fixtures::zoned;
+    use super::reentrancy_tests::test_monitor;
+    use super::{wire_tasks_bind, zoned_now};
+
+    /// Run the GTK main loop until it has nothing left to dispatch.
+    fn pump() {
+        while glib::MainContext::default().iteration(false) {}
+    }
+
+    fn task(uid: &str, due: jiff::ZonedDateTime, all_day: bool) -> Task {
+        Task {
+            uid: uid.to_owned(),
+            summary: uid.to_owned(),
+            description: None,
+            due: Some(due),
+            due_all_day: all_day,
+            status: TaskStatus::NeedsAction,
+            list_uid: "list-1".to_owned(),
+            list_name: "Personal".to_owned(),
+        }
+    }
+
+    /// Each row's due chip, in order: the `ts-task-due` label
+    /// `build_task_row` adds, found by walking the row rather than by
+    /// holding a handle the builder doesn't return.
+    fn due_labels(rows: &[adw::PreferencesRow]) -> Vec<String> {
+        rows.iter()
+            .map(|row| {
+                let mut stack = vec![row.clone().upcast::<gtk::Widget>()];
+                while let Some(w) = stack.pop() {
+                    if w.has_css_class("ts-task-due") {
+                        return w
+                            .downcast::<gtk::Label>()
+                            .expect("the due chip is a label")
+                            .text()
+                            .to_string();
+                    }
+                    let mut child = w.first_child();
+                    while let Some(c) = child {
+                        child = c.next_sibling();
+                        stack.push(c);
+                    }
+                }
+                panic!("a row with no .ts-task-due chip");
+            })
+            .collect()
+    }
+
+    /// **An unchanged list is redrawn when the day changes** (#1719). A list
+    /// with date-only dues today and tomorrow and a timed one at 09:00
+    /// tomorrow is drawn once, on the real clock: "Today", "Tomorrow",
+    /// "Tomorrow, 09:00". It is never published again. A clock tick at noon
+    /// today redraws nothing (the rows are the same widgets). A tick 30 s
+    /// into tomorrow redraws them, and they read "Overdue · Yesterday",
+    /// "Today" and "Today, 09:00": at the tick's instant, which no row could
+    /// read off the real clock. A run that crosses midnight on the host while
+    /// it draws starts over.
+    #[gtk::test]
+    fn an_unchanged_list_is_redrawn_when_the_day_changes() {
+        adw::init().expect("libadwaita init");
+        let monitor = test_monitor();
+        for _ in 0..3 {
+            let zone = fresh_system_zone();
+            let today = zoned_now().date();
+            let tomorrow = today.tomorrow().expect("in range");
+            let list = Mutable::new(vec![
+                task("t1", local_midnight(today, &zone), true),
+                task("t2", local_midnight(tomorrow, &zone), true),
+                task(
+                    "t3",
+                    zoned(&zone, tomorrow.year(), tomorrow.month(), tomorrow.day(), 9),
+                    false,
+                ),
+            ]);
+            let clock = Mutable::new(zoned_now());
+            let group = adw::PreferencesGroup::new();
+            let rows_track = Rc::new(RefCell::new(Vec::new()));
+            let placeholder_track = Rc::new(RefCell::new(None));
+            let overflow_track = Rc::new(RefCell::new(None));
+            wire_tasks_bind(
+                list.signal_cloned(),
+                clock.signal_cloned(),
+                &group,
+                &rows_track,
+                &placeholder_track,
+                &overflow_track,
+                &monitor,
+            );
+            pump();
+            let drawn = rows_track.borrow().clone();
+
+            clock.set(zoned(&zone, today.year(), today.month(), today.day(), 12));
+            pump();
+            let same_day = rows_track.borrow().clone();
+
+            clock.set(
+                local_midnight(tomorrow, &zone)
+                    .checked_add(jiff::SignedDuration::from_secs(30))
+                    .expect("in range"),
+            );
+            pump();
+            let next_day = rows_track.borrow().clone();
+
+            if zoned_now().date() != today {
+                continue;
+            }
+            assert_eq!(
+                due_labels(&drawn),
+                ["Today", "Tomorrow", "Tomorrow, 09:00"],
+                "fixture: the rows as the list drew them today"
+            );
+            assert_eq!(same_day, drawn, "a tick later the same day redraws nothing");
+            assert_ne!(
+                next_day, drawn,
+                "the first tick of the next day redraws the rows"
+            );
+            assert_eq!(
+                due_labels(&next_day),
+                ["Overdue \u{b7} Yesterday", "Today", "Today, 09:00"],
+                "the same list, redrawn at the next day's tick"
+            );
+            return;
+        }
+        panic!("the clock crossed midnight on the host on three runs");
     }
 }

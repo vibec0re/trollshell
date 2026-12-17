@@ -330,7 +330,8 @@ impl Graph {
 /// One battery's line in a graph.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Line<'a> {
-    /// The battery's device path: what its colour is keyed by.
+    /// The battery's device path: what its colour is looked up by
+    /// ([`battery_color`]).
     path: &'a str,
     /// The buckets drawn, oldest first; `None` is a gap (#1667).
     samples: &'a [Option<f64>],
@@ -351,17 +352,66 @@ const BATTERY_PALETTE: [[u8; 3]; 4] = [
 ];
 
 /// The colour of the battery at `path` among `history`'s batteries (#1667):
-/// keyed by its device path, not by where `UPower` listed it or which graph
-/// it is drawn in. The batteries are ranked by path and take the palette in
-/// that order, so a battery keeps its colour across both graphs, across reads
-/// that list the batteries in another order, and in the legend.
+/// its slot of [`BATTERY_PALETTE`] from [`palette_slots`], keyed by the
+/// battery itself, not by where `UPower` listed it, which graph it is drawn
+/// in, or which other batteries are present. So a battery keeps its colour
+/// across both graphs, in the legend, across reads that list the batteries in
+/// another order, and when another battery is pulled.
 fn battery_color(history: &BatteryHistory, path: &str) -> [u8; 3] {
-    let rank = history
-        .batteries
+    let slot = palette_slots(history)
+        .into_iter()
+        .find_map(|(battery, slot)| (battery == path).then_some(slot))
+        .unwrap_or_default();
+    BATTERY_PALETTE[slot]
+}
+
+/// The number a battery's kernel name ends in (`BAT0` → 0, `CMB12` → 12), or
+/// `None` for a name that ends in none (`cw2015-battery`).
+fn trailing_number(name: &str) -> Option<usize> {
+    let digits = name.trim_end_matches(|c: char| c.is_ascii_digit());
+    name[digits.len()..].parse().ok()
+}
+
+/// Every battery's slot of [`BATTERY_PALETTE`], by device path (#1720
+/// review, LOW-2). A battery wants the number its kernel name ends in, modulo
+/// the palette (`BAT0` → 0, `BAT1` → 1, …), so pulling `BAT0` leaves `BAT1`
+/// and `BAT2` on their colours; a name that ends in no number wants its rank
+/// by path among the batteries whose names end in none. Two batteries that
+/// want one slot are told apart deterministically: the numbered ones choose
+/// first, each kind in path order, and a battery whose slot is taken takes the
+/// next free one (or, with every slot taken, shares the one it wanted).
+fn palette_slots(history: &BatteryHistory) -> Vec<(&str, usize)> {
+    let slots = BATTERY_PALETTE.len();
+    let mut paths: Vec<&str> = history.batteries.iter().map(|b| b.path.as_str()).collect();
+    paths.sort_unstable();
+    let mut unnumbered = 0;
+    let wanted: Vec<(Option<usize>, usize)> = paths
         .iter()
-        .filter(|battery| battery.path.as_str() < path)
-        .count();
-    BATTERY_PALETTE[rank % BATTERY_PALETTE.len()]
+        .map(|path| {
+            let number = trailing_number(battery_name(path));
+            let want = number.unwrap_or_else(|| {
+                unnumbered += 1;
+                unnumbered - 1
+            });
+            (number, want % slots)
+        })
+        .collect();
+    let mut taken = vec![false; slots];
+    let mut chosen = vec![0; paths.len()];
+    for numbered in [true, false] {
+        for (index, &(number, want)) in wanted.iter().enumerate() {
+            if number.is_some() != numbered {
+                continue;
+            }
+            let slot = (0..slots)
+                .map(|step| (want + step) % slots)
+                .find(|&slot| !taken[slot])
+                .unwrap_or(want);
+            taken[slot] = true;
+            chosen[index] = slot;
+        }
+    }
+    paths.into_iter().zip(chosen).collect()
 }
 
 fn rgba([r, g, b]: [u8; 3]) -> gdk::RGBA {
@@ -795,23 +845,17 @@ mod history_text_tests {
 
     const BAT0: &str = "/org/freedesktop/UPower/devices/battery_BAT0";
     const BAT1: &str = "/org/freedesktop/UPower/devices/battery_BAT1";
+    const BAT2: &str = "/org/freedesktop/UPower/devices/battery_BAT2";
 
-    /// **Colour keying (#1667).** A battery's colour is keyed by its device
-    /// path: the same whichever order `UPower` lists the batteries in, and
-    /// different for different batteries.
+    /// **Colour keying (#1667).** A battery's colour is the same whichever
+    /// order `UPower` lists the batteries in, and different for different
+    /// batteries.
     ///
     /// **Falsified** by keying the colour by the battery's position in the
     /// history (the flipped order swaps the colours).
     #[test]
-    fn a_batterys_colour_is_keyed_by_its_path() {
-        let listed = |paths: [&str; 2]| BatteryHistory {
-            batteries: paths
-                .iter()
-                .map(|p| trace(p, &[50.0, 50.0], &[1.0, 1.0], None))
-                .collect(),
-            span: Duration::from_mins(30),
-        };
-        let (forward, flipped) = (listed([BAT0, BAT1]), listed([BAT1, BAT0]));
+    fn a_batterys_colour_ignores_the_listing_order() {
+        let (forward, flipped) = (batteries(&[BAT0, BAT1]), batteries(&[BAT1, BAT0]));
         for path in [BAT0, BAT1] {
             assert_eq!(
                 battery_color(&forward, path),
@@ -822,6 +866,75 @@ mod history_text_tests {
         assert_ne!(battery_color(&forward, BAT0), battery_color(&forward, BAT1));
         assert_eq!(battery_color(&forward, BAT0), BATTERY_PALETTE[0]);
         assert_eq!(battery_color(&forward, BAT1), BATTERY_PALETTE[1]);
+    }
+
+    /// `paths` as batteries, each with a line to draw.
+    fn batteries(paths: &[&str]) -> BatteryHistory {
+        BatteryHistory {
+            batteries: paths
+                .iter()
+                .map(|p| trace(p, &[50.0, 50.0], &[1.0, 1.0], None))
+                .collect(),
+            span: Duration::from_mins(30),
+        }
+    }
+
+    /// The palette slot of each of `paths` among those batteries.
+    fn slots(paths: &[&str]) -> Vec<usize> {
+        let history = batteries(paths);
+        paths
+            .iter()
+            .map(|path| {
+                let color = battery_color(&history, path);
+                BATTERY_PALETTE
+                    .iter()
+                    .position(|c| *c == color)
+                    .expect("a palette colour")
+            })
+            .collect()
+    }
+
+    /// **A colour is a key, not a rank (#1720 review, LOW-2).** A battery's
+    /// slot is the number its kernel name ends in, so pulling `BAT0` leaves
+    /// `BAT1` and `BAT2` on their colours rather than shifting them down one.
+    /// A name that ends in no number ranks among those that end in none, and
+    /// two batteries that want one slot are told apart in path order, the
+    /// numbered ones first.
+    ///
+    /// **Falsified** by ranking every battery by path (pulling `BAT0` turns
+    /// `BAT1` blue), or by letting two batteries share a slot while another is
+    /// free.
+    #[test]
+    fn a_batterys_colour_survives_another_being_pulled() {
+        assert_eq!(slots(&[BAT0, BAT1, BAT2]), [0, 1, 2]);
+        assert_eq!(slots(&[BAT1, BAT2]), [1, 2], "BAT0 pulled");
+        assert_eq!(slots(&[BAT0, BAT2]), [0, 2], "BAT1 pulled");
+        let devices = "/org/freedesktop/UPower/devices";
+        let (cmb0, bat3, bat4) = (
+            format!("{devices}/battery_CMB0"),
+            format!("{devices}/battery_BAT3"),
+            format!("{devices}/battery_BAT4"),
+        );
+        let (cw, other) = (
+            format!("{devices}/battery_cw2015_battery"),
+            format!("{devices}/battery_slice"),
+        );
+        let (cmb0, bat3, bat4, cw, other) = (
+            cmb0.as_str(),
+            bat3.as_str(),
+            bat4.as_str(),
+            cw.as_str(),
+            other.as_str(),
+        );
+        assert_eq!(slots(&[BAT0, bat4]), [0, 1], "BAT4 wraps onto BAT0's slot");
+        assert_eq!(slots(&[BAT0, cmb0]), [0, 1], "CMB0 after BAT0 in path order");
+        assert_eq!(slots(&[BAT1, cw]), [1, 0], "a name with no number ranks");
+        assert_eq!(slots(&[cw, other, BAT0]), [1, 2, 0], "numbered first");
+        assert_eq!(
+            slots(&[BAT0, BAT1, BAT2, bat3, bat4]),
+            [0, 1, 2, 3, 0],
+            "five batteries: one slot is shared"
+        );
     }
 
     /// The legend names each battery by the kernel's name in its device path,

@@ -866,9 +866,9 @@ fn parse_one(
 /// [`Task`]'s equality compares a due's instant alone, as chrono's did, but
 /// since #1696 a due also carries the zone its pass read
 /// ([`fresh_system_zone`](crate::calendar::fresh_system_zone)), and
-/// [`format_due`] reads a timed due's "today" in it ([`today_for_due`]; a
+/// a due label reads a timed due's "today" in it ([`today_for_due`]; a
 /// date-only due's is read where the host is now, as is every due's in the
-/// due picker, so neither waits for this republish, #1716). After a host
+/// due picker, so those do not depend on this republish, #1716). After a host
 /// time-zone change a pass reads every due at the same instant, so the two
 /// lists compared equal and the published one kept the old zone until some
 /// task changed: in the #1715 review's run, a due at 00:00 on the 17th in New
@@ -1247,11 +1247,12 @@ pub fn format_due_at(task: &Task, now: &jiff::ZonedDateTime) -> String {
     format_due_on(task, today_for_due(due, task.due_all_day, now))
 }
 
-/// The date [`format_due`]'s label compares a due's own date against as
-/// "today", at `now` (the instant in the zone the host has now). The label's
-/// rule only: the due picker's seeding (`widgets::tasks` in `trollshell`)
-/// reads "today" as `now`'s date for every due, since it shows no clock and
-/// saves the day's midnight in `now`'s zone (#1717 review).
+/// The date a due's label ([`format_due`], [`format_due_at`]) compares the
+/// due's own date against as "today", at `now` (the instant in the zone the
+/// host has now). The label's rule only: the due picker's seeding
+/// (`widgets::tasks` in `trollshell`) reads "today" as `now`'s date for every
+/// due, since it shows no clock and saves the day's midnight in `now`'s zone
+/// (#1717 review).
 ///
 /// - **Date-only** (`all_day`): `now`'s own date. Such a due names a date,
 ///   not an instant; a pass holds it as that date's first instant in the zone
@@ -1260,15 +1261,26 @@ pub fn format_due_at(task: &Task, now: &jiff::ZonedDateTime) -> String {
 ///   today instead read a day off after a host time-zone change, until the
 ///   next pass republished the list in the new zone, whenever the two zones'
 ///   dates differed (#1716): with a Berlin pass's list, at 19:00 on the 16th
-///   in New York, `DUE;VALUE=DATE:20261217` read "Today" (New York's
-///   "Tomorrow"), and the edit popover saved it a day early. `main` before
-///   #1696 read chrono's `Local` afresh, which is right for these. Not the due
-///   reread in `now`'s zone either: the 17th's Berlin midnight is 18:00 on the
-///   16th in New York.
+///   in New York, `DUE;VALUE=DATE:20261217` was labelled "Today" (New York's
+///   "Tomorrow"). `main` before #1696 read chrono's `Local` afresh, which is
+///   right for these. Not the due reread in `now`'s zone either: the 17th's
+///   Berlin midnight is 18:00 on the 16th in New York.
 /// - **Timed**: `now`'s date in the due's own zone. Its label carries its
 ///   wall clock, which reads in that zone, so "Today, 06:00" is one zone's
 ///   date and clock. After a host zone change that zone is the old one until
 ///   the next pass (`needs_publish`), as #1715 left it.
+///
+/// **Where the two rules show.** They differ only for a label drawn from a
+/// list an old zone's pass published, after a host time-zone change and
+/// before the next pass republishes the list in the new zone. From that
+/// pass on, every due carries the zone the host is in, and both rules read
+/// the same today. The sidebar's rows are drawn on a publish, which in that
+/// window is the next pass's, so a publish alone does not show the difference
+/// (the #1717 review). They are also drawn without one: on their day tick
+/// since #1719, which sees a zone change that moves the date within a
+/// minute, and so can run before the next pass (an EDS push, a sidebar open
+/// or the 5-minute poll); and when a monitor hot-plug rebuilds the sidebar.
+/// On those draws a date-only due's "today" has to be the host's.
 #[must_use]
 pub fn today_for_due(
     due: &jiff::ZonedDateTime,

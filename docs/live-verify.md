@@ -180,10 +180,45 @@ range above is a floor, not a ceiling.
      about the `energy-rate` `upower -i` reports (it is the newest rate
      reading). The line itself climbs to that over the next quarter of an
      hour, since each point is a 15-minute mean.
-  4. Suspend on battery for half an hour or more, then resume and open the
-     drawer. The discharge graph is at 0 W across the suspend, not the rate
-     from before it, and the charge graph draws a slope across it rather than
-     a flat line and a step.
+  4. Suspend on battery for an hour or more, then resume and open the drawer.
+     Both graphs break across the suspend (#1667): no line, not 0 W and not a
+     slope, from about a quarter of an hour after the suspend to the resume.
+     The row that marks the resume is a rate row of 0 W in state 2
+     (discharging) at the resume's time: within two minutes of the resume
+     `upower -i …/battery_BAT0` lists it as `0.000 discharging` under
+     `History (rate):`. Later, read it with the call the shell makes, asked
+     **raw** as the shell asks it (a resolution of `4294967295`: at `1000` or
+     any value below the reply's length UPower averages the reply, and the
+     0 W row disappears into its neighbour's mean, #1720 re-review). This
+     prints every silence of more than 15 min in the last day, as the row
+     before it and the four after it, `[time, watts, state]`:
+
+     ```sh
+     busctl --json=short call org.freedesktop.UPower \
+       /org/freedesktop/UPower/devices/battery_BAT0 \
+       org.freedesktop.UPower.Device GetHistory suu rate 90000 4294967295 |
+       jq -c '.data[0] | sort_by(.[0]) | . as $r
+         | range(1; length) | select($r[.][0] - $r[. - 1][0] > 900)
+         | $r[. - 1:. + 4]'
+     ```
+
+     For the suspend, the row before is the last reading before it and the
+     0 W row must be among the four after it, within a minute of the first
+     (`RESUME_LATENESS`): usually it is the first, but a battery uevent read
+     before logind's resume signal can put a real reading ahead of it (#1720
+     re-review, LOW-2). Record on #1667 which came first and how many seconds
+     apart; a 0 W row more than a minute after the first row after the night
+     draws the night as the rate before the suspend.
+     Repeat it plugging the charger in while the laptop sleeps: the graphs
+     break the same way, the Discharge graph does not draw the pre-suspend
+     rate across the night, and the resume's 0 W row reads `charging` (or
+     `fully-charged`) instead.
+     A suspend shorter than about half an hour fills no whole quarter hour and
+     shows no break. Suspended **on AC**, both lines stay unbroken: nothing
+     UPower records marks that one. Neither does a suspend within about a
+     quarter minute of unplugging (UPower still reads 0 W then, so the resume
+     writes no row): that one draws as a line too.
+
   5. With the drawer open, `systemctl restart upower`. The two rows stay up
      (showing the last read) and update within a few seconds of UPower being
      back, and the charge line does not dip to 0 % at the restart.
@@ -210,9 +245,56 @@ range above is a floor, not a ceiling.
      graph rows at all, and at most one
      `upower history: a read failed` warning in the journal.
   9. Two batteries (a ThinkPad's `BAT0` and `BAT1`): one coloured line per
-     battery in each graph, and the value column reads like `57% / 80%`.
-     There is no legend; the battery with the shorter history is held flat
-     back to the other's start.
+     battery in each graph, and nothing in the value column beside either
+     graph. Under the graphs a legend has one line per battery,
+     `● BAT0  57%  8.5 W` over `● BAT1  80%  0.0 W`: each dot the colour of
+     that battery's line, then its charge and its draw now (a reading is
+     blank where the battery has no line in that graph). Each battery is
+     that colour in **both** graphs (#1667). The widths match across battery
+     counts, and the Charge graph is always as wide and tall as the Discharge
+     graph (#1720 re-review, LOW-3). The **height** changes once, from one
+     battery to several: the stylesheet sizes the single-line graph and the
+     multi-line graph differently (this predates #1720), so that jump is not a
+     failure. With one battery there is no legend
+     and the line is the accent colour. If one battery has a shorter history
+     (a fresh swap), its line starts where its own history does, not flat
+     back to the other's start, unless UPower logged that pack in the last
+     7 days: UPower reloads a returning pack's log, so such a pack's line
+     starts at the left edge, at the charge it was pulled at. If UPower
+     lists no rate history for one of them, the Discharge graph still draws
+     the other in its own colour, not the accent colour.
+     Not seen on glass when #1667 landed: the container it was built in has
+     no battery, let alone two.
+  10. **An idle hour on battery is not a gap (#1720 review).** Unplug, leave
+      the laptop idle for an hour with the screen on (no suspend), and keep
+      the Power drawer open. Pass: neither graph breaks anywhere in that
+      hour, and UPower's `History (rate)` rows across it are at most 15 min
+      apart. `upower -i` prints only the last two minutes of history
+      (`up_device_to_text_history` asks for 120 s), so read the hour with the
+      call the shell makes; this prints the longest gap between two rows, in
+      seconds:
+
+      ```sh
+      busctl --json=short call org.freedesktop.UPower \
+        /org/freedesktop/UPower/devices/battery_BAT0 \
+        org.freedesktop.UPower.Device GetHistory suu rate 4000 4294967295 |
+        jq '[.data[0][][0]] | sort | [range(1; length) as $i | .[$i] - .[$i-1]] | max'
+      ```
+
+      Rows further apart than 900 are the steady-rate plateau the gap rule
+      allows for (UPower writes a rate row only when the value changes): the
+      graph must still not break there, and the spacing is worth reporting on
+      #1667, since it is the first measurement of how often a real battery's
+      rate holds still.
+      Then, still idle on battery, **disconnect a Bluetooth peripheral** (a
+      mouse or headset that UPower lists in `upower -e`) and reconnect it a
+      minute later. UPower re-reads the laptop battery as a line-power change
+      on any device removal and writes a 0 W rate row (#1720 re-review,
+      LOW-1): step 4's `jq` call shows it beside the disconnect's time. If
+      that row ends a silence of more than 15 min, the graph breaks from a
+      quarter hour after the silence began to the disconnect, although the
+      laptop was awake: the documented cost. Record on #1667 whether a break
+      appeared, and how long the silence before the 0 W row was.
 
 ## Plugin host & protocol
 

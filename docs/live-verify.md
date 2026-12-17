@@ -218,6 +218,7 @@ range above is a floor, not a ceiling.
      UPower records marks that one. Neither does a suspend within about a
      quarter minute of unplugging (UPower still reads 0 W then, so the resume
      writes no row): that one draws as a line too.
+
   5. With the drawer open, `systemctl restart upower`. The two rows stay up
      (showing the last read) and update within a few seconds of UPower being
      back, and the charge line does not dip to 0 % at the restart.

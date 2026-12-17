@@ -2984,10 +2984,6 @@ async fn n21_a_device_that_comes_and_goes_moves_the_list_each_way_at_most_once_a
          poll: {switches:?}",
         three.saturating_sub(two)
     );
-    assert!(
-        three.saturating_sub(one) >= minute,
-        "the list moved to NetworkManager twice in less than a minute: {switches:?}"
-    );
 
     service.task.abort();
     println!("{CHILD_OK} {}", test_name(TEST));

@@ -258,8 +258,9 @@
 //! watch's rule was in place, that was already running when an inconclusive
 //! probe kept networkd, or that started inside a hole in the subscription is
 //! read too. One that starts on a bus that refuses the rule is not seen
-//! until networkd stops: with no rule, no owner change reaches the watch,
-//! its later starts included, and its timer asks only for networkd's owner.
+//! until networkd stops or the poll's verdict next changes (#1726): with no
+//! rule, no owner change reaches the watch, its later starts included, and
+//! its timer asks only for networkd's owner.
 //! A `NetworkManager` that has the list and gives its name up inside a hole
 //! in the takeover watch's subscription is asked about at the hole (below).
 //!
@@ -313,9 +314,9 @@
 //! `NotYet` to `No`, and that one hands the list over. The check makes
 //! every switching decision, so a check that finds nothing new costs one
 //! question and one read and moves nothing. What no change reaches is
-//! narrower: such a link between two polls whose verdicts are the same (a
-//! link networkd leaves undecided throughout, beside one it managed only
-//! between them) sends nothing, and keeps the list beside a running
+//! narrower: such a link between two polls whose verdicts are the same (for
+//! one, `NotYet` or `No` on both sides, with the link managed only between
+//! them) sends nothing, and keeps the list beside a running
 //! `NetworkManager` until the verdict next changes, either daemon restarts,
 //! or the subscription has a hole. A verdict that holds still wakes
 //! nothing, a read that failed sends nothing, and a verdict the poll has
@@ -2327,7 +2328,7 @@ enum Handover {
 ///   [`NETWORKD_RECHECK`] later than on a bus with the rule, since the grace
 ///   period starts at the question that finds it gone. A `NetworkManager`
 ///   that starts is not seen there at all, unless networkd stops or the
-///   poll finds it managing no link: a verdict moves the watch there as it
+///   poll's verdict next changes away from `Yes`: a verdict moves the watch there as it
 ///   does with the rule, since its question needs no sign.
 ///   ([`OwnerRule`] says what a watch can and cannot see without the rule.)
 ///
@@ -2725,8 +2726,8 @@ impl Fallback {
         match answer {
             Ok(false) => {
                 tracing::debug!(
-                    "networkd: systemd-networkd manages none of its links and NetworkManager has \
-                     no bus name; keeping networkd as the link source"
+                    "networkd: the poll found no managed link (or an undecided one) and NetworkManager \
+                     has no bus name; keeping networkd as the link source"
                 );
                 Self::Running
             }

@@ -250,9 +250,12 @@ range above is a floor, not a ceiling.
      `● BAT0  57%  8.5 W` over `● BAT1  80%  0.0 W`: each dot the colour of
      that battery's line, then its charge and its draw now (a reading is
      blank where the battery has no line in that graph). Each battery is
-     that colour in **both** graphs (#1667), and the two graphs are the same
-     width and height as each other and as with one battery (#1720
-     re-review, LOW-3). With one battery there is no legend
+     that colour in **both** graphs (#1667). The widths match across battery
+     counts, and the Charge graph is always as wide and tall as the Discharge
+     graph (#1720 re-review, LOW-3). The **height** changes once, from one
+     battery to several: the stylesheet sizes the single-line graph and the
+     multi-line graph differently (this predates #1720), so that jump is not a
+     failure. With one battery there is no legend
      and the line is the accent colour. If one battery has a shorter history
      (a fresh swap), its line starts where its own history does, not flat
      back to the other's start, unless UPower logged that pack in the last

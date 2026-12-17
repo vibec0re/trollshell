@@ -436,19 +436,33 @@ fn assert_is_the_scripted_laptop(history: &BatteryHistory) {
         (12..=13).contains(&len),
         "three hours of quarter hours: {len}"
     );
-    assert_eq!(bat0.charge, vec![57.0; len]);
+    assert_eq!(bat0.charge, vec![Some(57.0); len]);
     assert_eq!(bat0.rate.len(), len);
-    assert_eq!(bat0.rate.last(), Some(&8.5));
+    assert_eq!(bat0.rate.last(), Some(&Some(8.5)));
     assert_eq!(bat0.rate_now, Some(8.5));
     assert!(
-        bat0.rate.iter().all(|&r| r > 0.0 && r <= 8.5),
-        "{:?}",
+        bat0.rate
+            .iter()
+            .all(|r| r.is_some_and(|r| r > 0.0 && r <= 8.5)),
+        "read every five minutes while discharging, so no gap: {:?}",
         bat0.rate
     );
-    assert_eq!(
-        bat1.charge,
-        vec![90.0; len],
-        "BAT1's hour, held back to BAT0's start"
+    // BAT1's hour starts where its own rows do (#1667), on BAT0's axis: an
+    // hour of rows reaches into four or five quarter hours, depending on
+    // where the clock falls.
+    assert_eq!(bat1.charge.len(), len);
+    let own = bat1.charge.iter().position(Option::is_some);
+    assert!(
+        own.is_some_and(|own| (4..=5).contains(&(len - own))),
+        "BAT1's hour, not held back to BAT0's start: {:?}",
+        bat1.charge
+    );
+    assert!(
+        bat1.charge[own.unwrap_or(len)..]
+            .iter()
+            .all(|c| *c == Some(90.0)),
+        "{:?}",
+        bat1.charge
     );
     assert!(
         bat1.rate.is_empty(),
@@ -551,7 +565,7 @@ async fn the_poll_reads_the_batteries_history_over_a_real_bus() {
     assert_eq!(kept.batteries.len(), 2, "the graphs went away: {kept:?}");
     assert_eq!(
         kept.batteries[0].charge,
-        vec![57.0; kept.batteries[0].charge.len()]
+        vec![Some(57.0); kept.batteries[0].charge.len()]
     );
 
     // …and comes back, with a restart marker in BAT0 and a new charge.
@@ -567,13 +581,13 @@ async fn the_poll_reads_the_batteries_history_over_a_real_bus() {
     )
     .await;
     let back = wait_for(&writer, "the restarted upower's history", |h| {
-        h.batteries.len() == 2 && h.batteries[0].charge.first() == Some(&56.0)
+        h.batteries.len() == 2 && h.batteries[0].charge.first() == Some(&Some(56.0))
     })
     .await;
     let charge = &back.batteries[0].charge;
     assert_eq!(
         *charge,
-        vec![56.0; charge.len()],
+        vec![Some(56.0); charge.len()],
         "the restart marker is not a reading"
     );
 
@@ -739,7 +753,7 @@ async fn a_week_old_plateau_draws_the_live_percentage_over_a_real_bus() {
     ));
     let history = wait_for(&writer, "the plateau", |h| h.batteries.len() == 1).await;
     assert_eq!(history.span, Duration::from_hours(24));
-    assert_eq!(history.batteries[0].charge, vec![83.0; 96]);
+    assert_eq!(history.batteries[0].charge, vec![Some(83.0); 96]);
 
     task.abort();
     drop(upower);

@@ -9,7 +9,18 @@
 //! theme color), the per-series colors are **generated** — `hue = i / count`
 //! around the full circle at a fixed saturation/lightness tuned for a dark
 //! UI — so the palette scales to any series count (8, 16, 32+ cores) without
-//! repeating, matching GNOME System Monitor's per-core hue spread.
+//! repeating, matching GNOME System Monitor's per-core hue spread. A caller
+//! whose series are things with an identity of their own (the Power drawer's
+//! batteries, #1667) can name each series' colour instead, with
+//! [`MultiSparkline::set_series_colors`], so a series keeps its colour
+//! whatever its position.
+//!
+//! A series can carry **gaps**, as [`Sparkline`](crate::Sparkline) can
+//! (#1667): [`MultiSparkline::set_series_with_gaps`] takes `Option<f64>`s, a
+//! `None` breaks that series' curve, and each unbroken run is smoothed on its
+//! own, with a lone sample between two gaps drawn as a dot. The plain setters
+//! never store a gap, `NaN` included, so a caller that never asked for one
+//! draws exactly as before.
 //!
 //! Used by `trollshell`'s stats page CPU card for the per-core history graph,
 //! and by the plugin reconciler's `Node::MultiSparkline` (#1419), so a plugin
@@ -27,11 +38,13 @@
 //! g.push_frame(&cpu_load.per_core);
 //! ```
 
-use gtk::cairo;
 use gtk::prelude::*;
+use gtk::{cairo, gdk};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
+
+use crate::sparkline::{DOT_RADIUS, LINE_WIDTH, has_gap, runs};
 
 /// Saturation of the generated per-series hues (`0.0..=1.0`). Tuned vivid but
 /// not neon so lines stay legible on a dark background.
@@ -50,10 +63,15 @@ pub struct MultiSparkline {
     inner: gtk::DrawingArea,
     /// One ring buffer per series. The outer length is the series count; it is
     /// reset (cleared and re-sized) whenever a pushed frame's width changes, so
-    /// a changing core count is handled gracefully.
-    series: Rc<RefCell<Vec<VecDeque<f64>>>>,
+    /// a changing core count is handled gracefully. `None` is a gap, which only
+    /// [`Self::set_series_with_gaps`] ever stores.
+    series: Rc<RefCell<Vec<VecDeque<Option<f64>>>>>,
     capacity: usize,
     domain_max: Rc<Cell<Option<f64>>>,
+    /// The colours [`Self::set_series_colors`] named, by series index. A
+    /// series past the end of the list (every series, by default) draws in its
+    /// generated hue.
+    colors: Rc<RefCell<Vec<gdk::RGBA>>>,
 }
 
 impl MultiSparkline {
@@ -76,15 +94,23 @@ impl MultiSparkline {
         // defines, which is a namespace `hytte-ui` does not own.
         inner.add_css_class("hytte-multi-sparkline");
 
-        let series: Rc<RefCell<Vec<VecDeque<f64>>>> = Rc::new(RefCell::new(Vec::new()));
+        let series: Rc<RefCell<Vec<VecDeque<Option<f64>>>>> = Rc::new(RefCell::new(Vec::new()));
         let domain_max: Rc<Cell<Option<f64>>> = Rc::new(Cell::new(None));
+        let colors: Rc<RefCell<Vec<gdk::RGBA>>> = Rc::default();
 
         let series_for_draw = series.clone();
         let domain_max_for_draw = domain_max.clone();
+        let colors_for_draw = colors.clone();
         inner.set_draw_func(move |_area, cr, width, height| {
-            let series = series_for_draw.borrow();
-            let dmax = domain_max_for_draw.get();
-            draw_multi_sparkline(cr, width, height, &series, dmax);
+            let series: Vec<Vec<Option<f64>>> = series_for_draw
+                .borrow()
+                .iter()
+                .map(|ring| ring.iter().copied().collect())
+                .collect();
+            let ops = multi_sparkline_ops(&series, width, height, domain_max_for_draw.get());
+            if !ops.is_empty() {
+                paint(cr, &ops, series.len(), &colors_for_draw.borrow());
+            }
         });
 
         Self {
@@ -92,6 +118,7 @@ impl MultiSparkline {
             series,
             capacity,
             domain_max,
+            colors,
         }
     }
 
@@ -125,7 +152,7 @@ impl MultiSparkline {
                 if buf.len() == self.capacity {
                     buf.pop_front();
                 }
-                buf.push_back(sample);
+                buf.push_back(Some(sample));
             }
         }
         self.inner.queue_draw();
@@ -150,7 +177,7 @@ impl MultiSparkline {
             series.clear();
             for frame in frames {
                 let skip = frame.len().saturating_sub(self.capacity);
-                series.push(frame.iter().skip(skip).copied().collect());
+                series.push(frame.iter().skip(skip).copied().map(Some).collect());
             }
         }
         self.inner.queue_draw();
@@ -177,10 +204,67 @@ impl MultiSparkline {
                 let window = window.as_ref();
                 let skip = window.len().saturating_sub(self.capacity);
                 ring.clear();
+                ring.extend(window[skip..].iter().copied().map(Some));
+            }
+        }
+        self.inner.queue_draw();
+    }
+
+    /// [`set_series`](Self::set_series) for series with **gaps** (#1667):
+    /// replace every series' ring with `series` (one window per series, oldest
+    /// first), keeping at most `capacity` trailing samples per series, and
+    /// queue a redraw. A `None` keeps its slot on the time axis and breaks that
+    /// series' curve there; see the module docs.
+    ///
+    /// Series of one length share one time axis, so a series that starts later
+    /// than another (its data does) is one that opens with `None`s, not a
+    /// shorter window: a shorter window is stretched across the whole width.
+    pub fn set_series_with_gaps<S: AsRef<[Option<f64>]>>(&self, series: &[S]) {
+        {
+            let mut rings = self.series.borrow_mut();
+            rings.resize_with(series.len(), VecDeque::new);
+            for (ring, window) in rings.iter_mut().zip(series) {
+                let window = window.as_ref();
+                let skip = window.len().saturating_sub(self.capacity);
+                ring.clear();
                 ring.extend(&window[skip..]);
             }
         }
         self.inner.queue_draw();
+    }
+
+    /// Draw series `i` in `colors[i]` rather than its generated hue, and queue
+    /// a redraw. A series past the end of `colors` keeps its generated hue, so
+    /// an empty list (the default) is the widget's own palette. Only the
+    /// colour's red, green and blue are read: every series strokes at the
+    /// widget's own alpha.
+    ///
+    /// For series that stand for things rather than positions (#1667): the
+    /// Power drawer keys each battery's colour by the battery, so a battery
+    /// draws in one colour in both of its graphs, and in a legend beside them,
+    /// whatever its position in either.
+    pub fn set_series_colors(&self, colors: &[gdk::RGBA]) {
+        colors.clone_into(&mut self.colors.borrow_mut());
+        self.inner.queue_draw();
+    }
+
+    /// The colours [`set_series_colors`](Self::set_series_colors) named last:
+    /// what a caller drawing a legend for the graph reads back.
+    #[must_use]
+    pub fn series_colors(&self) -> Vec<gdk::RGBA> {
+        self.colors.borrow().clone()
+    }
+
+    /// Every series' ring as the draw function reads it, oldest first: `None`
+    /// is a gap (see the module docs), and only
+    /// [`set_series_with_gaps`](Self::set_series_with_gaps) stores one.
+    #[must_use]
+    pub fn series(&self) -> Vec<Vec<Option<f64>>> {
+        self.series
+            .borrow()
+            .iter()
+            .map(|ring| ring.iter().copied().collect())
+            .collect()
     }
 
     /// Set a fixed domain max (e.g. `Some(1.0)` for 0..=1 fractions).
@@ -205,11 +289,18 @@ impl MultiSparkline {
 /// tests live in), so no public API grows.
 #[cfg(all(test, feature = "system-tests"))]
 impl MultiSparkline {
+    /// The rings of a graph with no gap. Panics on a gap, which only
+    /// [`Self::set_series_with_gaps`] can store: read that one with
+    /// [`Self::series`].
     pub(crate) fn series_for_test(&self) -> Vec<Vec<f64>> {
         self.series
             .borrow()
             .iter()
-            .map(|ring| ring.iter().copied().collect())
+            .map(|ring| {
+                ring.iter()
+                    .map(|s| s.expect("gapless rings: read gapped ones with series()"))
+                    .collect()
+            })
             .collect()
     }
 
@@ -218,37 +309,67 @@ impl MultiSparkline {
     }
 }
 
-// ── Drawing ───────────────────────────────────────────────────────────────────
+// ── The curves, as data ───────────────────────────────────────────────────────
 
+/// One cairo call [`MultiSparkline`]'s draw function makes, in order: what
+/// [`multi_sparkline_ops`] builds and [`paint`] replays. Colours are named by
+/// series index and resolved at replay ([`stroke_color`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Op {
+    NewPath,
+    MoveTo(f64, f64),
+    /// A cubic bezier: two control points, then the end point.
+    CurveTo((f64, f64), (f64, f64), (f64, f64)),
+    /// Stroke the path in series `n`'s colour.
+    Stroke(usize),
+    /// A dot of [`DOT_RADIUS`] in series `series`' colour: a lone sample
+    /// between two gaps.
+    Dot {
+        x: f64,
+        y: f64,
+        series: usize,
+    },
+}
+
+/// The whole drawing of `series` in a `width` × `height` area, as data: a
+/// pure function a test runs without a display.
+///
+/// Each series is projected onto the plot box (sample `i` of `n` at
+/// `x = i·w/(n−1)`, gaps keeping their slots), split into the runs
+/// [`runs`](crate::sparkline::runs) finds, and each run smoothed with a
+/// Catmull-Rom spline whose neighbours clamp at **the run's** ends, then
+/// stroked. For a gapless series that is the one curve the widget drew before
+/// gaps existed (#1667 pins that against a transcription of the old code). A
+/// lone sample with a gap on both sides is an [`Op::Dot`]; a gapless series of
+/// one sample keeps its old drawing (a `move_to` that strokes nothing).
 #[allow(clippy::many_single_char_names)]
-fn draw_multi_sparkline(
-    cr: &cairo::Context,
+pub(crate) fn multi_sparkline_ops<S: AsRef<[Option<f64>]>>(
+    series: &[S],
     width: i32,
     height: i32,
-    series: &[VecDeque<f64>],
     domain_max: Option<f64>,
-) {
+) -> Vec<Op> {
+    let mut ops = Vec::new();
     if width <= 0 || height <= 0 || series.is_empty() {
-        return;
+        return ops;
     }
-    cr.set_antialias(cairo::Antialias::Default);
 
     let w = f64::from(width);
     let h = f64::from(height);
-    let count = series.len();
 
     let denom = match domain_max {
         Some(m) if m > 0.0 => m,
         _ => series
             .iter()
-            .flat_map(|s| s.iter().copied())
+            .flat_map(|s| s.as_ref().iter().flatten().copied())
             .fold(0.0_f64, f64::max)
             .max(f64::EPSILON),
     };
 
-    cr.set_line_width(1.5);
     for (idx, samples) in series.iter().enumerate() {
-        if samples.is_empty() {
+        let samples = samples.as_ref();
+        let runs = runs(samples);
+        if runs.is_empty() {
             continue;
         }
         let n = crate::cast::usize_to_f64(samples.len());
@@ -257,36 +378,93 @@ fn draw_multi_sparkline(
         // Project samples to pixel coordinates inside the plot box. Both axes
         // are already bounded: x ∈ [0, w] (i·step_x) and y ∈ [0, h] (norm
         // clamped to 0..=1), so every *data* point sits inside [0,w]×[0,h].
-        let points: Vec<(f64, f64)> = samples
+        let points: Vec<Option<(f64, f64)>> = samples
             .iter()
             .enumerate()
             .map(|(i, sample)| {
-                let x = crate::cast::usize_to_f64(i) * step_x;
-                let norm = (*sample / denom).clamp(0.0, 1.0);
-                let y = h - norm * h;
-                (x, y)
+                sample.map(|sample| {
+                    let x = crate::cast::usize_to_f64(i) * step_x;
+                    let norm = (sample / denom).clamp(0.0, 1.0);
+                    let y = h - norm * h;
+                    (x, y)
+                })
             })
             .collect();
+        let gapped = has_gap(&runs, samples.len());
 
-        // Smooth the top edge with a Catmull-Rom spline expressed as cubic
-        // beziers (GNOME-System-Monitor look). A lone point (or empty series)
-        // can't form a segment: the single `move_to` strokes nothing, matching
-        // the prior 1-sample render.
-        cr.new_path();
-        cr.move_to(points[0].0, points[0].1);
-        for i in 0..points.len() - 1 {
-            // Neighbours clamp to the endpoints at the boundaries (p0=p1 for the
-            // first segment, p3=p2 for the last) — standard Catmull-Rom edges.
-            let p0 = points[i.saturating_sub(1)];
-            let p1 = points[i];
-            let p2 = points[i + 1];
-            let p3 = points[(i + 2).min(points.len() - 1)];
-            let (c1, c2) = catmull_rom_control_points(p0, p1, p2, p3, w, h);
-            cr.curve_to(c1.0, c1.1, c2.0, c2.1, p2.0, p2.1);
+        for run in runs {
+            // Every slot of a run has a value, so this is total on `run`.
+            let at = |i: usize| points[i].unwrap_or_default();
+            if gapped && run.len() == 1 {
+                let (x, y) = at(run.start);
+                ops.push(Op::Dot { x, y, series: idx });
+                continue;
+            }
+            // Smooth the top edge with a Catmull-Rom spline expressed as cubic
+            // beziers (GNOME-System-Monitor look). A lone point (or empty
+            // series) can't form a segment: the single `move_to` strokes
+            // nothing, matching the prior 1-sample render.
+            ops.push(Op::NewPath);
+            ops.push(Op::MoveTo(at(run.start).0, at(run.start).1));
+            for i in run.start..run.end - 1 {
+                // Neighbours clamp to the run's endpoints at its boundaries
+                // (p0=p1 for the first segment, p3=p2 for the last) — standard
+                // Catmull-Rom edges, so a curve never reaches across a gap.
+                let p0 = at(i.saturating_sub(1).max(run.start));
+                let p1 = at(i);
+                let p2 = at(i + 1);
+                let p3 = at((i + 2).min(run.end - 1));
+                let (c1, c2) = catmull_rom_control_points(p0, p1, p2, p3, w, h);
+                ops.push(Op::CurveTo(c1, c2, p2));
+            }
+            ops.push(Op::Stroke(idx));
         }
-        let (r, g, b) = series_color(idx, count);
-        cr.set_source_rgba(r, g, b, STROKE_ALPHA);
-        let _ = cr.stroke();
+    }
+    ops
+}
+
+// ── Drawing ───────────────────────────────────────────────────────────────────
+
+/// Series `index`'s stroke colour, as `(r, g, b)`: the colour
+/// [`MultiSparkline::set_series_colors`] named for it, else its generated hue
+/// among `count` series.
+fn stroke_color(index: usize, count: usize, colors: &[gdk::RGBA]) -> (f64, f64, f64) {
+    colors.get(index).map_or_else(
+        || series_color(index, count),
+        |c| {
+            (
+                f64::from(c.red()),
+                f64::from(c.green()),
+                f64::from(c.blue()),
+            )
+        },
+    )
+}
+
+/// Replay `ops` on `cr`, for a graph of `count` series whose named colours
+/// are `colors`.
+#[allow(clippy::many_single_char_names)]
+fn paint(cr: &cairo::Context, ops: &[Op], count: usize, colors: &[gdk::RGBA]) {
+    cr.set_antialias(cairo::Antialias::Default);
+    cr.set_line_width(LINE_WIDTH);
+    for op in ops {
+        match *op {
+            Op::NewPath => cr.new_path(),
+            Op::MoveTo(x, y) => cr.move_to(x, y),
+            Op::CurveTo(c1, c2, end) => cr.curve_to(c1.0, c1.1, c2.0, c2.1, end.0, end.1),
+            Op::Stroke(series) => {
+                let (r, g, b) = stroke_color(series, count, colors);
+                cr.set_source_rgba(r, g, b, STROKE_ALPHA);
+                let _ = cr.stroke();
+            }
+            Op::Dot { x, y, series } => {
+                cr.new_path();
+                cr.arc(x, y, DOT_RADIUS, 0.0, std::f64::consts::TAU);
+                let (r, g, b) = stroke_color(series, count, colors);
+                cr.set_source_rgba(r, g, b, STROKE_ALPHA);
+                let _ = cr.fill();
+            }
+        }
     }
 }
 
@@ -500,6 +678,226 @@ mod curve_tests {
     }
 }
 
+/// The curves as data (#1667), without a display: gaps, named colours, and
+/// the no-regression pin.
+#[cfg(test)]
+mod path_tests {
+    use super::{Op, catmull_rom_control_points, multi_sparkline_ops, series_color, stroke_color};
+    use crate::sparkline::path_tests::{domains, gapless_inputs, same, sizes};
+    use gtk::gdk;
+
+    /// The widget's drawing before gaps existed, transcribed from
+    /// `draw_multi_sparkline` as it stood on `origin/main` (02ba0bf4) with each
+    /// cairo call recorded instead of made. The oracle the no-regression test
+    /// holds [`multi_sparkline_ops`] to.
+    #[allow(clippy::many_single_char_names)]
+    fn before_gaps(
+        series: &[Vec<f64>],
+        width: i32,
+        height: i32,
+        domain_max: Option<f64>,
+    ) -> Vec<Op> {
+        let mut ops = Vec::new();
+        if width <= 0 || height <= 0 || series.is_empty() {
+            return ops;
+        }
+        let w = f64::from(width);
+        let h = f64::from(height);
+        let denom = match domain_max {
+            Some(m) if m > 0.0 => m,
+            _ => series
+                .iter()
+                .flat_map(|s| s.iter().copied())
+                .fold(0.0_f64, f64::max)
+                .max(f64::EPSILON),
+        };
+        for (idx, samples) in series.iter().enumerate() {
+            if samples.is_empty() {
+                continue;
+            }
+            let n = crate::cast::usize_to_f64(samples.len());
+            let step_x = if n <= 1.0 { 0.0 } else { w / (n - 1.0) };
+            let points: Vec<(f64, f64)> = samples
+                .iter()
+                .enumerate()
+                .map(|(i, sample)| {
+                    let x = crate::cast::usize_to_f64(i) * step_x;
+                    let norm = (*sample / denom).clamp(0.0, 1.0);
+                    let y = h - norm * h;
+                    (x, y)
+                })
+                .collect();
+            ops.push(Op::NewPath);
+            ops.push(Op::MoveTo(points[0].0, points[0].1));
+            for i in 0..points.len() - 1 {
+                let p0 = points[i.saturating_sub(1)];
+                let p1 = points[i];
+                let p2 = points[i + 1];
+                let p3 = points[(i + 2).min(points.len() - 1)];
+                let (c1, c2) = catmull_rom_control_points(p0, p1, p2, p3, w, h);
+                ops.push(Op::CurveTo(c1, c2, p2));
+            }
+            ops.push(Op::Stroke(idx));
+        }
+        ops
+    }
+
+    fn some(series: &[Vec<f64>]) -> Vec<Vec<Option<f64>>> {
+        series
+            .iter()
+            .map(|s| s.iter().copied().map(Some).collect())
+            .collect()
+    }
+
+    /// **No regression (#1667).** Gapless series draw exactly what the widget
+    /// drew before gaps existed: the same cairo calls, bit for bit, for the
+    /// Stats page's per-core graph, the plugin reconciler's
+    /// `Node::MultiSparkline` and every odd input either can hand it — one
+    /// series or several, of equal or different lengths, empty ones among
+    /// them, `NaN`s and infinities. And with no colour named, each series
+    /// strokes in its generated hue, as before.
+    ///
+    /// **Falsified** by clamping a curve's neighbours anywhere but the ends of
+    /// the series (no gap, so no run end), or by drawing a one-sample series
+    /// as a dot.
+    #[test]
+    fn gapless_series_draw_exactly_as_before_gaps() {
+        let inputs = gapless_inputs();
+        let mut graphs: Vec<Vec<Vec<f64>>> = vec![vec![]];
+        graphs.extend(inputs.iter().map(|one| vec![one.clone()]));
+        graphs.push(inputs.clone());
+        graphs.push(vec![vec![0.2, 0.4, 0.6], vec![], vec![0.9, 0.1]]);
+        for graph in &graphs {
+            for domain in domains() {
+                for (w, h) in sizes() {
+                    let now = multi_sparkline_ops(&some(graph), w, h, domain);
+                    let then = before_gaps(graph, w, h, domain);
+                    assert!(
+                        same(&now, &then),
+                        "{graph:?} at {w}×{h}, domain {domain:?}:\n now  {now:?}\n then {then:?}"
+                    );
+                }
+            }
+        }
+        for count in [1, 2, 3, 16] {
+            for index in 0..count {
+                assert_eq!(stroke_color(index, count, &[]), series_color(index, count));
+            }
+        }
+    }
+
+    /// A gap breaks a series' curve into one stroked path per run, each
+    /// smoothed only over its own samples (a run's end is a curve end: its
+    /// outer neighbour is itself), and a lone sample between gaps is a dot in
+    /// that series' colour.
+    ///
+    /// **Falsified** by the splitter joining across a gap (one path, with a
+    /// curve segment through the gap's slot), or by clamping a run's
+    /// neighbours at the series' ends instead of the run's (the second run's
+    /// first control point is then bent by a slot that has no value).
+    #[test]
+    fn a_gap_breaks_the_curve_into_runs() {
+        let ops = multi_sparkline_ops(
+            &[vec![
+                Some(1.0),
+                Some(1.0),
+                None,
+                Some(1.0),
+                Some(0.0),
+                None,
+                Some(0.0),
+            ]],
+            60,
+            10,
+            Some(1.0),
+        );
+        let shape: Vec<&str> = ops
+            .iter()
+            .map(|op| match op {
+                Op::NewPath => "new",
+                Op::MoveTo(..) => "move",
+                Op::CurveTo(..) => "curve",
+                Op::Stroke(0) => "stroke",
+                Op::Stroke(_) => "stroke another series",
+                Op::Dot { series: 0, .. } => "dot",
+                Op::Dot { .. } => "dot of another series",
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                "new", "move", "curve", "stroke", "new", "move", "curve", "stroke", "dot"
+            ],
+            "{ops:?}"
+        );
+        assert_eq!(ops[1], Op::MoveTo(0.0, 0.0));
+        assert_eq!(ops[5], Op::MoveTo(30.0, 0.0));
+        assert_eq!(
+            ops[8],
+            Op::Dot {
+                x: 60.0,
+                y: 10.0,
+                series: 0
+            }
+        );
+        // Each run is one segment, so both of its ends are curve ends: p0 = p1
+        // and p3 = p2.
+        for (curve, from, to) in [
+            (ops[2], (0.0, 0.0), (10.0, 0.0)),
+            (ops[6], (30.0, 0.0), (40.0, 10.0)),
+        ] {
+            let (c1, c2) = catmull_rom_control_points(from, from, to, to, 60.0, 10.0);
+            assert_eq!(curve, Op::CurveTo(c1, c2, to));
+        }
+    }
+
+    /// Several series with gaps in different places: each breaks at its own,
+    /// keeps its index for its colour, and a series of gaps alone draws
+    /// nothing while the others still do.
+    #[test]
+    fn each_series_breaks_at_its_own_gaps() {
+        let ops = multi_sparkline_ops(
+            &[
+                vec![None, None, Some(1.0), Some(1.0)],
+                vec![None, None, None, None],
+                vec![Some(1.0), Some(1.0), None, None],
+            ],
+            30,
+            10,
+            Some(1.0),
+        );
+        let strokes: Vec<usize> = ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::Stroke(series) => Some(*series),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(strokes, vec![0, 2]);
+        let moves: Vec<(f64, f64)> = ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::MoveTo(x, y) => Some((*x, *y)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            moves,
+            vec![(20.0, 0.0), (0.0, 0.0)],
+            "each line in its own slots"
+        );
+    }
+
+    /// A named colour is the series' colour, whatever its index; a series past
+    /// the named list keeps its generated hue; alpha is the widget's.
+    #[test]
+    fn a_named_colour_replaces_the_generated_hue() {
+        let named = [gdk::RGBA::new(0.25, 0.5, 0.75, 0.1)];
+        assert_eq!(stroke_color(0, 2, &named), (0.25, 0.5, 0.75));
+        assert_eq!(stroke_color(1, 2, &named), series_color(1, 2));
+    }
+}
+
 // These call gtk::init() / build widgets, so they need a display server —
 // gated into the `system-tests` bucket rather than run by default.
 //
@@ -520,12 +918,10 @@ mod widget_tests {
         for i in 0..5 {
             g.push_frame(&[f64::from(i), f64::from(i) * 10.0]);
         }
-        let series = g.series.borrow();
-        assert_eq!(series.len(), 2);
-        let s0: Vec<f64> = series[0].iter().copied().collect();
-        let s1: Vec<f64> = series[1].iter().copied().collect();
-        assert_eq!(s0, vec![2.0, 3.0, 4.0]);
-        assert_eq!(s1, vec![20.0, 30.0, 40.0]);
+        assert_eq!(
+            g.series_for_test(),
+            vec![vec![2.0, 3.0, 4.0], vec![20.0, 30.0, 40.0]]
+        );
     }
 
     #[gtk::test]
@@ -557,12 +953,10 @@ mod widget_tests {
         let s0: VecDeque<f64> = (0..5).map(f64::from).collect();
         let s1: VecDeque<f64> = (10..15).map(f64::from).collect();
         g.set_frames(&[s0, s1]);
-        let series = g.series.borrow();
-        assert_eq!(series.len(), 2);
-        let got0: Vec<f64> = series[0].iter().copied().collect();
-        let got1: Vec<f64> = series[1].iter().copied().collect();
-        assert_eq!(got0, vec![2.0, 3.0, 4.0]);
-        assert_eq!(got1, vec![12.0, 13.0, 14.0]);
+        assert_eq!(
+            g.series_for_test(),
+            vec![vec![2.0, 3.0, 4.0], vec![12.0, 13.0, 14.0]]
+        );
     }
 
     #[gtk::test]
@@ -573,10 +967,7 @@ mod widget_tests {
         // core count shrinks 2 → 1 and the ring holds exactly the snapshot.
         let only: VecDeque<f64> = [7.0, 8.0].into_iter().collect();
         g.set_frames(&[only]);
-        let series = g.series.borrow();
-        assert_eq!(series.len(), 1);
-        let got: Vec<f64> = series[0].iter().copied().collect();
-        assert_eq!(got, vec![7.0, 8.0]);
+        assert_eq!(g.series_for_test(), vec![vec![7.0, 8.0]]);
     }
 
     /// The slice form (#1419) keeps each series' trailing `capacity`, replaces
@@ -619,6 +1010,52 @@ mod widget_tests {
                 ring.capacity(),
             );
         }
+    }
+
+    /// The gapped setter keeps each series' trailing `capacity`, replaces
+    /// rather than appends, re-seeds to a new width and stores the gaps where
+    /// they were; the plain setters never store one, a `NaN` included.
+    ///
+    /// **Falsified** by mapping a `NaN` to a gap in `set_series`, `set_frames`
+    /// or `push_frame`.
+    #[gtk::test]
+    fn set_series_with_gaps_keeps_trailing_capacity_and_its_gaps() {
+        let g = MultiSparkline::new(3);
+        g.set_series_with_gaps(&[
+            vec![Some(0.0), None, Some(2.0), None, Some(4.0)],
+            vec![None],
+        ]);
+        assert_eq!(
+            g.series(),
+            vec![vec![Some(2.0), None, Some(4.0)], vec![None]]
+        );
+        g.set_series_with_gaps(&[vec![None, Some(1.0)]]);
+        assert_eq!(g.series(), vec![vec![None, Some(1.0)]], "2 → 1");
+
+        g.set_series(&[vec![f64::NAN, 1.0]]);
+        g.push_frame(&[f64::NAN]);
+        g.set_frames(&[[f64::NAN].into_iter().collect()]);
+        g.push_frame(&[f64::NAN]);
+        assert!(
+            g.series().iter().flatten().all(Option::is_some),
+            "a NaN is a value, not a gap: {:?}",
+            g.series()
+        );
+    }
+
+    /// Named colours round-trip, and an empty list is the generated palette.
+    #[gtk::test]
+    fn set_series_colors_round_trips() {
+        let g = MultiSparkline::new(3);
+        assert!(
+            g.series_colors().is_empty(),
+            "the generated hues by default"
+        );
+        let named = [gdk::RGBA::new(0.2, 0.5, 0.9, 1.0), gdk::RGBA::BLACK];
+        g.set_series_colors(&named);
+        assert_eq!(g.series_colors(), named);
+        g.set_series_colors(&[]);
+        assert!(g.series_colors().is_empty());
     }
 
     #[gtk::test]

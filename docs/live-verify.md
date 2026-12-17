@@ -180,10 +180,12 @@ range above is a floor, not a ceiling.
      about the `energy-rate` `upower -i` reports (it is the newest rate
      reading). The line itself climbs to that over the next quarter of an
      hour, since each point is a 15-minute mean.
-  4. Suspend on battery for half an hour or more, then resume and open the
-     drawer. The discharge graph is at 0 W across the suspend, not the rate
-     from before it, and the charge graph draws a slope across it rather than
-     a flat line and a step.
+  4. Suspend on battery for an hour or more, then resume and open the drawer.
+     Both graphs break across the suspend (#1667): no line, not 0 W and not a
+     slope, from about a quarter of an hour after the suspend to the resume.
+     A suspend shorter than about half an hour fills no whole quarter hour and
+     shows no break. Suspended **on AC**, both lines stay unbroken: nothing
+     UPower records marks that one.
   5. With the drawer open, `systemctl restart upower`. The two rows stay up
      (showing the last read) and update within a few seconds of UPower being
      back, and the charge line does not dip to 0 % at the restart.
@@ -210,9 +212,17 @@ range above is a floor, not a ceiling.
      graph rows at all, and at most one
      `upower history: a read failed` warning in the journal.
   9. Two batteries (a ThinkPad's `BAT0` and `BAT1`): one coloured line per
-     battery in each graph, and the value column reads like `57% / 80%`.
-     There is no legend; the battery with the shorter history is held flat
-     back to the other's start.
+     battery in each graph, and the value column reads like `57% / 80%`, in
+     the legend's order. Under the graphs a legend reads `● BAT0  ● BAT1`,
+     each dot the colour of that battery's line, and each battery is that
+     colour in **both** graphs (#1667). With one battery there is no legend
+     and the line is the accent colour. If one battery has a shorter history
+     (a fresh swap), its line starts where its own history does, not flat
+     back to the other's start. If UPower lists no rate history for one of
+     them, the Discharge graph still draws the other in its own colour, not
+     the accent colour.
+     Not seen on glass when #1667 landed: the container it was built in has
+     no battery, let alone two.
 
 ## Plugin host & protocol
 

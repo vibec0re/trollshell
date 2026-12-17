@@ -1,11 +1,11 @@
 //! Drawer panel for battery + brightness — battery state, its last day of
 //! charge and discharge (#1662), power profile, brightness slider.
 
-use std::collections::VecDeque;
+use std::cell::RefCell;
 use std::time::Duration;
 
 use hytte::adw::{self, prelude::*};
-use hytte::gtk::{self};
+use hytte::gtk::{self, gdk};
 use hytte::prelude::*;
 use hytte::services::brightness::{self, Brightness};
 use hytte::services::fullscreen_inhibit;
@@ -44,6 +44,7 @@ pub fn panel_power() -> gtk::Widget {
         Graph::Discharge,
         upower::battery_history(),
     ));
+    battery_group.add(&legend_row_from(upower::battery_history()));
     battery_group.add(&build_power_profile_expander());
     battery.append(&battery_group);
     column.append(&battery);
@@ -273,21 +274,25 @@ impl Graph {
         }
     }
 
-    fn series(self, trace: &BatteryTrace) -> &[f64] {
+    fn series(self, trace: &BatteryTrace) -> &[Option<f64>] {
         match self {
             Self::Charge => &trace.charge,
             Self::Discharge => &trace.rate,
         }
     }
 
-    /// One line per battery that has this series; none hides the graph.
+    /// One line per battery that has this series, in the order of the
+    /// batteries' device paths, the legend's order (so `57% / 80%` reads in
+    /// the legend's order too); none hides the graph.
     fn lines(self, history: &BatteryHistory) -> Vec<Line<'_>> {
-        history
+        let mut lines: Vec<Line<'_>> = history
             .batteries
             .iter()
             .filter_map(|trace| {
                 let samples = self.series(trace);
-                let newest = *samples.last()?;
+                // The newest bucket with a value: `UPower` may not have read
+                // the battery since its last row (see `upower::BatteryTrace`).
+                let newest = samples.iter().rev().find_map(|s| *s)?;
                 let now = match self {
                     // The last bucket is the last quarter hour's mean, and the
                     // charge moves 1 % in about that long at the very least.
@@ -296,9 +301,15 @@ impl Graph {
                     // quarter of an hour after an unplug: use the newest row.
                     Self::Discharge => trace.rate_now.unwrap_or(newest),
                 };
-                Some(Line { samples, now })
+                Some(Line {
+                    path: &trace.path,
+                    samples,
+                    now,
+                })
             })
-            .collect()
+            .collect();
+        lines.sort_by_key(|line| line.path);
+        lines
     }
 
     fn domain_max(self) -> Option<f64> {
@@ -319,11 +330,74 @@ impl Graph {
 /// One battery's line in a graph.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Line<'a> {
-    /// The buckets drawn, oldest first.
-    samples: &'a [f64],
-    /// The value column's reading: the newest bucket for the charge, the
-    /// newest rate row (`BatteryTrace::rate_now`) for the discharge.
+    /// The battery's device path: what its colour is keyed by.
+    path: &'a str,
+    /// The buckets drawn, oldest first; `None` is a gap (#1667).
+    samples: &'a [Option<f64>],
+    /// The value column's reading: the newest bucket with a value for the
+    /// charge, the newest rate row (`BatteryTrace::rate_now`) for the
+    /// discharge.
     now: f64,
+}
+
+/// The colours several batteries' lines take, as `#rrggbb` bytes: GNOME's
+/// palette at its second shade (blue, orange, green, purple), legible on the
+/// drawer's dark surface. One battery draws in the accent colour instead.
+const BATTERY_PALETTE: [[u8; 3]; 4] = [
+    [0x62, 0xa0, 0xea],
+    [0xff, 0xa3, 0x48],
+    [0x57, 0xe3, 0x89],
+    [0xc0, 0x61, 0xcb],
+];
+
+/// The colour of the battery at `path` among `history`'s batteries (#1667):
+/// keyed by its device path, not by where `UPower` listed it or which graph
+/// it is drawn in. The batteries are ranked by path and take the palette in
+/// that order, so a battery keeps its colour across both graphs, across reads
+/// that list the batteries in another order, and in the legend.
+fn battery_color(history: &BatteryHistory, path: &str) -> [u8; 3] {
+    let rank = history
+        .batteries
+        .iter()
+        .filter(|battery| battery.path.as_str() < path)
+        .count();
+    BATTERY_PALETTE[rank % BATTERY_PALETTE.len()]
+}
+
+fn rgba([r, g, b]: [u8; 3]) -> gdk::RGBA {
+    gdk::RGBA::new(
+        f32::from(r) / 255.0,
+        f32::from(g) / 255.0,
+        f32::from(b) / 255.0,
+        1.0,
+    )
+}
+
+/// What the legend calls a battery: the kernel's name for it (`BAT0`), the
+/// last part of the device path, which `UPower` builds as `battery_` and the
+/// last component of the device's sysfs path (`up_device_compute_object_path`,
+/// `src/up-device.c:441-471` in upower 1.91.5). A path of another shape is
+/// named by its last component.
+fn battery_name(path: &str) -> &str {
+    let last = path.rsplit('/').next().unwrap_or(path);
+    last.strip_prefix("battery_")
+        .filter(|name| !name.is_empty())
+        .unwrap_or(last)
+}
+
+/// The legend's entries (#1667): each battery's name and colour, in path
+/// order, when there is more than one battery to tell apart; none for one
+/// battery, whose line is the accent colour and needs no key.
+fn legend(history: &BatteryHistory) -> Vec<(String, [u8; 3])> {
+    if history.batteries.len() < 2 {
+        return Vec::new();
+    }
+    let mut paths: Vec<&str> = history.batteries.iter().map(|b| b.path.as_str()).collect();
+    paths.sort_unstable();
+    paths
+        .into_iter()
+        .map(|path| (battery_name(path).to_owned(), battery_color(history, path)))
+        .collect()
 }
 
 /// The value column and the line under a graph: each battery's reading now
@@ -336,7 +410,7 @@ fn history_text(graph: Graph, lines: &[Line<'_>], span: Duration) -> (String, St
     let current: Vec<String> = lines.iter().map(|line| graph.format(line.now)).collect();
     let (min, max) = lines
         .iter()
-        .flat_map(|line| line.samples.iter().copied().chain([line.now]))
+        .flat_map(|line| line.samples.iter().flatten().copied().chain([line.now]))
         .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
             (lo.min(v), hi.max(v))
         });
@@ -365,8 +439,10 @@ fn reach(span: Duration) -> String {
 
 /// A history graph as a row of the Battery group: the Stats page's
 /// `[name | graph | value]` history row with a `min · max · reach` line under
-/// it. One battery draws in the shell's accent colour; several draw one
-/// coloured line each. Hidden while there is nothing to draw (no battery, no
+/// it. One battery draws in the shell's accent colour; several draw one line
+/// each, in the battery's own colour ([`battery_color`]) in both graphs, even
+/// where only one of them has this series. A gap in a series (#1667) is a
+/// break in its line. Hidden while there is nothing to draw (no battery, no
 /// `UPower`, or `GetHistory` refused this series).
 ///
 /// `history` is injected so a display test can drive it without registering
@@ -424,25 +500,92 @@ fn graph_row(
     bind(history, &row, move |row, history| {
         let lines = graph.lines(&history);
         row.set_visible(!lines.is_empty());
-        match lines.as_slice() {
-            [] => return,
-            [one] => {
-                let samples: VecDeque<f64> = one.samples.iter().copied().collect();
-                bound_spark.set_samples(&samples);
-            }
-            many => {
-                let series: Vec<&[f64]> = many.iter().map(|l| l.samples).collect();
-                bound_multi.set_series(&series);
+        // Several batteries draw the multi-line graph in both graphs, keyed
+        // colours and all, even when only one of them has this series: one
+        // battery's line is then the same colour here as in the other graph
+        // and the legend, never the accent colour in one and a hue in the
+        // other.
+        let several = history.batteries.len() > 1;
+        match (several, lines.as_slice()) {
+            (_, []) => return,
+            (false, [one]) => bound_spark.set_samples_with_gaps(one.samples),
+            (_, lines) => {
+                let series: Vec<&[Option<f64>]> = lines.iter().map(|l| l.samples).collect();
+                let colors: Vec<gdk::RGBA> = lines
+                    .iter()
+                    .map(|l| rgba(battery_color(&history, l.path)))
+                    .collect();
+                bound_multi.set_series_colors(&colors);
+                bound_multi.set_series_with_gaps(&series);
             }
         }
-        bound_spark.widget().set_visible(lines.len() == 1);
-        bound_multi.widget().set_visible(lines.len() > 1);
+        bound_spark.widget().set_visible(!several);
+        bound_multi.widget().set_visible(several);
         let (current, text) = history_text(graph, &lines, history.span);
         value.set_text(&current);
         detail.set_text(&text);
     });
 
     GraphRow { row, spark, multi }
+}
+
+/// The battery legend (#1667): one `● name` per battery in its line colour,
+/// under the two graphs, so it keys both. Shown only while there is more than
+/// one battery ([`legend`]); one battery draws in the accent colour and needs
+/// no key.
+///
+/// `history` is injected so a display test can drive it without registering
+/// the `upower` service.
+fn legend_row_from(
+    history: impl hytte::futures_signals::signal::Signal<Item = BatteryHistory> + 'static,
+) -> gtk::ListBoxRow {
+    let entries = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    entries.set_margin_start(crate::scale::scale(88));
+    entries.set_margin_top(4);
+    entries.set_margin_bottom(8);
+
+    // A non-interactive `ListBoxRow`, for `graph_row`'s reason: inside the
+    // group's boxed list, under the graphs it keys.
+    let row = gtk::ListBoxRow::new();
+    row.set_activatable(false);
+    row.set_selectable(false);
+    row.set_child(Some(&entries));
+    row.set_visible(false);
+
+    // The entries are rebuilt only when the batteries change, not on every
+    // minute's read.
+    let shown: RefCell<Vec<(String, [u8; 3])>> = RefCell::default();
+    bind(history, &row, move |row, history| {
+        let wanted = legend(&history);
+        row.set_visible(!wanted.is_empty());
+        if *shown.borrow() == wanted {
+            return;
+        }
+        while let Some(child) = entries.first_child() {
+            entries.remove(&child);
+        }
+        for (name, color) in &wanted {
+            entries.append(&legend_entry(name, *color));
+        }
+        *shown.borrow_mut() = wanted;
+    });
+    row
+}
+
+/// One legend entry: a dot in the battery's colour, then its name. The name
+/// is plain text (it comes from `UPower`'s device path, #753's rule); only the
+/// dot, whose markup is this function's own, is markup.
+fn legend_entry(name: &str, [r, g, b]: [u8; 3]) -> gtk::Box {
+    let entry = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    let swatch = gtk::Label::new(None);
+    swatch.set_markup(&format!(
+        "<span foreground=\"#{r:02x}{g:02x}{b:02x}\">\u{25cf}</span>"
+    ));
+    entry.append(&swatch);
+    let label = gtk::Label::new(Some(name));
+    label.add_css_class("ts-stat-value");
+    entry.append(&label);
+    entry
 }
 
 fn describe_battery(b: &Battery) -> String {
@@ -473,13 +616,20 @@ mod history_text_tests {
 
     use hytte::services::upower::{BatteryHistory, BatteryTrace};
 
-    use super::{Graph, Line, history_text, reach};
+    use super::{
+        BATTERY_PALETTE, Graph, Line, battery_color, battery_name, history_text, legend, reach,
+    };
 
-    fn trace(path: &str, charge: Vec<f64>, rate: Vec<f64>, rate_now: Option<f64>) -> BatteryTrace {
+    /// A gapless series, as the history carries it.
+    fn some(values: &[f64]) -> Vec<Option<f64>> {
+        values.iter().copied().map(Some).collect()
+    }
+
+    fn trace(path: &str, charge: &[f64], rate: &[f64], rate_now: Option<f64>) -> BatteryTrace {
         BatteryTrace {
             path: path.to_owned(),
-            charge,
-            rate,
+            charge: some(charge),
+            rate: some(rate),
             rate_now,
         }
     }
@@ -491,9 +641,9 @@ mod history_text_tests {
     fn each_graph_draws_its_own_series_per_battery() {
         let history = BatteryHistory {
             batteries: vec![
-                trace("/bat0", vec![50.0, 49.0], vec![8.0, 1.5], Some(8.0)),
-                trace("/bat1", vec![90.0, 90.0], vec![], None),
-                trace("/bat2", vec![], vec![0.0, 2.0], None),
+                trace("/bat0", &[50.0, 49.0], &[8.0, 1.5], Some(8.0)),
+                trace("/bat1", &[90.0, 90.0], &[], None),
+                trace("/bat2", &[], &[0.0, 2.0], None),
             ],
             span: Duration::from_mins(30),
         };
@@ -501,11 +651,13 @@ mod history_text_tests {
             Graph::Charge.lines(&history),
             vec![
                 Line {
-                    samples: &[50.0, 49.0],
+                    path: "/bat0",
+                    samples: &[Some(50.0), Some(49.0)],
                     now: 49.0
                 },
                 Line {
-                    samples: &[90.0, 90.0],
+                    path: "/bat1",
+                    samples: &[Some(90.0), Some(90.0)],
                     now: 90.0
                 },
             ]
@@ -514,17 +666,61 @@ mod history_text_tests {
             Graph::Discharge.lines(&history),
             vec![
                 Line {
-                    samples: &[8.0, 1.5],
+                    path: "/bat0",
+                    samples: &[Some(8.0), Some(1.5)],
                     now: 8.0
                 },
                 Line {
-                    samples: &[0.0, 2.0],
+                    path: "/bat2",
+                    samples: &[Some(0.0), Some(2.0)],
                     now: 2.0
                 },
             ],
             "a battery with no rate history draws no discharge line"
         );
         assert!(Graph::Charge.lines(&BatteryHistory::default()).is_empty());
+    }
+
+    /// A gap is no reading: the value column reads the newest bucket that has
+    /// one, the range skips the gaps, and a series of gaps alone is no line.
+    #[test]
+    fn the_text_skips_the_gaps() {
+        let history = BatteryHistory {
+            batteries: vec![BatteryTrace {
+                path: "/bat0".to_owned(),
+                charge: vec![Some(90.0), None, Some(60.0), None],
+                rate: vec![None, None, None, None],
+                rate_now: Some(0.0),
+            }],
+            span: Duration::from_hours(1),
+        };
+        let lines = Graph::Charge.lines(&history);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].now, 60.0, "the newest bucket with a value");
+        assert_eq!(
+            history_text(Graph::Charge, &lines, history.span),
+            (
+                "60%".to_owned(),
+                "min 60% \u{00b7} max 90% \u{00b7} last 1 h".to_owned()
+            )
+        );
+        assert!(Graph::Discharge.lines(&history).is_empty());
+    }
+
+    /// The lines, and so the value column, read in the batteries' path order,
+    /// the legend's, whatever order `UPower` listed them in.
+    #[test]
+    fn the_lines_read_in_path_order() {
+        let history = BatteryHistory {
+            batteries: vec![
+                trace("/bat1", &[80.0, 80.0], &[], None),
+                trace("/bat0", &[57.0, 57.0], &[], None),
+            ],
+            span: Duration::from_mins(30),
+        };
+        let (current, _) =
+            history_text(Graph::Charge, &Graph::Charge.lines(&history), history.span);
+        assert_eq!(current, "57% / 80%");
     }
 
     /// The reading now per line, then min, max and reach over every line and
@@ -536,7 +732,8 @@ mod history_text_tests {
     #[test]
     fn the_text_names_the_reading_now_and_the_range() {
         let one = Line {
-            samples: &[80.0, 61.4, 57.2],
+            path: "/bat0",
+            samples: &[Some(80.0), Some(61.4), Some(57.2)],
             now: 57.2,
         };
         assert_eq!(
@@ -547,11 +744,13 @@ mod history_text_tests {
             )
         );
         let first = Line {
-            samples: &[8.5, 4.0, 6.0],
+            path: "/bat0",
+            samples: &[Some(8.5), Some(4.0), Some(6.0)],
             now: 6.0,
         };
         let other = Line {
-            samples: &[0.0, 3.25, 11.0],
+            path: "/bat1",
+            samples: &[Some(0.0), Some(3.25), Some(11.0)],
             now: 11.0,
         };
         assert_eq!(
@@ -564,7 +763,7 @@ mod history_text_tests {
         // Three minutes after an unplug at 8 W: the last bucket is 8 × 180 /
         // 900 = 1.6 W, the draw now is 8 W, and the range covers it.
         let history = BatteryHistory {
-            batteries: vec![trace("/bat0", vec![], vec![0.0, 0.0, 1.6], Some(8.0))],
+            batteries: vec![trace("/bat0", &[], &[0.0, 0.0, 1.6], Some(8.0))],
             span: Duration::from_mins(45),
         };
         assert_eq!(
@@ -593,6 +792,84 @@ mod history_text_tests {
         assert_eq!(reach(Duration::from_hours(1)), "last 1 h");
         assert_eq!(reach(Duration::from_mins(30)), "last 30 min");
     }
+
+    const BAT0: &str = "/org/freedesktop/UPower/devices/battery_BAT0";
+    const BAT1: &str = "/org/freedesktop/UPower/devices/battery_BAT1";
+
+    /// **Colour keying (#1667).** A battery's colour is keyed by its device
+    /// path: the same whichever order `UPower` lists the batteries in, and
+    /// different for different batteries.
+    ///
+    /// **Falsified** by keying the colour by the battery's position in the
+    /// history (the flipped order swaps the colours).
+    #[test]
+    fn a_batterys_colour_is_keyed_by_its_path() {
+        let listed = |paths: [&str; 2]| BatteryHistory {
+            batteries: paths
+                .iter()
+                .map(|p| trace(p, &[50.0, 50.0], &[1.0, 1.0], None))
+                .collect(),
+            span: Duration::from_mins(30),
+        };
+        let (forward, flipped) = (listed([BAT0, BAT1]), listed([BAT1, BAT0]));
+        for path in [BAT0, BAT1] {
+            assert_eq!(
+                battery_color(&forward, path),
+                battery_color(&flipped, path),
+                "{path} changed colour when the order flipped"
+            );
+        }
+        assert_ne!(battery_color(&forward, BAT0), battery_color(&forward, BAT1));
+        assert_eq!(battery_color(&forward, BAT0), BATTERY_PALETTE[0]);
+        assert_eq!(battery_color(&forward, BAT1), BATTERY_PALETTE[1]);
+    }
+
+    /// The legend names each battery by the kernel's name in its device path,
+    /// in its colour, in path order; one battery has no legend.
+    ///
+    /// **Falsified** by a legend for one battery.
+    #[test]
+    fn the_legend_keys_several_batteries_and_not_one() {
+        let one = BatteryHistory {
+            batteries: vec![trace(BAT0, &[50.0, 50.0], &[], None)],
+            span: Duration::from_mins(30),
+        };
+        assert!(legend(&one).is_empty());
+        let two = BatteryHistory {
+            batteries: vec![
+                trace(BAT1, &[80.0, 80.0], &[], None),
+                trace(BAT0, &[], &[2.0, 2.0], None),
+            ],
+            span: Duration::from_mins(30),
+        };
+        assert_eq!(
+            legend(&two),
+            vec![
+                ("BAT0".to_owned(), battery_color(&two, BAT0)),
+                ("BAT1".to_owned(), battery_color(&two, BAT1)),
+            ]
+        );
+    }
+
+    /// The name is the device path's last part without `UPower`'s `battery_`
+    /// prefix; any other path is named by its last part.
+    #[test]
+    fn a_battery_is_named_by_its_kernel_name() {
+        assert_eq!(battery_name(BAT0), "BAT0");
+        assert_eq!(
+            battery_name("/org/freedesktop/UPower/devices/battery_CMB1"),
+            "CMB1"
+        );
+        assert_eq!(
+            battery_name("/org/freedesktop/UPower/devices/ups_hiddev0"),
+            "ups_hiddev0"
+        );
+        assert_eq!(
+            battery_name("/org/freedesktop/UPower/devices/battery_"),
+            "battery_"
+        );
+        assert_eq!(battery_name("bat0"), "bat0");
+    }
 }
 
 /// The battery-history rows as the drawer mounts them (#1662): hidden with
@@ -607,7 +884,7 @@ mod history_row_tests {
     use hytte::gtk::{self, prelude::*};
     use hytte::services::upower::{BatteryHistory, BatteryTrace};
 
-    use super::{Graph, graph_row, history_row_from};
+    use super::{Graph, battery_color, graph_row, history_row_from, legend_row_from, rgba};
 
     fn pump() {
         while gtk::glib::MainContext::default().iteration(false) {}
@@ -637,10 +914,152 @@ mod history_row_tests {
     fn battery(path: &str, charge: f64) -> BatteryTrace {
         BatteryTrace {
             path: path.to_owned(),
-            charge: vec![charge; 12],
-            rate: vec![0.0; 12],
+            charge: vec![Some(charge); 12],
+            rate: vec![Some(0.0); 12],
             rate_now: Some(0.0),
         }
+    }
+
+    const BAT0: &str = "/org/freedesktop/UPower/devices/battery_BAT0";
+    const BAT1: &str = "/org/freedesktop/UPower/devices/battery_BAT1";
+
+    /// Every label's text and markup under `widget`, depth first.
+    fn markups(widget: &gtk::Widget, out: &mut Vec<String>) {
+        if let Some(label) = widget.downcast_ref::<gtk::Label>() {
+            out.push(label.label().to_string());
+        }
+        let mut child = widget.first_child();
+        while let Some(c) = child {
+            markups(&c, out);
+            child = c.next_sibling();
+        }
+    }
+
+    /// **The legend (#1667).** With two batteries the legend is shown, naming
+    /// each in path order with a dot in its line colour; with one it is
+    /// hidden, and so it is with none.
+    ///
+    /// **Falsified** by showing the legend for one battery.
+    #[gtk::test]
+    fn the_legend_shows_for_two_batteries_and_not_one() {
+        adw::init().expect("libadwaita init");
+        let history = Mutable::new(BatteryHistory::default());
+        let row = legend_row_from(history.signal_cloned());
+        pump();
+        assert!(!row.is_visible(), "no battery: no legend");
+
+        history.set(BatteryHistory {
+            batteries: vec![battery(BAT0, 57.0)],
+            span: Duration::from_hours(3),
+        });
+        pump();
+        assert!(!row.is_visible(), "one battery: no legend");
+
+        // Listed BAT1 first: the legend still reads in path order.
+        let two = BatteryHistory {
+            batteries: vec![battery(BAT1, 80.0), battery(BAT0, 57.0)],
+            span: Duration::from_hours(3),
+        };
+        history.set(two.clone());
+        pump();
+        assert!(row.is_visible(), "two batteries: a legend");
+        let mut labels = Vec::new();
+        markups(row.upcast_ref(), &mut labels);
+        let hex = |path| {
+            let [r, g, b] = battery_color(&two, path);
+            format!("<span foreground=\"#{r:02x}{g:02x}{b:02x}\">\u{25cf}</span>")
+        };
+        assert_eq!(
+            labels,
+            [hex(BAT0), "BAT0".to_owned(), hex(BAT1), "BAT1".to_owned()]
+        );
+
+        history.set(BatteryHistory {
+            batteries: vec![battery(BAT1, 80.0)],
+            span: Duration::from_hours(3),
+        });
+        pump();
+        assert!(!row.is_visible(), "back to one battery: hidden again");
+    }
+
+    /// **One colour per battery, in both graphs (#1667).** `BAT0` has no rate
+    /// history: the Discharge graph has one line, `BAT1`'s, which is still the
+    /// multi-line graph in `BAT1`'s own colour, the colour `BAT1` has in the
+    /// Charge graph, rather than the accent colour.
+    ///
+    /// **Falsified** by choosing the single-line graph by the number of lines
+    /// rather than of batteries (the Discharge graph draws the accent line), or
+    /// by colouring the lines by their position in the graph (`BAT1` is line 0
+    /// in one graph and line 1 in the other).
+    #[gtk::test]
+    fn a_battery_keeps_its_colour_across_both_graphs() {
+        adw::init().expect("libadwaita init");
+        let history = BatteryHistory {
+            batteries: vec![
+                battery(BAT1, 80.0),
+                BatteryTrace {
+                    rate: Vec::new(),
+                    rate_now: None,
+                    ..battery(BAT0, 57.0)
+                },
+            ],
+            span: Duration::from_hours(3),
+        };
+        let charge = graph_row(Graph::Charge, Mutable::new(history.clone()).signal_cloned());
+        let discharge = graph_row(
+            Graph::Discharge,
+            Mutable::new(history.clone()).signal_cloned(),
+        );
+        pump();
+        assert!(discharge.multi.widget().is_visible());
+        assert!(!discharge.spark.widget().is_visible());
+        let (c0, c1) = (
+            rgba(battery_color(&history, BAT0)),
+            rgba(battery_color(&history, BAT1)),
+        );
+        assert_ne!(c0, c1);
+        assert_eq!(charge.multi.series_colors(), [c0, c1]);
+        assert_eq!(discharge.multi.series_colors(), [c1]);
+    }
+
+    /// **Gaps reach the widget (#1667).** A gap in a series is a gap in the
+    /// graph's ring, for one battery's line and for several, and a second
+    /// battery's leading gaps (its own start) are kept, not filled.
+    ///
+    /// **Falsified** by handing the widget `set_samples`/`set_series` with the
+    /// gaps filled in.
+    #[gtk::test]
+    fn the_gaps_reach_the_graphs() {
+        adw::init().expect("libadwaita init");
+        let gapped = vec![Some(90.0), None, None, Some(60.0)];
+        let one = BatteryHistory {
+            batteries: vec![BatteryTrace {
+                charge: gapped.clone(),
+                ..battery(BAT0, 0.0)
+            }],
+            span: Duration::from_hours(1),
+        };
+        let parts = graph_row(Graph::Charge, Mutable::new(one).signal_cloned());
+        pump();
+        assert_eq!(parts.spark.samples(), gapped);
+
+        let late = vec![None, None, Some(80.0), Some(80.0)];
+        let two = BatteryHistory {
+            batteries: vec![
+                BatteryTrace {
+                    charge: gapped.clone(),
+                    ..battery(BAT0, 0.0)
+                },
+                BatteryTrace {
+                    charge: late.clone(),
+                    ..battery(BAT1, 0.0)
+                },
+            ],
+            span: Duration::from_hours(1),
+        };
+        let parts = graph_row(Graph::Charge, Mutable::new(two).signal_cloned());
+        pump();
+        assert_eq!(parts.multi.series(), [gapped, late]);
     }
 
     /// Both graphs keep a whole day: [`upower::HISTORY_BUCKETS`] samples, not
@@ -672,8 +1091,8 @@ mod history_row_tests {
         let history = Mutable::new(BatteryHistory {
             batteries: vec![BatteryTrace {
                 path: "/bat0".to_owned(),
-                charge: vec![57.0; 12],
-                rate: vec![0.0, 0.0, 1.6],
+                charge: vec![Some(57.0); 12],
+                rate: vec![Some(0.0), Some(0.0), Some(1.6)],
                 rate_now: Some(8.0),
             }],
             span: Duration::from_mins(45),
@@ -747,7 +1166,7 @@ mod history_row_tests {
         let history = Mutable::new(BatteryHistory {
             batteries: vec![BatteryTrace {
                 path: "/bat0".to_owned(),
-                charge: vec![57.0; 12],
+                charge: vec![Some(57.0); 12],
                 rate: Vec::new(),
                 rate_now: None,
             }],

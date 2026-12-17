@@ -36,13 +36,13 @@
 //!   reading followed by nothing for [`MAX_HOLD`] means `UPower` was not
 //!   reading: the machine slept or was off. A reading covers at most that long,
 //!   or a laptop suspended overnight on battery would draw its last rate across
-//!   the whole night. A gap does **not** mean that for a battery that sits at
-//!   one value (full on AC, or held at a charge threshold): it writes no row at
-//!   all for as long as it stays there, while `UPower` keeps reading it. Inside
-//!   the window that costs nothing: the rate reads 0 W on a plateau and asleep
-//!   alike, and the charge draws a straight line across the gap, which is right
-//!   for a suspend and within one 1 % step of right for a plateau. At the
-//!   window's left edge it would lose the day, so the charge is read over the
+//!   the whole night (past the hold it is a gap, see "Gaps" below). A silence
+//!   does **not** mean that for a battery that sits at one value (full on AC,
+//!   or held at a charge threshold): it writes no row at all for as long as it
+//!   stays there, while `UPower` keeps reading it. Inside the window that
+//!   costs nothing: the rate reads 0 W on a plateau, and the charge draws a
+//!   straight line across it, within one 1 % step of right. At the window's
+//!   left edge it would lose the day, so the charge is read over the
 //!   whole log `UPower` keeps ([`CHARGE_TIMESPAN`]) and the newest charge
 //!   reading at or before the window's start seeds the start whatever its age
 //!   ([`resample`]). A charge row older than the log is still in `UPower`'s
@@ -74,12 +74,64 @@
 //!
 //! `EnergyRate` is unsigned and is the *charging* rate on AC. A graph labelled
 //! "discharge" counts a reading as discharge only when it was taken while the
-//! battery was discharging; every other known state is 0 W, and so is time
-//! nothing was recorded in. The charge graph draws a line across a gap
-//! instead, since a battery's charge moves from one reading to the next however
-//! long the machine was off. A bucket is a 15-minute mean, so for "now" the
-//! value column reads [`BatteryTrace::rate_now`], the newest rate row, instead
-//! of the last bucket.
+//! battery was discharging; every other known state is 0 W, and so is a
+//! plateau (time with no row that `UPower` was still reading through). Time it
+//! was not reading is a gap (below). A bucket is a 15-minute mean, so for
+//! "now" the value column reads [`BatteryTrace::rate_now`], the newest rate
+//! row, instead of the last bucket.
+//!
+//! # Gaps: where `UPower` was not reading (#1667)
+//!
+//! A series breaks only where `UPower`'s own record says it was not reading
+//! the battery, and the record says so in one place: the rate of a
+//! discharging battery.
+//!
+//! - **Nothing marks the start of a suspend.** On logind's
+//!   `PrepareForSleep(true)` `UPower` pauses its poll and writes nothing
+//!   (`up_backend_prepare_for_sleep`, `src/linux/up-backend.c:825-851`;
+//!   `up_daemon_pause_poll`, `src/up-daemon.c:1087`). On the way back it
+//!   re-reads every battery (`UP_REFRESH_RESUME`, `src/linux/up-backend.c:858-868`),
+//!   which writes a row only for a value that changed. No row is ever written
+//!   in the unknown state (`up_device_history_filter`, `src/up-device.c:187`),
+//!   so the only state-unknown rows are the daemon-start markers.
+//! - **A discharging battery's rate is re-read every 30 seconds and moves on
+//!   nearly every read**: it is the kernel's `power_now` in µW, or
+//!   `current_now` (`src/linux/up-device-supply-battery.c:507-518`). So while
+//!   `UPower` reads a discharging battery its rate log gains a row far more
+//!   often than every [`MAX_HOLD`]. A rate row recorded discharging and then
+//!   no row of either series for longer than that means `UPower` was not
+//!   reading: the machine slept, was off, or `UPower` was stopped. That
+//!   stretch, from [`MAX_HOLD`] after the row to the next row (or to the
+//!   window's end), is what [`unrecorded`] measures. A bucket wholly inside it
+//!   is a gap in both series, since `UPower` read neither; a bucket partly
+//!   inside it is the mean of the part `UPower` did read. A resume is marked
+//!   too, by a discharging rate row of exactly 0 W (`UPower` distrusts the
+//!   rate for 10 seconds after a resume or an AC change,
+//!   `UP_DAEMON_DISTRUST_RATE_TIMEOUT`, `src/up-constants.h:35`;
+//!   `src/up-device-battery.c:262-265` and `:355-358`), but that needs no
+//!   rule of its own: it is the row that ends the stretch.
+//! - **A plateau is never a gap.** The charge is written only on a
+//!   whole-percent change (`src/up-history.c:773`), so a long silence in the
+//!   charge is usually a battery that has not moved: the charge alone never
+//!   breaks a line. Nor does a silence after a rate row recorded in any other
+//!   state: on AC the rate is often constant (0 W when full), so its silences
+//!   are plateaus, and the discharge is 0 W there asleep or awake.
+//! - **Drawn as a line, because no row says otherwise:** a suspend on AC; a
+//!   suspend that began before the rate reply reaches ([`RATE_TIMESPAN`]),
+//!   since the discharging row that would start it is not in the reply, and
+//!   the charge's newest row cannot say the battery was still discharging (a
+//!   battery plugged in at a charge threshold changes state without a charge
+//!   row); a battery whose rate history `UPower` refused; and a suspend short
+//!   enough that its unrecorded part fills no whole bucket. The shell does not
+//!   watch logind's `PrepareForSleep` for these (`idle_notify` does, for the
+//!   relock): it sees only the sleeps that happen while the shell runs, so the
+//!   same record would draw differently after a shell restart, and the shell
+//!   would be keeping state the daemon already keeps.
+//!
+//! Each battery's lines also start where its own record does ([`assemble`]):
+//! on the shared time axis, a battery whose history is shorter than
+//! another's opens with gaps rather than being held back to the other's
+//! start.
 //!
 //! # A pass `UPower` did not finish
 //!
@@ -191,20 +243,24 @@ pub struct BatteryHistory {
     pub span: Duration,
 }
 
-/// One battery's two series. Both are empty or both have the same length as
-/// every other battery's non-empty series, so they share one time axis.
+/// One battery's two series. Each is empty or has the same length as every
+/// other battery's non-empty series, so they share one time axis: bucket `i`
+/// of every series is the same quarter hour. A `None` is a gap, a bucket with
+/// no value to draw (see the module docs): before this battery's own record
+/// starts, or while `UPower` was not reading it. A non-empty series has at
+/// least one value.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BatteryTrace {
     /// The device's object path, e.g.
-    /// `/org/freedesktop/UPower/devices/battery_BAT0`.
+    /// `/org/freedesktop/UPower/devices/battery_BAT0`: what identifies the
+    /// battery across reads, whatever order `EnumerateDevices` lists it in.
     pub path: String,
     /// Charge in percent, oldest first. Empty when `UPower` answered no charge
     /// history for this battery.
-    pub charge: Vec<f64>,
+    pub charge: Vec<Option<f64>>,
     /// Discharge rate in watts, oldest first, `0.0` wherever the battery was
-    /// not discharging or nothing was recorded. Empty when `UPower` refused
-    /// the rate history.
-    pub rate: Vec<f64>,
+    /// not discharging. Empty when `UPower` refused the rate history.
+    pub rate: Vec<Option<f64>>,
     /// The battery's discharge rate now, in watts: the newest rate row's value
     /// when it was recorded discharging, else `0.0`. `None` when `UPower` sent
     /// no rate row. A bucket of [`Self::rate`] is a 15-minute mean, which
@@ -288,6 +344,36 @@ impl Window {
         let back = u32::try_from(back).unwrap_or(u32::MAX);
         self.end.saturating_sub(back.saturating_mul(self.bucket))
     }
+
+    /// Whether the window would start before the epoch (a clock within a
+    /// day of 1970: a board with no RTC, before NTP). Such a window covers
+    /// nothing: its bucket arithmetic would underflow.
+    fn before_the_epoch(self) -> bool {
+        let span = u32::try_from(self.buckets)
+            .ok()
+            .and_then(|n| n.checked_mul(self.bucket));
+        span.is_none_or(|span| self.end < span)
+    }
+
+    /// How many seconds of `from..until` (unix seconds) fall in each bucket
+    /// they reach, as `(bucket index, seconds)`: nothing before the window's
+    /// start or past its end. The window must not start before the epoch.
+    fn overlaps(self, from: u32, until: u32) -> impl Iterator<Item = (usize, u32)> {
+        let start = self.bucket_start(0);
+        let (from, until) = (from.max(start), until.min(self.end));
+        let first = if until > from {
+            usize::try_from((from - start) / self.bucket).unwrap_or(usize::MAX)
+        } else {
+            self.buckets
+        };
+        (first..self.buckets).map_while(move |index| {
+            let lo = self.bucket_start(index);
+            (lo < until).then(|| {
+                let hi = lo.saturating_add(self.bucket);
+                (index, until.min(hi) - from.max(lo))
+            })
+        })
+    }
 }
 
 /// One bucket of one series: how many of its seconds a reading covered, and
@@ -318,10 +404,7 @@ impl Coverage {
 /// a board with no RTC, before NTP) covers nothing.
 pub(crate) fn resample(rows: &[HistoryRow], kind: Kind, window: Window) -> Vec<Coverage> {
     let mut out = vec![Coverage::default(); window.buckets];
-    let span = u32::try_from(window.buckets)
-        .ok()
-        .and_then(|n| n.checked_mul(window.bucket));
-    if span.is_none_or(|span| window.end < span) {
+    if window.before_the_epoch() {
         return out;
     }
     let mut rows = rows.to_vec();
@@ -345,38 +428,81 @@ pub(crate) fn resample(rows: &[HistoryRow], kind: Kind, window: Window) -> Vec<C
             let first_bucket = start.saturating_add(window.bucket);
             until = until.max(next.min(first_bucket).min(window.end));
         }
-        let from = time.max(start);
-        if until <= from {
-            continue;
-        }
-        let first = usize::try_from((from - start) / window.bucket).unwrap_or(usize::MAX);
-        for (index, bucket) in out.iter_mut().enumerate().skip(first) {
-            let lo = window.bucket_start(index);
-            if lo >= until {
-                break;
-            }
-            let hi = lo.saturating_add(window.bucket);
-            let seconds = f64::from(until.min(hi) - from.max(lo));
-            bucket.seconds += seconds;
-            bucket.integral += seconds * reading;
+        for (index, seconds) in window.overlaps(time, until) {
+            let seconds = f64::from(seconds);
+            out[index].seconds += seconds;
+            out[index].integral += seconds * reading;
         }
     }
     out
 }
 
-/// The drawn series for `coverage`.
+/// How many seconds of each bucket of `window` `UPower` was not reading this
+/// battery, from its `rate` and `charge` rows in any order (see the module
+/// docs' "Gaps"): from [`MAX_HOLD`] after a rate row recorded while
+/// discharging to the next row of either series, wherever that is more than
+/// [`MAX_HOLD`] later, or to the window's end when no row follows.
 ///
-/// The charge is each covered bucket's mean, with a straight line across a gap
-/// and the nearest reading past either end; with no bucket covered there is no
-/// charge to draw, and it is empty. The rate is each bucket's mean over the
-/// whole bucket, uncovered seconds counting as no discharge, so a rate history
+/// Only a rate row recorded **discharging** opens such a stretch: that rate is
+/// re-read every 30 seconds and moves on nearly every read, where a silence
+/// after any other row, and any silence in the charge, can be a plateau. Any
+/// row, a marker included, closes it: `UPower` was running to write it.
+///
+/// A window that would start before the epoch covers nothing.
+pub(crate) fn unrecorded(rate: &[HistoryRow], charge: &[HistoryRow], window: Window) -> Vec<f64> {
+    let mut out = vec![0.0; window.buckets];
+    if window.before_the_epoch() {
+        return out;
+    }
+    let mut times: Vec<u32> = rate.iter().chain(charge).map(|row| row.0).collect();
+    times.sort_unstable();
+    for &(time, value, state) in rate {
+        if state != STATE_DISCHARGING || !value.is_finite() {
+            continue;
+        }
+        let next = times
+            .get(times.partition_point(|&t| t <= time))
+            .copied()
+            .unwrap_or(u32::MAX);
+        let from = time.saturating_add(MAX_HOLD);
+        if next <= from {
+            continue;
+        }
+        for (index, seconds) in window.overlaps(from, next) {
+            out[index] += f64::from(seconds);
+        }
+    }
+    out
+}
+
+/// The drawn series for `coverage`, of which `unrecorded` seconds per bucket
+/// `UPower` was not reading ([`unrecorded`]). A bucket it read none of is a
+/// gap (`None`) in either series.
+///
+/// The charge is each covered bucket's mean, with a straight line across a
+/// stretch with no row (a plateau) and the last reading held after the last
+/// row; it starts at its first reading rather than holding that back to the
+/// window's start. With no bucket covered there is no charge to draw, and it
+/// is empty. The rate is each bucket's mean over the part of it `UPower` read,
+/// uncovered seconds there counting as no discharge, so a rate history
 /// `UPower` answered with nothing in the window (a battery docked all day)
 /// draws 0 W.
-pub(crate) fn finish(kind: Kind, coverage: &[Coverage], bucket: u32) -> Vec<f64> {
+pub(crate) fn finish(
+    kind: Kind,
+    coverage: &[Coverage],
+    unrecorded: &[f64],
+    bucket: u32,
+) -> Vec<Option<f64>> {
+    let full = f64::from(bucket);
+    let unread = |i: usize| unrecorded.get(i).copied().unwrap_or(0.0);
     match kind {
         Kind::Rate => coverage
             .iter()
-            .map(|c| c.integral / f64::from(bucket))
+            .enumerate()
+            .map(|(i, c)| {
+                let read = full - unread(i);
+                (read > 0.0).then(|| c.integral / read)
+            })
             .collect(),
         Kind::Charge if !coverage.iter().any(|c| c.covered()) => Vec::new(),
         Kind::Charge => fill_gaps(
@@ -384,14 +510,18 @@ pub(crate) fn finish(kind: Kind, coverage: &[Coverage], bucket: u32) -> Vec<f64>
                 .iter()
                 .map(|c| c.covered().then(|| c.integral / c.seconds))
                 .collect::<Vec<_>>(),
-        ),
+        )
+        .into_iter()
+        .enumerate()
+        .map(|(i, mean)| mean.filter(|_| unread(i) < full))
+        .collect(),
     }
 }
 
-/// `means` with every `None` filled: between two values on the straight line
-/// joining them, before the first and after the last with that value. At least
-/// one entry must be `Some`.
-fn fill_gaps(means: &[Option<f64>]) -> Vec<f64> {
+/// `means` with every `None` after the first value filled: between two values
+/// on the straight line joining them, after the last with that value. Before
+/// the first value it stays `None`: a line starts where its readings start.
+fn fill_gaps(means: &[Option<f64>]) -> Vec<Option<f64>> {
     let known: Vec<(usize, f64)> = means
         .iter()
         .enumerate()
@@ -404,18 +534,27 @@ fn fill_gaps(means: &[Option<f64>]) -> Vec<f64> {
             after += 1;
         }
         let value = match (after.checked_sub(1).map(|b| known[b]), known.get(after)) {
-            (_, Some(&(at, v))) if at == i => v,
+            (_, Some(&(at, v))) if at == i => Some(v),
             (Some((lo, a)), Some(&(hi, b))) => {
                 let t = crate::cast::usize_to_f64(i - lo) / crate::cast::usize_to_f64(hi - lo);
-                (b - a).mul_add(t, a)
+                Some((b - a).mul_add(t, a))
             }
-            (Some((_, a)), None) => a,
-            (None, Some(&(_, b))) => b,
-            (None, None) => 0.0,
+            (Some((_, a)), None) => Some(a),
+            (None, _) => None,
         };
         out.push(value);
     }
     out
+}
+
+/// `series`, or nothing when it has no value at all: a series of gaps alone
+/// is no line, and [`BatteryTrace`]'s non-empty series always have one.
+fn drawn(series: Vec<Option<f64>>) -> Vec<Option<f64>> {
+    if series.iter().any(Option::is_some) {
+        series
+    } else {
+        Vec::new()
+    }
 }
 
 /// What one pass read for one battery: each series' rows, or `None` where
@@ -464,8 +603,11 @@ fn newest_reading(rows: &[HistoryRow], kind: Kind) -> Option<f64> {
 }
 
 /// Put every battery's series on `window`, trimmed so they all start at the
-/// first bucket any of them covers. Nothing to draw (no battery covers two
-/// buckets) is the empty history.
+/// first bucket any of them covers, with each battery's own record starting
+/// where it does: before the first bucket any of a battery's series covers,
+/// both its series are gaps, so a battery with a shorter history is not held
+/// back to another's start (#1667). A battery with nothing covered is left
+/// out. Nothing to draw (no battery covers two buckets) is the empty history.
 pub(crate) fn assemble(fetched: &[Fetched], window: Window) -> BatteryHistory {
     /// One battery's two series laid over the whole window.
     struct Laid<'a> {
@@ -473,6 +615,16 @@ pub(crate) fn assemble(fetched: &[Fetched], window: Window) -> BatteryHistory {
         charge: Option<Vec<Coverage>>,
         rate: Option<Vec<Coverage>>,
         rate_now: Option<f64>,
+        /// Seconds per bucket `UPower` was not reading it ([`unrecorded`]).
+        unrecorded: Vec<f64>,
+    }
+
+    /// The first bucket a battery's series cover: where its record starts.
+    fn first_covered(laid: &Laid<'_>) -> Option<usize> {
+        [&laid.charge, &laid.rate]
+            .into_iter()
+            .filter_map(|series| series.as_ref()?.iter().position(|c| c.covered()))
+            .min()
     }
 
     let lay = |rows: &Option<Vec<HistoryRow>>, kind| {
@@ -494,26 +646,38 @@ pub(crate) fn assemble(fetched: &[Fetched], window: Window) -> BatteryHistory {
                 .rate
                 .as_deref()
                 .and_then(|rows| newest_reading(rows, Kind::Rate)),
+            unrecorded: unrecorded(
+                f.rate.as_deref().unwrap_or_default(),
+                f.charge.as_deref().unwrap_or_default(),
+                window,
+            ),
         })
         .collect();
-    let first = laid
-        .iter()
-        .flat_map(|l| [&l.charge, &l.rate])
-        .filter_map(|series| series.as_ref()?.iter().position(|c| c.covered()))
-        .min();
+    let first = laid.iter().filter_map(first_covered).min();
     let Some(first) = first.filter(|&first| window.buckets.saturating_sub(first) >= 2) else {
         return BatteryHistory::default();
     };
-    let draw = |series: Option<Vec<Coverage>>, kind| {
-        series.map_or_else(Vec::new, |c| finish(kind, &c[first..], window.bucket))
-    };
     let batteries = laid
-        .into_iter()
-        .map(|l| BatteryTrace {
-            path: l.path.to_owned(),
-            charge: draw(l.charge, Kind::Charge),
-            rate: draw(l.rate, Kind::Rate),
-            rate_now: l.rate_now,
+        .iter()
+        .filter_map(|l| {
+            // Before its own record starts, a battery has no value to draw.
+            let own = first_covered(l)?;
+            let unread = &l.unrecorded[first..];
+            let draw = |series: &Option<Vec<Coverage>>, kind| {
+                let mut drawn_series = series.as_ref().map_or_else(Vec::new, |c| {
+                    finish(kind, &c[first..], unread, window.bucket)
+                });
+                for value in drawn_series.iter_mut().take(own - first) {
+                    *value = None;
+                }
+                drawn(drawn_series)
+            };
+            Some(BatteryTrace {
+                path: l.path.to_owned(),
+                charge: draw(&l.charge, Kind::Charge),
+                rate: draw(&l.rate, Kind::Rate),
+                rate_now: l.rate_now,
+            })
         })
         .filter(|trace| !trace.charge.is_empty() || !trace.rate.is_empty())
         .collect();
@@ -779,7 +943,7 @@ mod tests {
     use super::{
         BatteryHistory, BatteryTrace, CHARGE_TIMESPAN, Coverage, Fetched, HISTORY_POLL,
         HISTORY_RETRY, HistoryRow, Kind, MAX_HOLD, RATE_TIMESPAN, Window, assemble, cadence,
-        fill_gaps, finish, is_history_battery, resample, upower_did_not_answer,
+        fill_gaps, finish, is_history_battery, resample, unrecorded, upower_did_not_answer,
     };
     use hytte_bus::BusError;
     use std::collections::HashMap;
@@ -965,36 +1129,56 @@ mod tests {
 
     // ── Drawing a series ─────────────────────────────────────────────────────
 
-    /// The charge draws a straight line across a gap and holds past either end,
-    /// and with nothing covered there is no charge to draw; the rate counts
-    /// uncovered time as no discharge, so an answered rate history with nothing
-    /// in the window draws 0 W.
+    /// The charge draws a straight line across a stretch with no row and holds
+    /// its last reading after the last row, but starts at its first reading;
+    /// with nothing covered there is no charge to draw. The rate counts
+    /// uncovered time `UPower` read as no discharge, so an answered rate
+    /// history with nothing in the window draws 0 W.
+    ///
+    /// **Falsified** by holding the first reading back to the start (the
+    /// leading bucket reads 80).
     #[test]
     fn gaps_fill_by_kind() {
         assert_eq!(
             fill_gaps(&[None, Some(80.0), None, None, Some(50.0), None]),
-            vec![80.0, 80.0, 70.0, 60.0, 50.0, 50.0]
+            vec![
+                None,
+                Some(80.0),
+                Some(70.0),
+                Some(60.0),
+                Some(50.0),
+                Some(50.0)
+            ]
         );
         let half = Coverage {
             seconds: 50.0,
             integral: 50.0 * 8.0,
         };
         let none = Coverage::default();
-        assert_eq!(finish(Kind::Rate, &[half, none], 100), vec![4.0, 0.0]);
-        assert_eq!(finish(Kind::Rate, &[none, none], 100), vec![0.0, 0.0]);
-        assert_eq!(finish(Kind::Charge, &[none, none], 100), Vec::<f64>::new());
+        let read = [0.0, 0.0];
+        assert_eq!(
+            finish(Kind::Rate, &[half, none], &read, 100),
+            vec![Some(4.0), Some(0.0)]
+        );
+        assert_eq!(
+            finish(Kind::Rate, &[none, none], &read, 100),
+            vec![Some(0.0), Some(0.0)]
+        );
+        assert_eq!(finish(Kind::Charge, &[none, none], &read, 100), Vec::new());
     }
 
     /// The suspend this module's hold exists for: discharging at 8 W, asleep,
-    /// awake again at 6 W. The rate reads 0 W while asleep (past the hold), and
-    /// the charge draws the drop as a line, not a step held overnight.
+    /// awake again at 6 W. Past the hold `UPower` was not reading, so both
+    /// series are gaps across the night; the bucket the machine fell asleep in
+    /// is the mean of the part `UPower` read.
     ///
     /// Production's own geometry: buckets of 900 s, a hold of 900 s.
     ///
-    /// **Falsified** by an unbounded hold (no `MAX_HOLD`): the rate then reads
-    /// 8 W across the night.
+    /// **Falsified** by an unbounded hold (no `MAX_HOLD`: the rate reads 8 W
+    /// across the night), or by the splitter's input, [`unrecorded`], never
+    /// finding the night (it is drawn as 0 W and a straight line).
     #[test]
-    fn a_suspend_draws_no_discharge_and_a_falling_charge() {
+    fn a_suspend_on_battery_is_a_gap_in_both_series() {
         let night = Window {
             end: 4_500,
             bucket: 900,
@@ -1002,26 +1186,164 @@ mod tests {
         };
         // Bucket starts: 0, 900, 1 800, 2 700, 3 600. The last reading before
         // the suspend is at 450, so its hold ends at 1 350, half way through
-        // bucket 1; the wake is at 3 600.
+        // bucket 1, and `UPower` read nothing from there to the wake at 3 600.
         let rate: Vec<HistoryRow> = vec![(450, 8.0, DISCHARGING), (3_600, 6.0, DISCHARGING)];
         let charge: Vec<HistoryRow> = vec![(450, 90.0, DISCHARGING), (3_600, 60.0, DISCHARGING)];
+        let unread = unrecorded(&rate, &charge, night);
+        assert_eq!(unread, vec![0.0, 450.0, 900.0, 900.0, 0.0]);
         assert_eq!(
             finish(
                 Kind::Rate,
                 &resample(&rate, Kind::Rate, night),
+                &unread,
                 night.bucket
             ),
-            vec![4.0, 4.0, 0.0, 0.0, 6.0],
-            "half of each of the first two buckets at 8 W, then nothing until the wake"
+            vec![Some(4.0), Some(8.0), None, None, Some(6.0)],
+            "half of bucket 0 at 8 W and half at nothing yet; bucket 1 read only its \
+             first half, at 8 W; then nothing until the wake"
         );
         assert_eq!(
             finish(
                 Kind::Charge,
                 &resample(&charge, Kind::Charge, night),
+                &unread,
                 night.bucket
             ),
-            vec![90.0, 90.0, 80.0, 70.0, 60.0]
+            vec![Some(90.0), Some(90.0), None, None, Some(60.0)]
         );
+    }
+
+    // ── The gap rule: where `UPower` was not reading ─────────────────────────
+
+    /// Six buckets of 900 s from 0 to 5 400: production's bucket and hold.
+    fn day() -> Window {
+        Window {
+            end: 5_400,
+            bucket: 900,
+            buckets: 6,
+        }
+    }
+
+    /// A discharging rate row followed by more than [`MAX_HOLD`] of silence
+    /// opens a stretch `UPower` was not reading, from the hold's end to the
+    /// next row; with no row after it, to the window's end.
+    #[test]
+    fn a_silence_after_a_discharging_rate_row_was_not_read() {
+        // Awake again from 3 600, rows every ten minutes; the last one's hold
+        // runs past the window's end.
+        let rate: Vec<HistoryRow> = vec![
+            (0, 8.0, DISCHARGING),
+            (3_600, 7.0, DISCHARGING),
+            (4_200, 7.5, DISCHARGING),
+            (4_800, 7.2, DISCHARGING),
+        ];
+        assert_eq!(
+            unrecorded(&rate, &[], day()),
+            vec![0.0, 900.0, 900.0, 900.0, 0.0, 0.0],
+            "900 .. 3 600"
+        );
+        let trailing: Vec<HistoryRow> = vec![(1_800, 8.0, DISCHARGING)];
+        assert_eq!(
+            unrecorded(&trailing, &[], day()),
+            vec![0.0, 0.0, 0.0, 900.0, 900.0, 900.0],
+            "2 700 .. the end"
+        );
+    }
+
+    /// Rows every 30 s, a discharging battery being read, leave nothing
+    /// unread, and a silence no longer than the hold is no gap.
+    #[test]
+    fn rows_within_the_hold_are_read() {
+        let steady: Vec<HistoryRow> = (0..180).map(|i| (i * 30, 8.0, DISCHARGING)).collect();
+        assert_eq!(unrecorded(&steady, &[], day()), vec![0.0; 6]);
+        let just_held: Vec<HistoryRow> = vec![(0, 8.0, DISCHARGING), (MAX_HOLD, 7.0, DISCHARGING)];
+        assert_eq!(unrecorded(&just_held, &[], day())[..2], [0.0, 0.0]);
+    }
+
+    /// A silence after a rate row in any other state is a plateau, whatever
+    /// its length: on AC the rate is often constant (0 W when full), and the
+    /// discharge is 0 W there asleep or awake. A marker is a row and opens
+    /// nothing.
+    ///
+    /// **Falsified** by opening a stretch after any rate row (a docked laptop's
+    /// discharge graph then vanishes).
+    #[test]
+    fn a_silence_after_any_other_rate_row_is_a_plateau() {
+        for state in [CHARGING, FULL, 3, 5, 6, UNKNOWN] {
+            let rate: Vec<HistoryRow> = vec![(0, 0.0, state)];
+            assert_eq!(unrecorded(&rate, &[], day()), vec![0.0; 6], "state {state}");
+        }
+    }
+
+    /// Any row of either series closes the stretch: `UPower` was running to
+    /// write it. A charge row inside the hold means it was still reading, and
+    /// a daemon-start marker ends the stretch at the restart.
+    #[test]
+    fn any_row_closes_the_stretch() {
+        let rate: Vec<HistoryRow> = vec![(0, 8.0, DISCHARGING), (5_000, 7.0, DISCHARGING)];
+        let charge_inside: Vec<HistoryRow> = vec![(600, 79.0, DISCHARGING)];
+        assert_eq!(
+            unrecorded(&rate, &charge_inside, day()),
+            vec![0.0; 6],
+            "a charge row 10 min on: read"
+        );
+        let charge_later: Vec<HistoryRow> = vec![(2_700, 79.0, DISCHARGING)];
+        assert_eq!(
+            unrecorded(&rate, &charge_later, day()),
+            vec![0.0, 900.0, 900.0, 0.0, 0.0, 0.0],
+            "900 .. the charge row at 2 700"
+        );
+        let marker: Vec<HistoryRow> = vec![(0, 8.0, DISCHARGING), (1_800, 0.0, UNKNOWN)];
+        assert_eq!(
+            unrecorded(&marker, &[], day()),
+            vec![0.0, 900.0, 0.0, 0.0, 0.0, 0.0],
+            "900 .. the restart at 1 800"
+        );
+    }
+
+    /// **The plateau rule.** A battery that sits at one value writes no charge
+    /// row for hours while `UPower` keeps reading it: its line is never broken,
+    /// whether it is docked full (no rate rows either) or discharging slowly
+    /// (rate rows all along).
+    ///
+    /// **Falsified** by breaking the charge at a silence of its own longer than
+    /// the hold, or by not filling a stretch with no row (the plateau's buckets
+    /// are gaps).
+    #[test]
+    fn a_charge_plateau_is_never_broken() {
+        let now = 1_000_000;
+        let w = Window::ending(now);
+        let docked = assemble(
+            &[fetched(
+                "/bat0",
+                Some(vec![(now - 30 * 3_600, 100.0, FULL)]),
+                Some(vec![]),
+            )],
+            w,
+        );
+        assert_eq!(docked.batteries[0].charge, vec![Some(100.0); 96]);
+        assert_eq!(docked.batteries[0].rate, vec![Some(0.0); 96]);
+
+        // Discharging slowly: 80 % for twelve hours, then 79 %, with the rate
+        // read every five minutes throughout.
+        let rate: Vec<HistoryRow> = (0..=288)
+            .map(|i| (now - 86_400 + i * 300, 2.0, DISCHARGING))
+            .collect();
+        let slow = assemble(
+            &[fetched(
+                "/bat0",
+                Some(vec![
+                    (now - 90_000, 80.0, DISCHARGING),
+                    (now - 43_200, 79.0, DISCHARGING),
+                ]),
+                Some(rate),
+            )],
+            w,
+        );
+        let charge = &slow.batteries[0].charge;
+        assert_eq!(charge.len(), 96);
+        assert!(charge.iter().all(Option::is_some), "{charge:?}");
+        assert!(slow.batteries[0].rate.iter().all(Option::is_some));
     }
 
     // ── Assembling the batteries ─────────────────────────────────────────────
@@ -1075,8 +1397,8 @@ mod tests {
                 super::HISTORY_WINDOW,
                 "caption must read 24 h"
             );
-            assert_eq!(history.batteries[0].charge, vec![83.0; 96]);
-            assert_eq!(history.batteries[0].rate, vec![0.0; 96]);
+            assert_eq!(history.batteries[0].charge, vec![Some(83.0); 96]);
+            assert_eq!(history.batteries[0].rate, vec![Some(0.0); 96]);
         }
         // A refused charge reply is not a reply with no row.
         let refused = assemble(&[fetched_live("/bat0", None, None, 83.0)], w);
@@ -1103,7 +1425,7 @@ mod tests {
             w,
         );
         assert_eq!(seeded.span, super::HISTORY_WINDOW);
-        assert_eq!(seeded.batteries[0].charge, vec![100.0; 96]);
+        assert_eq!(seeded.batteries[0].charge, vec![Some(100.0); 96]);
 
         let fresh = assemble(
             &[fetched_live(
@@ -1115,13 +1437,21 @@ mod tests {
             w,
         );
         assert_eq!(fresh.span, Duration::from_hours(1), "a short history");
-        assert_eq!(fresh.batteries[0].charge, vec![60.0; 4]);
+        assert_eq!(fresh.batteries[0].charge, vec![Some(60.0); 4]);
     }
 
     /// Every series starts at the first bucket any battery covers, so two
     /// batteries share one time axis, and the span says how far back that is.
+    /// **Each battery's lines start where its own record does** (#1667): the
+    /// battery whose first row is later opens with gaps in both series, rather
+    /// than having its first reading held back to the other's start, which
+    /// would draw a flat stretch nothing recorded.
+    ///
+    /// **Falsified** by holding the charge's first reading back (`/bat1`'s
+    /// charge reads 90 from the start), or by dropping the own-start mask
+    /// (`/bat1`'s rate reads 0 W from the start).
     #[test]
-    fn batteries_share_one_axis_trimmed_to_the_oldest_reading() {
+    fn batteries_share_one_axis_each_from_its_own_start() {
         let bat0 = fetched(
             "/bat0",
             Some(vec![(1_200, 50.0, DISCHARGING)]),
@@ -1139,18 +1469,63 @@ mod tests {
             vec![
                 BatteryTrace {
                     path: "/bat0".to_owned(),
-                    charge: vec![50.0; 4],
-                    rate: vec![4.0; 4],
+                    charge: vec![Some(50.0); 4],
+                    rate: vec![Some(4.0); 4],
                     rate_now: Some(4.0),
                 },
                 BatteryTrace {
                     path: "/bat1".to_owned(),
-                    charge: vec![90.0; 4],
-                    rate: vec![0.0; 4],
+                    charge: vec![None, None, Some(90.0), Some(90.0)],
+                    rate: vec![None, None, Some(0.0), Some(0.0)],
                     rate_now: Some(0.0),
                 },
             ]
         );
+    }
+
+    /// A battery that answered but whose record covers nothing (an empty rate
+    /// reply, its charge refused) has no start of its own, so it draws no
+    /// line: not a 0 W line borrowed from another battery's axis.
+    #[test]
+    fn a_battery_with_no_record_draws_nothing_beside_another() {
+        let bat0 = fetched("/bat0", Some(vec![(1_000, 50.0, DISCHARGING)]), None);
+        let empty = fetched("/bat1", None, Some(vec![]));
+        let history = assemble(&[bat0, empty], window());
+        let paths: Vec<&str> = history.batteries.iter().map(|b| b.path.as_str()).collect();
+        assert_eq!(paths, ["/bat0"]);
+    }
+
+    /// Two batteries asleep together: each one's gap is its own, read from its
+    /// own rows. `/bat0`'s rate went silent while discharging, `/bat1` was on a
+    /// plateau of its own (full), so only `/bat0` breaks.
+    #[test]
+    fn each_battery_breaks_where_its_own_record_does() {
+        let night = Window {
+            end: 4_500,
+            bucket: 900,
+            buckets: 5,
+        };
+        let bat0 = fetched(
+            "/bat0",
+            Some(vec![(0, 90.0, DISCHARGING), (3_600, 60.0, DISCHARGING)]),
+            Some(vec![(0, 8.0, DISCHARGING), (3_600, 6.0, DISCHARGING)]),
+        );
+        let bat1 = fetched(
+            "/bat1",
+            Some(vec![(0, 100.0, FULL)]),
+            Some(vec![(0, 0.0, FULL)]),
+        );
+        let history = assemble(&[bat0, bat1], night);
+        assert_eq!(
+            history.batteries[0].charge,
+            vec![Some(90.0), None, None, None, Some(60.0)]
+        );
+        assert_eq!(
+            history.batteries[0].rate,
+            vec![Some(8.0), None, None, None, Some(6.0)]
+        );
+        assert!(history.batteries[1].charge.iter().all(Option::is_some));
+        assert!(history.batteries[1].rate.iter().all(Option::is_some));
     }
 
     /// A series `GetHistory` refused is empty and the other still draws; a
@@ -1161,7 +1536,7 @@ mod tests {
         let one = fetched("/bat0", Some(vec![(1_000, 50.0, DISCHARGING)]), None);
         let history = assemble(&[one, fetched("/bat1", None, None)], window());
         assert_eq!(history.batteries.len(), 1);
-        assert_eq!(history.batteries[0].charge, vec![50.0; 6]);
+        assert_eq!(history.batteries[0].charge, vec![Some(50.0); 6]);
         assert!(history.batteries[0].rate.is_empty());
         assert_eq!(history.span, Duration::from_mins(10));
 
@@ -1281,7 +1656,7 @@ mod tests {
             "UPower knows the whole day; the graph says {:?}",
             history.span
         );
-        assert_eq!(history.batteries[0].charge.first(), Some(&100.0));
+        assert_eq!(history.batteries[0].charge.first(), Some(&Some(100.0)));
     }
 
     /// The same battery, still plugged in: one row, 30 h old. The graph must
@@ -1300,8 +1675,8 @@ mod tests {
             w,
         );
         assert!(!history.batteries.is_empty(), "the graphs are hidden");
-        assert_eq!(history.batteries[0].charge, vec![100.0; 96]);
-        assert_eq!(history.batteries[0].rate, vec![0.0; 96]);
+        assert_eq!(history.batteries[0].charge, vec![Some(100.0); 96]);
+        assert_eq!(history.batteries[0].rate, vec![Some(0.0); 96]);
         assert_eq!(history.batteries[0].rate_now, Some(0.0));
     }
 
@@ -1356,7 +1731,7 @@ mod tests {
         let only_rate = fetched("/bat0", None, Some(vec![(1_000, 8.0, DISCHARGING)]));
         let history = assemble(&[only_rate], window());
         assert_eq!(history.batteries.len(), 1, "{history:?}");
-        assert_eq!(history.batteries[0].rate, vec![8.0; 6]);
+        assert_eq!(history.batteries[0].rate, vec![Some(8.0); 6]);
         assert!(history.batteries[0].charge.is_empty());
     }
 
@@ -1378,7 +1753,7 @@ mod tests {
         let bat0 = &history.batteries[0];
         assert_eq!(bat0.rate_now, Some(8.0));
         assert!(
-            bat0.rate.last().is_some_and(|&r| r < 2.0),
+            bat0.rate.last().is_some_and(|r| r.is_some_and(|r| r < 2.0)),
             "{:?}",
             bat0.rate.last()
         );

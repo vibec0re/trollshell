@@ -237,8 +237,11 @@
 //! watch's rule was in place, that was already running when an inconclusive
 //! probe kept networkd, or that started inside a hole in the subscription is
 //! read too. One that starts on a bus that refuses the rule is not seen
-//! until it next starts or networkd stops: with no rule, no owner change
-//! reaches the watch, and its timer asks only for networkd's owner.
+//! until networkd stops: with no rule, no owner change reaches the watch,
+//! its later starts included, and its timer asks only for networkd's owner.
+//! A `NetworkManager` that has the list and gives its name up before the
+//! takeover watch's rule is in place, or inside a hole in it, is not seen
+//! either (below).
 //!
 //! # A `NetworkManager` that stops while it has the list (issue #1688)
 //!
@@ -259,9 +262,11 @@
 //! the grace period puts the rule back to "a link networkd manages" for
 //! every reading after that. Nothing is started: networkd's read is the
 //! same `no_auto_start()` read as every other. `NetworkManager` losing its
-//! name inside a hole in the subscription, or on a bus that refuses the
-//! rule, is not seen: its last links stay, marked unanswered, until
-//! networkd next changes hands and manages a link.
+//! name before the watch's rule is in place, inside a hole in the
+//! subscription, or on a bus that refuses the rule, is not seen: the watch
+//! starts out taking `NetworkManager` to hold its name, and its last links
+//! stay, marked unanswered, until networkd next changes hands and manages a
+//! link.
 
 use anyhow::{Context, Result};
 use futures_signals::signal::{Mutable, Signal};

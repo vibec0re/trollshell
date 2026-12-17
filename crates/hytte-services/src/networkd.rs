@@ -2392,13 +2392,19 @@ impl Fallback {
     /// `NetworkManager` that is not running leaves it the source until
     /// `NetworkManager` next takes its name, and one that failed to answer is
     /// read again after [`NETWORKD_RECHECK`], networkd first, so the switch
-    /// still follows a reading in which networkd manages nothing.
+    /// still follows a reading in which networkd manages nothing. That
+    /// re-read of networkd counts as the last of its fast re-reads
+    /// ([`NETWORKD_RECHECK_FAST_TRIES`]): networkd has been read as managing
+    /// nothing already, so an undecided reading then reads `NetworkManager`
+    /// at once. Until the #1718 re-review the count went back to 0, and a
+    /// `NetworkManager` that failed beside an undecided networkd was read
+    /// again only after three more undecided re-reads, 40 s on.
     fn after_failed_read(self, e: &hytte_bus::BusError, now: tokio::time::Instant) -> Self {
         match (self, e.is_no_owner()) {
             (Self::ReadNmForIdle, true) => Self::Running,
             (Self::ReadNmForIdle, false) => Self::RecheckNetworkd {
                 until: now + NETWORKD_RECHECK,
-                undecided: 0,
+                undecided: NETWORKD_RECHECK_FAST_TRIES,
             },
             (_, true) => Self::NmAbsent,
             (_, false) => Self::NmFailed {
@@ -6321,6 +6327,53 @@ mod tests {
         );
     }
 
+    /// A `NetworkManager` that fails to answer beside a networkd that stays
+    /// undecided is read again 10 s later too, networkd first: networkd is
+    /// read at 30, 40, 50 and 60 s, `NetworkManager` at 60 s (it fails),
+    /// networkd again at 70 s, still undecided, and `NetworkManager` at 70 s,
+    /// which answers. Until the #1718 re-review the re-read after the failure
+    /// started networkd's undecided count over, so `NetworkManager` was read
+    /// again only at 100 s, after three more re-reads (the re-review's
+    /// scratch test S2, made permanent).
+    ///
+    /// **Falsification:** start the count over after the failure
+    /// (`undecided: 0` in `Fallback::after_failed_read`) and the watch
+    /// reads networkd at 80, 90 and 100 s and ends at 100 s.
+    #[tokio::test(start_paused = true)]
+    async fn a_networkmanager_that_fails_beside_an_undecided_networkd_is_read_again_10_s_later() {
+        let (ended, log) = drive_fallback_with_networkd(
+            vec![sign(30, NM_STARTS)],
+            Vec::new(),
+            std::iter::repeat_with(|| Ok(undecided())).take(12).collect(),
+            vec![(Duration::ZERO, Err(timed_out())), nm_links()],
+            NETWORKD_STOP_GRACE * 30,
+        )
+        .await;
+        assert_eq!(
+            ended,
+            Some((
+                Handover::ManagesNothing,
+                vec!["nm0".to_owned()],
+                Duration::from_secs(70)
+            )),
+            "{log:?}"
+        );
+        assert_eq!(
+            log.iter()
+                .filter(|l| l.starts_with("read"))
+                .collect::<Vec<_>>(),
+            [
+                "read networkd @30s",
+                "read networkd @40s",
+                "read networkd @50s",
+                "read networkd @60s",
+                "read nm @60s",
+                "read networkd @70s",
+                "read nm @70s",
+            ]
+        );
+    }
+
     /// The two reads of `NetworkManager` say a `NetworkManager` that fails
     /// to answer once each, on latches of their own (#1718 review): one that
     /// failed beside an idle networkd (30 s) and fails again after that
@@ -6526,7 +6579,8 @@ mod tests {
     /// a sign and any other failure reads it again on a timer; beside a
     /// networkd that runs and manages nothing (`ReadNmForIdle`, #1688), not
     /// running leaves networkd the source and any other failure reads both
-    /// again on a timer, networkd first.
+    /// again on a timer, networkd first, as the last of its fast re-reads
+    /// (#1718 re-review).
     ///
     /// **Falsification:** each arm of `Fallback::after_failed_read` changed
     /// fails its row here.
@@ -6538,7 +6592,7 @@ mod tests {
         };
         let idle_failed = Fallback::RecheckNetworkd {
             until: now + NETWORKD_RECHECK,
-            undecided: 0,
+            undecided: NETWORKD_RECHECK_FAST_TRIES,
         };
         for (from, error, to) in [
             (

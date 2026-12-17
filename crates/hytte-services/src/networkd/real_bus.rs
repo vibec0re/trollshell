@@ -41,7 +41,7 @@
 //! manages that comes and goes leaves the list on `NetworkManager` a minute
 //! at a time (N21). Since #1726, a `listen` that `listen_forever` restarts
 //! sends its verdicts on the channel the stop watch reads, and only when
-//! they change (N22).
+//! they leave `Manages::Yes` or come back to it (N22).
 //!
 //! Each test re-execs this test binary with `DBUS_SYSTEM_BUS_ADDRESS` set to
 //! a fresh broker, for the reason and in the shape `bluetooth::devices`'
@@ -1565,8 +1565,9 @@ const NM_GET_DEVICES: &str = "org.freedesktop.NetworkManager GetDevices";
 /// `NetworkManager` once its rule is in place, before it first waits
 /// (#1718 re-review, LOW 2), at a hole (#1725 review) and, on a bus without
 /// its rule, at each idle re-read (#1724). The stop watch asks it once per
-/// verdict from `listen`'s poll that networkd manages none of its links,
-/// before it reads anything for it (#1726).
+/// departure of `listen`'s verdict from `Manages::Yes` (networkd no longer
+/// manages a link, undecided or not), before it reads anything for it
+/// (#1726).
 const NM_HAS_OWNER: &str = "org.freedesktop.DBus NameHasOwner org.freedesktop.NetworkManager";
 
 /// Whether a recorded link list is `NetworkManager`'s (`nm0`) and whether it

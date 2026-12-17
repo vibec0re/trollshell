@@ -3143,6 +3143,14 @@ thread_local! {
 /// whole table, all [`MAX_TRACKED_DROP_AUDITS`] entries of it on every drop
 /// of the #1529 cycling-ids flood.
 ///
+/// The longest single hold is a sweep that retires the whole table at once:
+/// all [`MAX_TRACKED_DROP_AUDITS`] entries due by the same `now`, which a
+/// quiet spell after a flood that filled the table produces. That takes
+/// about 200 µs (the #1714 review measured 190–210 µs in release, against
+/// 73–88 µs for the old walk over the same table). It is bounded by the cap,
+/// and rare: an entry is retired once per time it is tracked, so the sweeps
+/// that retire it are paid for by the drops that filled the table.
+///
 /// A poisoned lock is used as is: the state is counters, and
 /// [`flush_drop_audit`] runs from a drop guard, where a second panic would
 /// abort the process.
@@ -4909,20 +4917,26 @@ mod tests {
     }
 
     /// **Retiring follows the refill order, and a spend moves it.** Three
-    /// entries that spent one, three and two tokens refill 10, 20 and 30
-    /// seconds on, and each is retired at its own instant and not a
-    /// nanosecond before. A fourth token spent by `b` at 25 s moves its
-    /// refill from 30 s to 40 s. And an entry whose bucket had already
-    /// refilled refills one token's time after its next spend.
+    /// entries that spent one, three and two tokens refill 10, 30 and 20
+    /// seconds on. Each is retired at its own instant and not a nanosecond
+    /// before. A fourth token spent by `b` at 25 s moves its refill from 30 s
+    /// to 40 s. And an entry whose bucket had already refilled refills one
+    /// token's time after its next spend.
     ///
     /// **Falsified** by removing a different entry than the one `by_refill`
     /// named (`per_id.pop_first()` in `DropBudgets::retire_refilled`), by
-    /// never retiring, and by not refiling an entry when it spends a token
-    /// (its filed instant stays where it was).
+    /// never retiring, by not refiling an entry when it spends a token (its
+    /// filed instant stays where it was), and by filing it a token late
+    /// (`TokenBucket::full_at` off by one token).
     #[test]
     fn retiring_follows_the_refill_order_and_a_spend_moves_it() {
         let t0 = Instant::now();
         let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let just_before = |ms: u64| {
+            at(ms)
+                .checked_sub(Duration::from_nanos(1))
+                .expect("a nanosecond after t0 at least")
+        };
         let mut budgets = DropBudgets::new_at(t0);
         budgets.admit("a", t0);
         for _ in 0..3 {
@@ -4933,21 +4947,21 @@ mod tests {
         }
         assert_filed(&budgets, "three entries");
 
-        assert!(budgets.retire_refilled(at(9_999)).is_empty());
+        assert!(budgets.retire_refilled(just_before(10_000)).is_empty());
         assert_eq!(tracked(&budgets), ["a", "b", "c"], "nothing refilled yet");
         assert!(budgets.retire_refilled(at(10_000)).is_empty());
-        assert_eq!(tracked(&budgets), ["b", "c"], "a refills first");
+        assert_eq!(tracked(&budgets), ["b", "c"], "a refills first, at 10 s");
+        assert!(budgets.retire_refilled(just_before(20_000)).is_empty());
+        assert_eq!(tracked(&budgets), ["b", "c"], "c has not refilled yet");
+        assert!(budgets.retire_refilled(at(20_000)).is_empty());
+        assert_eq!(tracked(&budgets), ["b"], "c refills at 20 s");
 
         budgets.admit("b", at(25_000));
         assert_filed(&budgets, "b spent a fourth token");
-        assert!(budgets.retire_refilled(at(29_999)).is_empty());
-        assert_eq!(tracked(&budgets), ["b"], "c refilled at 20 s");
-        assert!(budgets.retire_refilled(at(39_999)).is_empty());
-        assert_eq!(
-            tracked(&budgets),
-            ["b"],
-            "b's spend moved its refill to 40 s"
-        );
+        assert!(budgets.retire_refilled(at(30_000)).is_empty());
+        assert_eq!(tracked(&budgets), ["b"], "b's spend moved it past 30 s");
+        assert!(budgets.retire_refilled(just_before(40_000)).is_empty());
+        assert_eq!(tracked(&budgets), ["b"], "b's refill is now at 40 s");
         assert!(budgets.retire_refilled(at(40_000)).is_empty());
         assert!(budgets.per_id.is_empty() && budgets.by_refill.is_empty());
 
@@ -4956,8 +4970,10 @@ mod tests {
         budgets.admit("a", at(100_000));
         budgets.admit("a", at(500_000));
         assert_filed(&budgets, "a spent again after its refill");
-        assert!(budgets.retire_refilled(at(509_999)).is_empty());
+        assert!(budgets.retire_refilled(just_before(510_000)).is_empty());
         assert_eq!(tracked(&budgets), ["a"]);
+        assert!(budgets.retire_refilled(at(510_000)).is_empty());
+        assert!(budgets.per_id.is_empty() && budgets.by_refill.is_empty());
     }
 
     /// **Several counts retire in id order.** Entries that owe a count and
@@ -5043,7 +5059,7 @@ mod tests {
     /// room), by removing a different entry than the one `by_refill` named,
     /// by not refiling an entry when it spends a token (every entry stays
     /// due, and every sweep asks about all of them), and by walking the whole
-    /// index again (`range(..)` in `DropBudgets::retire_refilled`).
+    /// index again (`extract_if(.., …)` in `DropBudgets::retire_refilled`).
     #[test]
     fn a_cycling_ids_flood_keeps_the_drop_table_at_the_cap() {
         const STEP: Duration = Duration::from_micros(50);

@@ -183,9 +183,16 @@ range above is a floor, not a ceiling.
   4. Suspend on battery for an hour or more, then resume and open the drawer.
      Both graphs break across the suspend (#1667): no line, not 0 W and not a
      slope, from about a quarter of an hour after the suspend to the resume.
+     The row that marks the resume is a rate row of 0 W in state 2
+     (discharging) at the resume's time: within two minutes of the resume
+     `upower -i …/battery_BAT0` lists it as `0.000 discharging` under
+     `History (rate):`, and later step 10's `GetHistory` call does (without
+     the `jq` filter, and with a timespan reaching back to the resume).
      A suspend shorter than about half an hour fills no whole quarter hour and
      shows no break. Suspended **on AC**, both lines stay unbroken: nothing
-     UPower records marks that one.
+     UPower records marks that one. Neither does a suspend within about a
+     quarter minute of unplugging (UPower still reads 0 W then, so the resume
+     writes no row): that one draws as a line too.
   5. With the drawer open, `systemctl restart upower`. The two rows stay up
      (showing the last read) and update within a few seconds of UPower being
      back, and the charge line does not dip to 0 % at the restart.
@@ -223,6 +230,27 @@ range above is a floor, not a ceiling.
      the accent colour.
      Not seen on glass when #1667 landed: the container it was built in has
      no battery, let alone two.
+  10. **An idle hour on battery is not a gap (#1720 review).** Unplug, leave
+      the laptop idle for an hour with the screen on (no suspend), and keep
+      the Power drawer open. Pass: neither graph breaks anywhere in that
+      hour, and UPower's `History (rate)` rows across it are at most 15 min
+      apart. `upower -i` prints only the last two minutes of history
+      (`up_device_to_text_history` asks for 120 s), so read the hour with the
+      call the shell makes; this prints the longest gap between two rows, in
+      seconds:
+
+      ```sh
+      busctl --json=short call org.freedesktop.UPower \
+        /org/freedesktop/UPower/devices/battery_BAT0 \
+        org.freedesktop.UPower.Device GetHistory suu rate 4000 1000 |
+        jq '[.data[0][][0]] | sort | [range(1; length) as $i | .[$i] - .[$i-1]] | max'
+      ```
+
+      Rows further apart than 900 are the steady-rate plateau the gap rule
+      allows for (UPower writes a rate row only when the value changes): the
+      graph must still not break there, and the spacing is worth reporting on
+      #1667, since it is the first measurement of how often a real battery's
+      rate holds still.
 
 ## Plugin host & protocol
 

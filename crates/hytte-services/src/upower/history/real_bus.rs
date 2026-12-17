@@ -268,18 +268,39 @@ fn now() -> u32 {
     u32::try_from(secs).expect("before 2106")
 }
 
-/// A row every five minutes over the last `hours`, newest first as upower
-/// sends them, each reading `value` in `state`; `marker_at`, if given, puts a
-/// daemon-start marker (state unknown, value 0) at that many seconds ago.
-fn rows(hours: u32, value: f64, state: u32, marker_at: Option<u32>) -> Vec<HistoryRow> {
+/// The rows upower writes for a value that sat at `value` in `state` over the
+/// last `hours`: one, when it got there, since upower writes a row only when
+/// the value changes (`src/up-history.c:773`, `:804`). `marker_at`, if given,
+/// puts a daemon-start marker (state unknown, value 0) that many seconds ago,
+/// and after it the row the restarted upower writes for the same value: its
+/// last value starts at 0, so its first read writes one (`up_history_init`,
+/// `src/up-history.c:948`). Newest first, as upower sends them.
+fn steady(hours: u32, value: f64, state: u32, marker_at: Option<u32>) -> Vec<HistoryRow> {
     let now = now();
-    let mut out: Vec<HistoryRow> = (0..hours * 12)
-        .map(|i| (now - i * 300, value, state))
+    let mut out: Vec<HistoryRow> = vec![(now - hours * 3_600, value, state)];
+    if let Some(ago) = marker_at {
+        out.push((now - ago, 0.0, UNKNOWN));
+        out.push((now - ago + 1, value, state));
+    }
+    out.sort_by_key(|row| std::cmp::Reverse(row.0));
+    out
+}
+
+/// The rows upower writes for a discharge rate that moves every five
+/// minutes over the last `hours`, alternating 8.5 W (the newest) and 8.0 W:
+/// one row per change, newest first; `marker_at` as for [`steady`].
+fn moving_rate(hours: u32, marker_at: Option<u32>) -> Vec<HistoryRow> {
+    let now = now();
+    let mut out: Vec<HistoryRow> = (0..=hours * 12)
+        .map(|i| {
+            let watts = if i % 2 == 0 { 8.5 } else { 8.0 };
+            (now - i * 300, watts, DISCHARGING)
+        })
         .collect();
     if let Some(ago) = marker_at {
         out.push((now - ago, 0.0, UNKNOWN));
-        out.sort_by_key(|row| std::cmp::Reverse(row.0));
     }
+    out.sort_by_key(|row| std::cmp::Reverse(row.0));
     out
 }
 
@@ -326,7 +347,7 @@ async fn fake_upower(
         },
     };
     let marker_at = laptop.marker.then_some(1_000);
-    let history = || Some(rows(3, 57.0, DISCHARGING, None));
+    let history = || Some(steady(3, 57.0, DISCHARGING, None));
     Builder::address(bus.address.as_str())
         .name(UPOWER_NAME)
         .serve_at(MANAGER_PATH, manager)
@@ -348,8 +369,8 @@ async fn fake_upower(
                 KIND_BATTERY,
                 true,
                 true,
-                Some(rows(3, laptop.charge, DISCHARGING, marker_at)),
-                Some(rows(3, 8.5, DISCHARGING, None)),
+                Some(steady(3, laptop.charge, DISCHARGING, marker_at)),
+                Some(moving_rate(3, marker_at)),
             ),
         )
         .serve_at(AC, device(AC, KIND_LINE_POWER, true, false, None, None))
@@ -364,7 +385,7 @@ async fn fake_upower(
                 KIND_BATTERY,
                 true,
                 true,
-                Some(rows(1, 90.0, FULL, None)),
+                Some(steady(1, 90.0, FULL, None)),
                 None,
             ),
         )
@@ -424,9 +445,9 @@ async fn wait_for_a_failed_pass(log: &Cadences, from: usize) {
 
 /// [`fake_upower`]'s laptop as the poll should publish it: both batteries, in
 /// enumeration order; the charge in percent and the rate in watts exactly as
-/// the rows carry them (57.0 and 8.5, literals, not this crate's constants);
-/// BAT1's refused rate empty while its charge draws; one time axis; the draw
-/// now from the newest rate row.
+/// the rows carry them (57.0, and 8.5 and 8.0, literals, not this crate's
+/// constants); BAT1's refused rate empty while its charge draws; one time
+/// axis; the draw now from the newest rate row.
 fn assert_is_the_scripted_laptop(history: &BatteryHistory) {
     let paths: Vec<&str> = history.batteries.iter().map(|b| b.path.as_str()).collect();
     assert_eq!(paths, [BAT0, BAT1]);
@@ -436,15 +457,24 @@ fn assert_is_the_scripted_laptop(history: &BatteryHistory) {
         (12..=13).contains(&len),
         "three hours of quarter hours: {len}"
     );
+    // One charge row three hours ago: a plateau, never a gap.
     assert_eq!(bat0.charge, vec![Some(57.0); len]);
     assert_eq!(bat0.rate.len(), len);
-    assert_eq!(bat0.rate.last(), Some(&Some(8.5)));
     assert_eq!(bat0.rate_now, Some(8.5));
     assert!(
         bat0.rate
             .iter()
             .all(|r| r.is_some_and(|r| r > 0.0 && r <= 8.5)),
-        "read every five minutes while discharging, so no gap: {:?}",
+        "a row every five minutes while discharging, so no gap: {:?}",
+        bat0.rate
+    );
+    // Past the first quarter hour, which the rows reach only part of, every
+    // bucket is a mean of 8.5 W and 8.0 W readings.
+    assert!(
+        bat0.rate[1..]
+            .iter()
+            .all(|r| r.is_some_and(|r| (8.0..=8.5).contains(&r))),
+        "{:?}",
         bat0.rate
     );
     // BAT1's hour starts where its own rows do (#1667), on BAT0's axis: an

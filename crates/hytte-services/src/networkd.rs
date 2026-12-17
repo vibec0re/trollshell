@@ -1117,7 +1117,15 @@ async fn run(
                     listen_forever(&links_out, &primary_out, &source_out).await;
                 })
                 .await;
-                fall_back(handover, links, &links_out, &primary_out, &source_out);
+                fall_back(
+                    handover,
+                    links,
+                    &LinkHandles {
+                        links: &links_out,
+                        primary: &primary_out,
+                        source: &source_out,
+                    },
+                );
                 LinkBackend::NetworkManager
             }
             LinkBackend::NetworkManager => {
@@ -2473,13 +2481,10 @@ async fn networkd_has_owner() -> Result<bool, hytte_bus::BusError> {
 /// one, for the length of those writes: the label cannot name networkd once
 /// `NetworkManager`'s list is in, nor `NetworkManager` while networkd's still
 /// is, and nothing is awaited between them.
-fn fall_back(
-    handover: Handover,
-    links: Vec<Link>,
-    links_out: &Mutable<Vec<Link>>,
-    primary_out: &Mutable<Option<Link>>,
-    source_out: &Mutable<LinkSource>,
-) {
+///
+/// The writes go through `out` ([`LinkSink`]), so a test records their order
+/// one write at a time (#1718 review, LOW-4).
+fn fall_back(handover: Handover, links: Vec<Link>, out: &impl LinkSink) {
     match handover {
         Handover::Stopped => tracing::info!(
             links = links.len(),
@@ -2492,8 +2497,47 @@ fn fall_back(
              sourcing the link list from NetworkManager until systemd-networkd manages a link"
         ),
     }
-    source_out.set_neq(LinkSource::Unknown);
-    crate::networkd_nm::publish(links, links_out, primary_out, source_out);
+    out.source(LinkSource::Unknown);
+    crate::networkd_nm::publish_to(links, out);
+}
+
+/// Where a reading is published, one handle at a time: the service's three
+/// handles ([`LinkHandles`]), or a test's recorder (#1718 review, LOW-4).
+///
+/// A switch's writes are synchronous, with nothing awaited between them, so
+/// a recorder on another task sees the state between two of them only if it
+/// happens to run in those microseconds: the order they land in cannot be
+/// pinned from outside. [`fall_back`], [`publish_to`] and
+/// [`crate::networkd_nm::publish_to`] write through this, so a test records
+/// every state the order passes through.
+pub(crate) trait LinkSink {
+    /// The link list.
+    fn links(&self, links: Vec<Link>);
+    /// The primary link, picked from the list.
+    fn primary(&self, primary: Option<Link>);
+    /// The source the list came from.
+    fn source(&self, source: LinkSource);
+}
+
+/// The service's three handles, as a [`LinkSink`].
+pub(crate) struct LinkHandles<'a> {
+    pub(crate) links: &'a Mutable<Vec<Link>>,
+    pub(crate) primary: &'a Mutable<Option<Link>>,
+    pub(crate) source: &'a Mutable<LinkSource>,
+}
+
+impl LinkSink for LinkHandles<'_> {
+    fn links(&self, links: Vec<Link>) {
+        self.links.set(links);
+    }
+
+    fn primary(&self, primary: Option<Link>) {
+        self.primary.set(primary);
+    }
+
+    fn source(&self, source: LinkSource) {
+        self.source.set_neq(source);
+    }
 }
 
 async fn listen(
@@ -2576,6 +2620,18 @@ fn publish(
     primary_out: &Mutable<Option<Link>>,
     source_out: &Mutable<LinkSource>,
 ) {
+    publish_to(
+        links,
+        &LinkHandles {
+            links: links_out,
+            primary: primary_out,
+            source: source_out,
+        },
+    );
+}
+
+/// [`publish`], through a [`LinkSink`] (#1718 review, LOW-4).
+fn publish_to(links: Vec<NetworkdLink>, out: &impl LinkSink) {
     let links: Vec<Link> = links.into_iter().map(|l| l.link).collect();
     let primary = links
         .iter()
@@ -2583,9 +2639,9 @@ fn publish(
         .filter(|l| l.operational.priority() > 0)
         .cloned();
 
-    links_out.set(links);
-    primary_out.set(primary);
-    source_out.set_neq(LinkSource::Networkd);
+    out.links(links);
+    out.primary(primary);
+    out.source(LinkSource::Networkd);
 }
 
 /// Read the link list from systemd-networkd's `ListLinks` + per-link
@@ -6148,6 +6204,103 @@ mod tests {
                 "{case}"
             );
         }
+    }
+
+    /// A [`LinkSink`] that records the link names and the source every write
+    /// leaves the three handles at (#1718 review, LOW-4).
+    struct Recorder {
+        links: std::cell::RefCell<Vec<String>>,
+        source: std::cell::Cell<LinkSource>,
+        seen: std::cell::RefCell<Vec<(Vec<String>, LinkSource)>>,
+    }
+
+    impl Recorder {
+        /// A recorder whose handles hold `links` from `source`.
+        fn at(links: &[&str], source: LinkSource) -> Self {
+            Self {
+                links: std::cell::RefCell::new(links.iter().map(|&l| l.to_owned()).collect()),
+                source: std::cell::Cell::new(source),
+                seen: std::cell::RefCell::new(Vec::new()),
+            }
+        }
+
+        fn record(&self) {
+            self.seen
+                .borrow_mut()
+                .push((self.links.borrow().clone(), self.source.get()));
+        }
+    }
+
+    impl LinkSink for Recorder {
+        fn links(&self, links: Vec<Link>) {
+            *self.links.borrow_mut() = links.into_iter().map(|l| l.name).collect();
+            self.record();
+        }
+
+        fn primary(&self, _: Option<Link>) {
+            self.record();
+        }
+
+        fn source(&self, source: LinkSource) {
+            self.source.set(source);
+            self.record();
+        }
+    }
+
+    /// The switch to `NetworkManager` ([`fall_back`]), write by write: the
+    /// label is retracted to `Unknown` first, then `NetworkManager`'s list,
+    /// its primary link and its label are written. So no state the writes
+    /// pass through has networkd's list under `NetworkManager`'s name or
+    /// `NetworkManager`'s under networkd's (#1718 review, LOW-4).
+    ///
+    /// **Falsification:** write `NetworkManager`'s label before its links
+    /// (`LinkSource::NetworkManager` in place of the retraction, or the label
+    /// first in `networkd_nm::publish_to`) and the first state is networkd's
+    /// list labelled `NetworkManager`; drop the retraction and the second is
+    /// `NetworkManager`'s list labelled `Networkd`. The review measured both
+    /// mutations leaving `real_bus` green: its recorder runs on another task
+    /// and sees a state between two synchronous writes only by luck.
+    #[test]
+    fn the_switch_to_networkmanager_never_mislabels_a_list() {
+        for handover in [Handover::Stopped, Handover::ManagesNothing] {
+            let out = Recorder::at(&["eth0"], LinkSource::Networkd);
+            fall_back(handover, vec![link("nm0")], &out);
+            let nm0 = || vec!["nm0".to_owned()];
+            assert_eq!(
+                out.seen.into_inner(),
+                [
+                    (vec!["eth0".to_owned()], LinkSource::Unknown),
+                    (nm0(), LinkSource::Unknown),
+                    (nm0(), LinkSource::Unknown),
+                    (nm0(), LinkSource::NetworkManager),
+                ],
+                "{handover:?}"
+            );
+        }
+    }
+
+    /// networkd's publication ([`publish_to`]), write by write: the list,
+    /// the primary link, then the label, the order every refresh has written
+    /// them in. So the switch to networkd ([`take_over`]) shows networkd's
+    /// list under the old label for the length of those writes, as `n8` in
+    /// `real_bus` says, and the switch the other way retracts the label
+    /// first ([`fall_back`]).
+    ///
+    /// **Falsification:** write the label first and the first state is
+    /// `(["eth0"], Networkd)`.
+    #[test]
+    fn networkds_publication_writes_its_label_last() {
+        let out = Recorder::at(&["nm0"], LinkSource::NetworkManager);
+        publish_to(vec![managed("eth0")], &out);
+        let eth0 = || vec!["eth0".to_owned()];
+        assert_eq!(
+            out.seen.into_inner(),
+            [
+                (eth0(), LinkSource::NetworkManager),
+                (eth0(), LinkSource::NetworkManager),
+                (eth0(), LinkSource::Networkd),
+            ]
+        );
     }
 
     /// Which `NameOwnerChanged` bodies are signs, and of what: networkd or

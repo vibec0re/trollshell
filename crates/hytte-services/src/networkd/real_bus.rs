@@ -2142,9 +2142,13 @@ fn assert_never_empty_mixed_or_mislabelled(published: &[(Vec<String>, LinkSource
 /// **Falsification:** ignore `NetworkManager` taking its name while
 /// networkd runs (`(Running, NmOwned) → Running`, the rule before this) and
 /// the list stays networkd's; take the list back on any answer from the
-/// takeover watch and it returns to networkd at once; publish
-/// `LinkSource::NetworkManager` before `NetworkManager`'s list and
-/// networkd's links are recorded labelled `NetworkManager`.
+/// takeover watch and it returns to networkd at once. Publishing
+/// `LinkSource::NetworkManager` before `NetworkManager`'s list leaves this
+/// test green (#1718 review, LOW-4): the recorder runs on another task and
+/// sees a state between the switch's synchronous writes only by luck, and
+/// catches it only with the writes 300 ms apart (n8). That order is pinned
+/// write by write instead, through the recording seam, by
+/// `networkd::tests::the_switch_to_networkmanager_never_mislabels_a_list`.
 #[tokio::test(flavor = "multi_thread")]
 async fn n15_a_networkmanager_that_starts_beside_an_idle_networkd_takes_the_list() {
     const TEST: &str = "n15_a_networkmanager_that_starts_beside_an_idle_networkd_takes_the_list";

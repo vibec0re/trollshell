@@ -294,7 +294,9 @@
 //! question on a bus that refuses the rule, is still not seen: its last
 //! links stay, marked unanswered, until networkd manages a link and is
 //! read, at its next owner change or, while it runs managing nothing, at
-//! the minute's re-read (#1722).
+//! the minute's re-read (#1722). A networkd that stops managing its links
+//! while `NetworkManager` runs keeps the list, since the stop watch has no
+//! timer: it stays until either daemon restarts (#1724).
 
 use anyhow::{Context, Result};
 use futures_signals::signal::{Mutable, Signal};
@@ -7519,7 +7521,10 @@ mod tests {
     /// timer (#1722): that timer is the takeover watch's, which runs only
     /// while another source has the list. The stop watch reads networkd
     /// when it starts and on a sign from the bus, and `listen` polls it for
-    /// the panel, so a minute's re-read there would be a read for nothing.
+    /// the panel, so a minute's re-read there would be a read for nothing
+    /// while `NetworkManager` is absent. With `NetworkManager` running it
+    /// would be the way back to it for a networkd that stops managing, which
+    /// is left open (#1724).
     /// An idle networkd with no `NetworkManager` running (what the probe
     /// keeps on such a host) and one that manages a link are each read once
     /// in ten minutes.

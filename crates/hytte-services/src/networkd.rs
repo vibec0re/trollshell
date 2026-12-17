@@ -3333,11 +3333,7 @@ async fn listen(
     loop {
         interval.tick().await;
         let outcome = refresh(links_out, primary_out, source_out).await;
-        log_refresh(
-            &outcome,
-            &mut not_running,
-            "networkd periodic refresh failed",
-        );
+        log_refresh(&outcome, &mut not_running);
     }
 }
 
@@ -3571,7 +3567,7 @@ fn networkd_not_running(e: &anyhow::Error) -> bool {
 /// networkd that was stopped, so with one stopped every refresh fails that
 /// way, and as a `warn!` each it was one line every 5 s. Any other failure is
 /// a `warn!` each time, as before.
-fn log_refresh(outcome: &Result<()>, not_running: &mut retry::FailureLatch, failed: &str) {
+fn log_refresh(outcome: &Result<()>, not_running: &mut retry::FailureLatch) {
     match outcome {
         Ok(()) => {
             if matches!(not_running.record(true), retry::Report::Recovered) {
@@ -3590,7 +3586,7 @@ fn log_refresh(outcome: &Result<()>, not_running: &mut retry::FailureLatch, fail
                 tracing::debug!(error = ?e, "networkd still not running");
             }
         }
-        Err(e) => tracing::warn!(error = ?e, "{failed}"),
+        Err(e) => tracing::warn!(error = ?e, "networkd periodic refresh failed"),
     }
 }
 
@@ -4379,22 +4375,22 @@ mod tests {
         let (captured, _guard) = hytte_config::test_support::capture();
         let mut latch = retry::FailureLatch::new();
 
-        log_refresh(&not_running(), &mut latch, failed);
-        log_refresh(&not_running(), &mut latch, failed);
+        log_refresh(&not_running(), &mut latch);
+        log_refresh(&not_running(), &mut latch);
         assert!(
             captured.warnings().is_empty(),
             "networkd not running warned: {:?}",
             captured.warnings()
         );
         for outcome in &real {
-            log_refresh(outcome, &mut latch, failed);
+            log_refresh(outcome, &mut latch);
         }
         assert_eq!(
             captured.warnings(),
             vec![failed; real.len()],
             "every real failure warns, each time"
         );
-        log_refresh(&Ok(()), &mut latch, failed);
+        log_refresh(&Ok(()), &mut latch);
 
         let infos = captured.messages_at(tracing::Level::INFO);
         assert_eq!(

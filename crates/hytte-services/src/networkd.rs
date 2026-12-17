@@ -2661,8 +2661,13 @@ where
 /// LOW-2). Anywhere else it is passed over rather than handed on as a sign
 /// that changes nothing, since such a sign would drop a read in flight and
 /// send it again: a `NetworkManager` that leaves in the middle of being read
-/// after networkd stopped fails that read as a whole, as before (`n11`,
-/// `n12` in `real_bus`).
+/// after networkd stopped fails that read as a whole, as before, and is not
+/// read again for it. The unit test
+/// `networkmanager_gone_while_it_is_read_after_a_stop_does_not_resend_the_read`
+/// pins that; `n11` in `real_bus` sees it only when the loss lands while
+/// the read is in flight, and `n12` cannot tell, since its resent read
+/// ends with the same count as the retry it would replace (#1718
+/// re-review).
 async fn next_sign<H, S>(items: &mut S, rule: &OwnerRule<H>, state: Fallback) -> OwnerSign
 where
     H: Handshake,
@@ -4748,6 +4753,65 @@ mod tests {
         assert_eq!(started.elapsed(), Duration::from_secs(90), "{log:?}");
     }
 
+    /// A `NetworkManager` that loses its name (30 s), takes it back (32 s)
+    /// and loses it again (35 s) has its grace period run from the last
+    /// loss: networkd is read at 45 s, not 40 s. It was back in between, so
+    /// the first loss was a restart, and the second is a new one (the #1718
+    /// re-review's flap test, made permanent).
+    ///
+    /// **Falsification:** time the grace period from the first loss (keep
+    /// the first `until` across a return) and networkd is read at 40 s.
+    #[tokio::test(start_paused = true)]
+    async fn a_networkmanager_that_flaps_has_its_grace_period_from_the_last_loss() {
+        let started = tokio::time::Instant::now();
+        let (taken, log) = drive_takeover_over(
+            LinkBackend::NetworkManager,
+            at_seconds(vec![
+                sign(30, NM_LOST),
+                sign(32, NM_STARTS),
+                sign(35, NM_LOST),
+            ]),
+            vec![Ok(idle()), Ok(idle())],
+            NETWORKD_STOP_GRACE * 20,
+        )
+        .await;
+        assert_eq!(taken, Some(names(&idle())), "{log:?}");
+        assert_eq!(started.elapsed(), Duration::from_secs(45), "{log:?}");
+    }
+
+    /// networkd's own watch from no source ([`LinkBackend::None`]) has no
+    /// `NetworkManager` to keep the list for, so it does not follow
+    /// `NetworkManager`'s name: a loss there starts no grace period, and
+    /// nothing is read at its end. The guard on the `NmLost`/`NmOwned` arm
+    /// of `takeover_reading`'s wait is what says so; without it the rule is
+    /// unchanged (`NmName::rule` ignores `nm` from no source), but networkd
+    /// is read again 10 s after every such loss, for nothing (the #1718
+    /// re-review found the guard unpinned).
+    ///
+    /// **Falsification:** drop the `from == LinkBackend::NetworkManager`
+    /// guard and the record has a second read, 10 s after the loss.
+    #[tokio::test(start_paused = true)]
+    async fn from_no_source_networkmanagers_name_is_not_followed() {
+        let (taken, log) = drive_takeover_over(
+            LinkBackend::None,
+            at_seconds(vec![sign(30, NM_STARTS), sign(31, NM_LOST)]),
+            vec![not_running(), not_running()],
+            NETWORKD_STOP_GRACE * 20,
+        )
+        .await;
+        assert_eq!(taken, None, "{log:?}");
+        assert_eq!(
+            log,
+            [
+                "subscribe",
+                "rule installed",
+                "read",
+                "org.freedesktop.NetworkManager owned",
+                "org.freedesktop.NetworkManager lost",
+            ]
+        );
+    }
+
     /// The grace period and an undecided reading's re-check run side by
     /// side, and whichever ends first ends the wait: the grace period that
     /// ends between two re-reads is read at its end, with the rule from no
@@ -5670,6 +5734,47 @@ mod tests {
                 "read nm @40s",
                 "org.freedesktop.network1 owned",
                 "read networkd @41s",
+            ]
+        );
+    }
+
+    /// `NetworkManager` giving its name up while it is read after networkd
+    /// stopped is passed over (`next_sign`, `Fallback::takes_nm_loss`): the
+    /// read in flight (40 s, 5 s long) is not dropped and sent again, and
+    /// its own answer, here that `NetworkManager` is not running, is what
+    /// the watch goes by. A sign there would change nothing but drop the
+    /// read (#1718 review, LOW-2). The re-review found this filter pinned
+    /// only by `real_bus`'s n11, on one run, and not by n12, whose resent
+    /// read ends with the same count; this pins it under paused time.
+    ///
+    /// **Falsification:** let every step take `NetworkManager`'s loss
+    /// (`takes_nm_loss` always true) and `NetworkManager` is read again at
+    /// 42 s.
+    #[tokio::test(start_paused = true)]
+    async fn networkmanager_gone_while_it_is_read_after_a_stop_does_not_resend_the_read() {
+        let (ended, log) = drive_fallback(
+            vec![sign(30, LOST), sign(42, NM_LOST)],
+            Vec::new(),
+            vec![
+                (
+                    Duration::from_secs(5),
+                    Err(refused("org.freedesktop.DBus.Error.NameHasNoOwner")),
+                ),
+                nm_not_running(),
+            ],
+            NETWORKD_STOP_GRACE * 20,
+        )
+        .await;
+        assert_eq!(ended, None, "{log:?}");
+        assert_eq!(
+            log,
+            [
+                "subscribe",
+                "rule installed",
+                "first read of networkd @0s",
+                "org.freedesktop.network1 lost",
+                "read nm @40s",
+                "org.freedesktop.NetworkManager lost",
             ]
         );
     }
@@ -6644,6 +6749,12 @@ mod tests {
     /// back to `Running`, and since its re-review a hole anywhere starts it,
     /// where a hole while networkd was away asked for networkd's owner.
     ///
+    /// `NmLost` has rows only for the three steps of a check: `next_sign`
+    /// passes it over everywhere else, so `on_sign` never sees it there.
+    /// The re-review removed the five identity rows that pinned that dead
+    /// arm; the filter is pinned by
+    /// `networkmanager_gone_while_it_is_read_after_a_stop_does_not_resend_the_read`.
+    ///
     /// **Falsification:** each arm of `Fallback::on_sign` and
     /// `Fallback::after_asking` changed fails its row here; restore the old
     /// `(Running, NmOwned) → Running` and its row does, and the old
@@ -6723,11 +6834,6 @@ mod tests {
             (check, NmLost, Fallback::Running),
             (rechecking, NmLost, Fallback::Running),
             (Fallback::ReadNmForIdle, NmLost, Fallback::Running),
-            (Fallback::Running, NmLost, Fallback::Running),
-            (stopped, NmLost, stopped),
-            (Fallback::ReadNm, NmLost, Fallback::ReadNm),
-            (Fallback::NmAbsent, NmLost, Fallback::NmAbsent),
-            (failed, NmLost, failed),
             (Fallback::ReadNmForIdle, Hole, check),
             (stopped, NetworkdOwned, check),
             (stopped, NetworkdLost, stopped),

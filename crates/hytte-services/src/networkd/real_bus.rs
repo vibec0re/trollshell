@@ -1335,7 +1335,10 @@ async fn n5_networkd_leaving_with_a_call_in_flight_keeps_the_links() {
 /// (`hytte_bus::test_support::pooled(..).reconnect_for_test()`), so the
 /// subscription is rebuilt and sends its `Resubscribed` marker: an owner
 /// change may have fallen into that hole. The watch reads networkd again on
-/// the marker and the link list moves to it.
+/// the marker and the link list moves to it. Before it reads, it asks the
+/// bus whether `NetworkManager` still has its name, since an owner change
+/// of `NetworkManager`'s may have fallen into the hole too (#1725 review,
+/// LOW 3).
 ///
 /// The unit test `a_marker_reads_networkd_again` hands `takeover_reading` its
 /// markers itself, so it cannot see what `until_networkd_takes_over` does with
@@ -1343,7 +1346,9 @@ async fn n5_networkd_leaving_with_a_call_in_flight_keeps_the_links() {
 ///
 /// **Falsification:** read the subscription as `sub.events().map(SignalItem::Event)`
 /// in `until_networkd_takes_over` (every marker mapped away) and the watch
-/// never reads networkd again: the list stays `nm0`.
+/// never reads networkd again: the list stays `nm0`. Ask about
+/// `NetworkManager` on the idle timer alone (the watch before the review)
+/// and the bus sees one question ahead of the third `ListLinks`, not two.
 #[tokio::test(flavor = "multi_thread")]
 async fn n6_a_hole_in_the_watch_reads_networkd_again() {
     const TEST: &str = "n6_a_hole_in_the_watch_reads_networkd_again";
@@ -1377,6 +1382,16 @@ async fn n6_a_hole_in_the_watch_reads_networkd_again() {
         .reconnect_for_test()
         .await;
     wait_published(&service, LinkSource::Networkd, &["lo", "enp0s1", "wlan0"]).await;
+    // The hole asked the bus whether `NetworkManager` still has its name
+    // before it read networkd (#1725 review, LOW 3): the watch's first
+    // question, then the hole's, ahead of the third `ListLinks`.
+    assert_eq!(
+        count_before(&seen, NM_HAS_OWNER, (LIST_LINKS, 3)),
+        2,
+        "the hole did not ask whether NetworkManager has its name before it read networkd: \
+         {:?}",
+        seen.lock().expect("seen")
+    );
     assert_eq!(activations(), 0, "nothing was started on the way");
 
     service.task.abort();
@@ -2567,14 +2582,16 @@ async fn n18_a_networkmanager_that_stops_after_the_switch_gives_the_list_back() 
 /// networkd, labelled `Networkd` (#1722). Until #1722 it stayed `nm0` until
 /// networkd next restarted.
 ///
-/// The re-read asks the bus whether `NetworkManager` still has its name
-/// before it reads networkd (#1724): the second question on the bus, ahead
-/// of the third `ListLinks`.
+/// The re-read asks nothing first: with the watch's rule in, a loss of
+/// `NetworkManager`'s name reaches the watch as a sign or falls into a hole,
+/// which asks (#1725 review, LOW 3; on a bus without the rule the re-read
+/// asks, #1724). So the one question on the bus ahead of the third
+/// `ListLinks` is the watch's first.
 ///
 /// From the switch on, the list stays networkd's: the stop watch's first
 /// read finds a link networkd manages, so `NetworkManager` is not read
 /// again. That watch then asks the bus whether `NetworkManager` has its
-/// name (#1724: it does not know when it starts), the third question.
+/// name (#1724: it does not know when it starts), the second question.
 /// Everything published from just before the flip is recorded: no list is
 /// empty or mixed, and `nm0` is never labelled `Networkd`. Nothing starts
 /// networkd.
@@ -2638,19 +2655,19 @@ async fn n19_a_running_networkd_that_starts_managing_a_link_takes_the_list() {
          the idle re-read: {:?}",
         seen.lock().expect("seen")
     );
-    // The questions ahead of the re-read's `ListLinks` are the takeover
-    // watch's two.
+    // The one question ahead of the re-read's `ListLinks` is the takeover
+    // watch's first: with its rule in, the re-read asks nothing.
     assert_eq!(
         count_before(&seen, NM_HAS_OWNER, (LIST_LINKS, 3)),
-        2,
-        "the idle re-read did not ask once whether NetworkManager has its name before it read \
-         networkd: {:?}",
+        1,
+        "the takeover watch did not ask exactly once whether NetworkManager has its name \
+         before its idle re-read read networkd: {:?}",
         seen.lock().expect("seen")
     );
     wait_published(&service, LinkSource::Networkd, &["lo", "enp0s1", "wlan0"]).await;
     // The stop watch's question, once its first read has found the managed
     // link.
-    wait_seen(&seen, NM_HAS_OWNER, 3).await;
+    wait_seen(&seen, NM_HAS_OWNER, 2).await;
 
     // It stays: the stop watch's first read finds the managed link, so
     // `NetworkManager` is not read again. Longer than `listen`'s 5 s poll.

@@ -85,9 +85,17 @@ pub struct Task {
     /// the zone too (`needs_publish`).
     pub due: Option<jiff::ZonedDateTime>,
     /// True when DUE was a DATE (no time-of-day). `due` is then that date's
-    /// first instant in the pass's zone, so `due`'s own date is the date the
-    /// `DUE` names, whatever zone the host is in now; its "today" is read
-    /// where the host is now ([`today_for_due`], #1716).
+    /// first instant in the pass's zone
+    /// ([`local_midnight`](crate::calendar::local_midnight)), so `due`'s own
+    /// date is the date the `DUE` names, whatever zone the host is in now,
+    /// on a day whose midnight is skipped or doubled too; its "today" is read
+    /// where the host is now ([`today_for_due`], #1716). The exception is a
+    /// date the pass's zone skipped whole, which has no first instant: it is
+    /// held as the next day's midnight, so `due`'s date is the next day.
+    /// Seven tzdb zone names have such a day: 2011-12-30 in Pacific/Apia and
+    /// Pacific/Fakaofo, 1994-12-31 in Pacific/Kanton, Pacific/Enderbury and
+    /// Pacific/Kiritimati, and 1993-08-21 in Pacific/Kwajalein and its alias
+    /// Kwajalein (the #1717 review's scan of 598 zones over 1900 to 2037).
     pub due_all_day: bool,
     /// Coarse STATUS bucket — Completed and Cancelled are dropped at
     /// parse time.

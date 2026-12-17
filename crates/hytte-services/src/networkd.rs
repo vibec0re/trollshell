@@ -306,13 +306,13 @@
 //! comes and goes, such as a flaky USB tether, is handed to
 //! `NetworkManager` by this re-read while it is gone and taken back by the
 //! takeover watch's own (#1722) once it is there again, where before #1724
-//! a networkd that took the list kept it. It moves at most once a minute: the watch that runs after a switch reads networkd
-//! at once, finding what the switch was made on, and then not for a minute,
-//! so each switch puts the next a minute away. Only a device that toggles
-//! back in the moment between the read that moved the list and that first
-//! read moves it straight back. `n21` in `real_bus` pins the minute. Each
-//! switch republishes the list from the other backend and says so in the
-//! journal.
+//! a networkd that took the list kept it. It moves at most once a minute:
+//! the watch that runs after a switch reads networkd at once, finding what
+//! the switch was made on, and then not for a minute, so each switch puts
+//! the next a minute away. Only a device that toggles back in the moment
+//! between the read that moved the list and that first read moves it
+//! straight back. `n21` in `real_bus` pins the minute. Each switch
+//! republishes the list from the other backend and says so in the journal.
 //!
 //! The cost, on a host that runs both with networkd managing a link, is one
 //! `ListLinks` and a `Describe` and a `Get` per link a minute, beside

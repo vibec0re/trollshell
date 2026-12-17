@@ -40,7 +40,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use zbus::{OwnedObjectPath, OwnedVariant};
 
-use crate::networkd::{Link, LinkAddress, LinkSource, OperationalState};
+use crate::networkd::{Link, LinkAddress, LinkHandles, LinkSink, LinkSource, OperationalState};
 
 const NM_NAME: &str = "org.freedesktop.NetworkManager";
 const NM_PATH: &str = "/org/freedesktop/NetworkManager";
@@ -341,10 +341,24 @@ pub(crate) fn publish(
     primary_out: &Mutable<Option<Link>>,
     source_out: &Mutable<LinkSource>,
 ) {
+    publish_to(
+        links,
+        &LinkHandles {
+            links: links_out,
+            primary: primary_out,
+            source: source_out,
+        },
+    );
+}
+
+/// [`publish`], through a [`LinkSink`]: what `crate::networkd`'s switch from
+/// networkd writes through, so a test there records the order of its writes
+/// (#1718 review, LOW-4).
+pub(crate) fn publish_to(links: Vec<Link>, out: &impl LinkSink) {
     let primary = pick_primary(&links);
-    links_out.set(links);
-    primary_out.set(primary);
-    source_out.set_neq(LinkSource::NetworkManager);
+    out.links(links);
+    out.primary(primary);
+    out.source(LinkSource::NetworkManager);
 }
 
 /// Snapshot all NM links and push them to the shared mutables, including whether

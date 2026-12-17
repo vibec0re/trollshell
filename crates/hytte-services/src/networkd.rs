@@ -199,7 +199,10 @@
 //! 10 s for the bus to install their `NameOwnerChanged` rule, then read
 //! without it, and a rule that lands later is a hole. While networkd runs
 //! and the rule is not in, the stop watch asks the bus for networkd's owner
-//! every 10 s, so a networkd that stops is still replaced (#1713 review).
+//! every 10 s, so a networkd that stops is still replaced (#1713 review). A rule that
+//! was in and is lost on a reconnect the bus refuses is not that case: the
+//! watch still counts it as installed, and a networkd that stops after it is
+//! not seen (#1710, below).
 //!
 //! # A `NetworkManager` that starts beside a networkd that manages nothing (issue #1688)
 //!
@@ -401,6 +404,14 @@
 //!   of the rule (`OwnerRule`'s `installed` only ever goes from `false` to
 //!   `true`), so the idle re-read does not ask either. A loss after that is
 //!   not seen for the session.
+//!   The stop watch has the same case: with `NetworkManager` running and
+//!   networkd managing a link, a rule refused on reconnect sends no
+//!   `Resubscribed` and still counts as installed, so a networkd that then
+//!   stops is not seen. `refresh` sends nothing on a failed read and no
+//!   timer runs, so the list stays on networkd's dead links for the
+//!   session. The minute re-read of #1724 saw this while `NetworkManager`
+//!   held its name; #1726 removed it, a narrow regression against that
+//!   re-read, accepted and tracked on #1710.
 //! - **A hole whose own question goes unanswered** (its deadline missed with
 //!   the connection alive, so no second marker follows) while
 //!   `NetworkManager` is gone. The error reads as `NetworkManager` holding

@@ -7440,7 +7440,8 @@ mod tests {
     ///   that read, not from the one before it, so the hole's read is not
     ///   followed by a second one at 60 s;
     /// - `NetworkManager` restarting within its grace period leaves the
-    ///   re-read where it was, at 60 s;
+    ///   re-read where it was, at 60 s, where an idle networkd is kept (the
+    ///   `NetworkManager` rule) and a managing one, at 120 s, is taken;
     /// - from no source an idle reading is taken at once, so there is
     ///   nothing to read again.
     ///
@@ -7478,11 +7479,12 @@ mod tests {
             (
                 "NetworkManager restarted while idle",
                 vec![sign(30, NM_LOST), sign(32, NM_STARTS)],
-                vec![Ok(idle()), Ok(managing())],
-                60,
+                vec![Ok(idle()), Ok(idle()), Ok(managing())],
+                120,
                 vec![
                     "org.freedesktop.NetworkManager lost",
                     "org.freedesktop.NetworkManager owned",
+                    "read",
                 ],
             ),
         ] {

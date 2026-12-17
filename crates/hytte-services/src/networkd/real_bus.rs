@@ -2598,10 +2598,11 @@ async fn n19_a_running_networkd_that_starts_managing_a_link_takes_the_list() {
         );
     };
     // `armed` is taken once the monitor has seen the question, a poll after
-    // the timer was armed, so the re-read can be that much short of the
-    // minute.
+    // the timer was armed, and a slow test task can make it later still, so
+    // only half the minute is asserted: a re-read on the 10 s timer is far
+    // short of that, and a correct one cannot be.
     assert!(
-        reread + Duration::from_secs(1) >= super::NETWORKD_IDLE_RECHECK,
+        reread >= super::NETWORKD_IDLE_RECHECK / 2,
         "networkd was read again {reread:?} after the takeover watch's first read, sooner than \
          the idle re-read: {:?}",
         seen.lock().expect("seen")

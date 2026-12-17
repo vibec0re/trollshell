@@ -2384,7 +2384,11 @@ where
     // healthy host is said at `debug!`, not as a fallback step (#1718
     // re-review).
     let mut starting = true;
-    say_fallback_step(first, state, None, grace, starting);
+    // Whether the check the watch is in was begun by a verdict (#1726): its
+    // "keep" is then said at `debug!`, since a blip that checks and finds
+    // nothing new is not a step worth an `info!` line.
+    let mut verdict_check = false;
+    say_fallback_step(first, state, None, grace, starting, verdict_check);
     // A running `NetworkManager` that keeps failing to answer is read again
     // every 10 s, and said once, not every time (#1713 review), on a latch
     // per read (#1718 review).
@@ -2443,6 +2447,7 @@ where
         };
         // A sign or a verdict ends start-up's own reads.
         starting &= matches!(moved, Moved::To(_));
+        verdict_check = matches!(moved, Moved::Verdict) || (verdict_check && state.takes_nm_loss());
         let (next, sign) = match moved {
             Moved::Sign(sign) => (state.on_sign(sign, Instant::now(), grace), Some(sign)),
             Moved::To(next) => (next, None),
@@ -2459,7 +2464,7 @@ where
             // one, said again.
             nm_failing = NmFailing::new();
         }
-        say_fallback_step(state, next, sign, grace, starting);
+        say_fallback_step(state, next, sign, grace, starting, verdict_check);
         state = next;
     }
 }
@@ -2928,13 +2933,15 @@ impl Fallback {
 
 /// Say one step of [`fallback_reading`] that is worth saying: from `from` to
 /// `to`, moved by `sign` if a sign moved it, `starting` while neither a sign
-/// nor a verdict has moved the watch yet ([`say_start_up_step`]).
+/// nor a verdict has moved the watch yet ([`say_start_up_step`]), and
+/// `verdict_check` while the check it is in was begun by a verdict (#1726).
 fn say_fallback_step(
     from: Fallback,
     to: Fallback,
     sign: Option<OwnerSign>,
     grace: Duration,
     starting: bool,
+    verdict_check: bool,
 ) {
     if starting && say_start_up_step(from, to) {
         return;
@@ -2999,6 +3006,11 @@ fn say_fallback_step(
             "networkd: NetworkManager has given its bus name up again; keeping systemd-networkd \
              as the link source"
         ),
+        (Fallback::CheckNetworkd { .. }, Fallback::Running, _) if verdict_check => {
+            tracing::debug!(
+                "networkd: systemd-networkd manages a link; keeping it as the link source"
+            );
+        }
         (Fallback::CheckNetworkd { .. }, Fallback::Running, _) => tracing::info!(
             "networkd: systemd-networkd manages a link; keeping it as the link source"
         ),

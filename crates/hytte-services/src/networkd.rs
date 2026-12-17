@@ -138,18 +138,25 @@
 //! restarted shell and a running one agree.
 //!
 //! **Not on a restart.** A networkd that gets its name back within the grace
-//! period is kept, and `NetworkManager` is not even read: restarting
-//! networkd, by hand, by systemd after a crash or by `nixos-rebuild switch`,
-//! leaves the name unowned for well under a second (`NETWORKD_STOP_GRACE`),
-//! and moving the panel to `NetworkManager` and back for that would be a
-//! bounce with nothing behind it.
+//! period, and manages a link, is kept, and `NetworkManager` is not even
+//! read: restarting networkd, by hand, by systemd after a crash or by
+//! `nixos-rebuild switch`, leaves the name unowned for well under a second
+//! (`NETWORKD_STOP_GRACE`), and moving the panel to `NetworkManager` and
+//! back for that would be a bounce with nothing behind it. A networkd that
+//! gets its name back, then or later, is read first, as for a
+//! `NetworkManager` that starts (below), since it is a networkd nobody has
+//! read: one that comes back managing nothing hands the list to a
+//! `NetworkManager` that answers. Until the #1718 review it was the source
+//! again unread, so a `NetworkManager` that started inside networkd's
+//! restart gap (a `nixos-rebuild switch` that enables `NetworkManager` and
+//! restarts networkd) left the list on a networkd that manages nothing.
 //!
 //! **Without `NetworkManager`.** If `NetworkManager` is not running, the
 //! panel stays as it was before #1688: networkd's last links, marked
 //! unanswered. The watch then waits, with no timer, for either daemon to
-//! take its name. networkd coming back is the source again, as before; a
-//! `NetworkManager` that starts while networkd is still away is read then,
-//! and takes the list. A `NetworkManager` that is running but fails to
+//! take its name. networkd coming back is read, as above, and is the source
+//! again; a `NetworkManager` that starts while networkd is still away is
+//! read then, and takes the list. A `NetworkManager` that is running but fails to
 //! answer is read again 10 s later. One that leaves in the middle of the
 //! read, after answering `GetDevices`, fails the whole read the way
 //! networkd's own reader does (`ends_the_read`), so it counts as not
@@ -1826,8 +1833,10 @@ enum Handover {
 /// - if `NetworkManager` is not running it waits, with no timer, for either
 ///   name to gain an owner; if it failed to answer it reads it again after
 ///   [`NETWORKD_RECHECK`], or sooner on a sign;
-/// - networkd gaining its name back at any step after the loss puts it back
-///   to waiting for a loss, and a later loss starts a new grace period;
+/// - networkd gaining its name back at any step after the loss reads its
+///   links, as for `NetworkManager` starting (#1718 review): one that
+///   manages a link puts the watch back to waiting for a loss, and a later
+///   loss starts a new grace period;
 /// - a marker (`Resubscribed`, `Lagged`) is a hole an owner change may have
 ///   fallen into, so it asks the bus again, as at the start: a networkd still
 ///   without an owner then starts a new grace period, since when it stopped
@@ -2153,8 +2162,20 @@ impl Fallback {
             }
             // What was known may be stale: ask again, as at the start.
             (_, OwnerSign::Hole) | (Self::Ask | Self::Unsure, _) => Self::Ask,
-            // networkd is back, whether within the grace period or after it:
-            // it is the source, and its loop publishes it again.
+            // networkd is back after a stop, whether within the grace period
+            // or after it: a networkd nobody has read, so check it as for
+            // `NetworkManager` starting. One that manages a link is the source
+            // again, and `NetworkManager` is not read; one that manages none
+            // hands the list to a `NetworkManager` that answers. Until the
+            // #1718 review this went straight back to `Running`, so a
+            // `NetworkManager` that started inside networkd's restart gap, or
+            // a networkd that restarted during a check, was forgotten, and the
+            // list stayed on a networkd that manages nothing.
+            (
+                Self::Stopped { .. } | Self::ReadNm | Self::NmAbsent | Self::NmFailed { .. },
+                OwnerSign::NetworkdOwned,
+            ) => Self::CheckNetworkd { undecided: 0 },
+            // networkd changing hands while it runs, with no loss seen.
             (_, OwnerSign::NetworkdOwned) => Self::Running,
             // `NetworkManager` has started since it was found not running,
             // or failed to answer: read it.
@@ -2190,9 +2211,18 @@ fn say_fallback_step(from: Fallback, to: Fallback, grace: Duration) {
                  whether it manages one"
             );
         }
+        (Fallback::Stopped { .. }, Fallback::CheckNetworkd { .. }) => tracing::info!(
+            "networkd: systemd-networkd is back within the grace period; reading its links to see \
+             whether it manages one"
+        ),
+        (
+            Fallback::ReadNm | Fallback::NmAbsent | Fallback::NmFailed { .. },
+            Fallback::CheckNetworkd { .. },
+        ) => tracing::info!(
+            "networkd: systemd-networkd is back; reading its links to see whether it manages one"
+        ),
         (Fallback::CheckNetworkd { .. }, Fallback::Running) => tracing::info!(
-            "networkd: systemd-networkd manages a link; keeping it as the link source beside \
-             NetworkManager"
+            "networkd: systemd-networkd manages a link; keeping it as the link source"
         ),
         (Fallback::CheckNetworkd { .. }, Fallback::ReadNmForIdle) => tracing::info!(
             "networkd: systemd-networkd manages none of its links; reading NetworkManager to take \
@@ -2210,13 +2240,6 @@ fn say_fallback_step(from: Fallback, to: Fallback, grace: Duration) {
             "networkd: NetworkManager is not running after all; keeping systemd-networkd as the \
              link source"
         ),
-        (Fallback::Stopped { .. }, Fallback::Running) => tracing::info!(
-            "networkd: systemd-networkd is back within the grace period; keeping it as the link \
-             source"
-        ),
-        (Fallback::ReadNm | Fallback::NmAbsent | Fallback::NmFailed { .. }, Fallback::Running) => {
-            tracing::info!("networkd: systemd-networkd is back; keeping it as the link source");
-        }
         (Fallback::ReadNm, Fallback::NmAbsent) => tracing::info!(
             "networkd: systemd-networkd has stopped and NetworkManager is not running; keeping \
              networkd's last links, marked as unanswered, until one of them starts"
@@ -4426,7 +4449,8 @@ mod tests {
 
     /// [`drive_fallback`] on a bus that installs the watch's rule when
     /// `rule` says (#1713 review, LOW-3). Every test through here ends, if
-    /// it ends, on a networkd that stopped, and reads no networkd.
+    /// it ends, on a networkd that stopped, and networkd, whenever it is read
+    /// (once it is back, #1718 review), manages a link.
     async fn drive_fallback_ruled(
         rule: RuleIn,
         items: Vec<(u64, SignalItem)>,
@@ -4434,7 +4458,7 @@ mod tests {
         nm: Vec<NmRead>,
         budget: Duration,
     ) -> (Option<(Vec<String>, Duration)>, Vec<String>) {
-        let (ended, log) = drive_fallback_over(rule, items, owner, Vec::new(), nm, budget).await;
+        let (ended, log) = drive_fallback_over(rule, items, owner, None, nm, budget).await;
         let ended = ended.map(|(handover, links, at)| {
             assert_eq!(handover, Handover::Stopped, "{log:?}");
             (links, at)
@@ -4453,16 +4477,17 @@ mod tests {
         nm: Vec<NmRead>,
         budget: Duration,
     ) -> (Option<(Handover, Vec<String>, Duration)>, Vec<String>) {
-        drive_fallback_over(RuleIn::Now, items, owner, networkd, nm, budget).await
+        drive_fallback_over(RuleIn::Now, items, owner, Some(networkd), nm, budget).await
     }
 
     /// The harness under [`drive_fallback_ruled`] and
-    /// [`drive_fallback_with_networkd`].
+    /// [`drive_fallback_with_networkd`]. With `networkd` `None`, every read
+    /// of networkd's links answers [`managing`].
     async fn drive_fallback_over(
         rule: RuleIn,
         items: Vec<(u64, SignalItem)>,
         owner: Vec<Result<bool, hytte_bus::BusError>>,
-        networkd: Vec<Result<Vec<NetworkdLink>>>,
+        networkd: Option<Vec<Result<Vec<NetworkdLink>>>>,
         nm: Vec<NmRead>,
         budget: Duration,
     ) -> (Option<(Handover, Vec<String>, Duration)>, Vec<String>) {
@@ -4470,7 +4495,10 @@ mod tests {
         let at = move || started.elapsed().as_secs();
         let log = std::cell::RefCell::new(Vec::new());
         let owner = std::cell::RefCell::new(std::collections::VecDeque::from(owner));
-        let networkd = std::cell::RefCell::new(std::collections::VecDeque::from(networkd));
+        let scripted = networkd.is_some();
+        let networkd = std::cell::RefCell::new(std::collections::VecDeque::from(
+            networkd.unwrap_or_default(),
+        ));
         let nm = std::cell::RefCell::new(std::collections::VecDeque::from(nm));
         let items = futures_util::stream::iter(items)
             .then(move |(secs, item)| async move {
@@ -4505,10 +4533,10 @@ mod tests {
                 },
                 || {
                     log.borrow_mut().push(format!("read networkd @{}s", at()));
-                    let reading = networkd
-                        .borrow_mut()
-                        .pop_front()
-                        .expect("a scripted networkd read");
+                    let reading = networkd.borrow_mut().pop_front().unwrap_or_else(|| {
+                        assert!(!scripted, "a scripted networkd read");
+                        Ok(managing())
+                    });
                     async move { reading }
                 },
                 || {
@@ -4567,7 +4595,8 @@ mod tests {
     }
 
     /// A networkd that takes its name back within the grace period is a
-    /// restart, not a stop: `NetworkManager` is not read. A later loss starts
+    /// restart, not a stop: `NetworkManager` is not read. It is read once it
+    /// is back (#1718 review), and here manages a link, so it is kept. A later loss starts
     /// a grace period of its own. An owner that hands the name straight to a
     /// new one (old and new both set) never left it.
     ///
@@ -4596,6 +4625,7 @@ mod tests {
                 "has owner @0s",
                 "org.freedesktop.network1 lost",
                 "org.freedesktop.network1 owned",
+                "read networkd @31s",
                 "org.freedesktop.network1 lost",
                 "read nm @110s",
             ]
@@ -4641,8 +4671,8 @@ mod tests {
     /// With `NetworkManager` not running, networkd's links are kept and the
     /// watch waits, with no timer, for one of the two to take its name: a
     /// `NetworkManager` that starts is read at once (its grace period is
-    /// over), and a networkd that comes back is the source again, so a later
-    /// loss waits a grace period of its own.
+    /// over), and a networkd that comes back is read and, managing a link,
+    /// is the source again, so a later loss waits a grace period of its own.
     ///
     /// **Falsification:** ignore `NetworkManager` gaining its name and the
     /// first case does not end; read "not running" as a failed read (read
@@ -4694,6 +4724,7 @@ mod tests {
                 "org.freedesktop.network1 lost",
                 "read nm @40s",
                 "org.freedesktop.network1 owned",
+                "read networkd @60s",
                 "org.freedesktop.network1 lost",
                 "read nm @210s",
             ]
@@ -4839,7 +4870,8 @@ mod tests {
     }
 
     /// A networkd that takes its name back while `NetworkManager` is being
-    /// read is kept: the read is dropped, not published.
+    /// read is kept: the read is dropped, not published, and networkd,
+    /// read once it is back (#1718 review), manages a link.
     ///
     /// **Falsification:** await the read without the subscription beside it
     /// and the watch ends at 45 s with `NetworkManager`'s links.
@@ -4862,6 +4894,7 @@ mod tests {
                 "org.freedesktop.network1 lost",
                 "read nm @40s",
                 "org.freedesktop.network1 owned",
+                "read networkd @41s",
             ]
         );
     }
@@ -5439,6 +5472,96 @@ mod tests {
         );
     }
 
+    /// A `NetworkManager` that takes its name while networkd is in its
+    /// restart gap (lost at 30 s, `NetworkManager` at 31 s, back at 32 s),
+    /// and a networkd that comes back managing nothing: networkd is read
+    /// once it is back, and `NetworkManager` takes the list then. Before the
+    /// #1718 review (LOW-1) the start fell into the grace period, which
+    /// passed it over, and networkd's return went straight back to
+    /// `Running`, so the list stayed on a networkd that manages nothing. One
+    /// that comes back managing a link is kept, and `NetworkManager` is not
+    /// read.
+    ///
+    /// **Falsification:** send `(Stopped, NetworkdOwned)` back to `Running`
+    /// and the first case does not end.
+    #[tokio::test(start_paused = true)]
+    async fn a_networkmanager_that_starts_inside_a_networkd_restart_is_not_forgotten() {
+        let (ended, log) = drive_fallback_with_networkd(
+            vec![sign(30, LOST), sign(31, NM_STARTS), sign(32, BACK)],
+            vec![Ok(true)],
+            vec![Ok(idle())],
+            vec![nm_links()],
+            NETWORKD_STOP_GRACE * 20,
+        )
+        .await;
+        assert_eq!(
+            ended,
+            Some((
+                Handover::ManagesNothing,
+                vec!["nm0".to_owned()],
+                Duration::from_secs(32)
+            )),
+            "{log:?}"
+        );
+        assert_eq!(
+            log.iter()
+                .filter(|l| l.starts_with("read"))
+                .collect::<Vec<_>>(),
+            ["read networkd @32s", "read nm @32s"]
+        );
+
+        let (ended, log) = drive_fallback_with_networkd(
+            vec![sign(30, LOST), sign(31, NM_STARTS), sign(32, BACK)],
+            vec![Ok(true)],
+            vec![Ok(managing())],
+            Vec::new(),
+            NETWORKD_STOP_GRACE * 20,
+        )
+        .await;
+        assert_eq!(ended, None, "{log:?}");
+        assert_eq!(
+            log.iter()
+                .filter(|l| l.starts_with("read"))
+                .collect::<Vec<_>>(),
+            ["read networkd @32s"]
+        );
+    }
+
+    /// networkd restarting in the middle of a check (`NetworkManager` at
+    /// 30 s, an undecided reading, networkd lost at 35 s and back at 36 s)
+    /// does not end the check: networkd is read again once it is back, and a
+    /// networkd that manages nothing then hands the list over (#1718 review,
+    /// LOW-1).
+    ///
+    /// **Falsification:** send `(Stopped, NetworkdOwned)` back to `Running`
+    /// and the watch does not end.
+    #[tokio::test(start_paused = true)]
+    async fn a_networkd_that_restarts_during_the_check_is_checked_again() {
+        let (ended, log) = drive_fallback_with_networkd(
+            vec![sign(30, NM_STARTS), sign(35, LOST), sign(36, BACK)],
+            vec![Ok(true)],
+            vec![Ok(undecided()), Ok(idle())],
+            vec![nm_links()],
+            NETWORKD_STOP_GRACE * 20,
+        )
+        .await;
+        assert_eq!(
+            ended,
+            Some((
+                Handover::ManagesNothing,
+                vec!["nm0".to_owned()],
+                Duration::from_secs(36)
+            )),
+            "{log:?}"
+        );
+        assert_eq!(
+            log.iter()
+                .filter(|l| l.starts_with("read"))
+                .collect::<Vec<_>>(),
+            ["read networkd @30s", "read networkd @36s", "read nm @36s"]
+        );
+    }
+
     /// Where a failed read of `NetworkManager` moves the stop watch, as a
     /// table: from a networkd that stopped (`ReadNm`), not running waits for
     /// a sign and any other failure reads it again on a timer; beside a
@@ -5503,11 +5626,14 @@ mod tests {
     /// each step to. Since #1688's last residual that includes
     /// `NetworkManager` taking its name while networkd runs, which starts a
     /// check of networkd where it used to change nothing, and the three
-    /// steps of that check.
+    /// steps of that check. Since the #1718 review networkd taking its name
+    /// back after a stop starts that check too, where it used to go straight
+    /// back to `Running`.
     ///
     /// **Falsification:** each arm of `Fallback::on_sign` and
     /// `Fallback::after_asking` changed fails its row here; restore the old
-    /// `(Running, NmOwned) → Running` and its row does.
+    /// `(Running, NmOwned) → Running` and its row does, and the old
+    /// `(Stopped, NetworkdOwned) → Running` and its row does.
     #[test]
     fn the_fallback_rule() {
         use OwnerSign::{Hole, NetworkdLost, NetworkdOwned, NmOwned};
@@ -5579,20 +5705,20 @@ mod tests {
             (Fallback::ReadNmForIdle, NetworkdOwned, check),
             (Fallback::ReadNmForIdle, NmOwned, check),
             (Fallback::ReadNmForIdle, Hole, check),
-            (stopped, NetworkdOwned, Fallback::Running),
+            (stopped, NetworkdOwned, check),
             (stopped, NetworkdLost, stopped),
             (stopped, NmOwned, stopped),
             (stopped, Hole, Fallback::Ask),
-            (Fallback::ReadNm, NetworkdOwned, Fallback::Running),
+            (Fallback::ReadNm, NetworkdOwned, check),
             (Fallback::ReadNm, NmOwned, Fallback::ReadNm),
             (Fallback::ReadNm, NetworkdLost, Fallback::ReadNm),
             (Fallback::ReadNm, Hole, Fallback::Ask),
             (Fallback::NmAbsent, NmOwned, Fallback::ReadNm),
-            (Fallback::NmAbsent, NetworkdOwned, Fallback::Running),
+            (Fallback::NmAbsent, NetworkdOwned, check),
             (Fallback::NmAbsent, NetworkdLost, Fallback::NmAbsent),
             (Fallback::NmAbsent, Hole, Fallback::Ask),
             (failed, NmOwned, Fallback::ReadNm),
-            (failed, NetworkdOwned, Fallback::Running),
+            (failed, NetworkdOwned, check),
             (failed, NetworkdLost, failed),
             (failed, Hole, Fallback::Ask),
             (Fallback::Unsure, NetworkdOwned, Fallback::Ask),

@@ -1714,10 +1714,11 @@ async fn n9_with_no_networkmanager_a_stopped_networkds_links_stay() {
 
 /// The shell starts on a networkd that manages its links, with
 /// `NetworkManager` running too. networkd restarts: it gives its name up and
-/// takes it back a second later, well within the grace period. The panel
-/// stays on networkd: `NetworkManager` is never read, its list is never
-/// published, and once the grace period is out the list is networkd's,
-/// labelled `Networkd`.
+/// takes it back a second later, well within the grace period. The watch
+/// reads networkd once it is back (#1718 review) and finds it managing its
+/// links, so the panel stays on networkd: `NetworkManager` is never read,
+/// its list is never published, and once the grace period is out the list
+/// is networkd's, labelled `Networkd`.
 ///
 /// **Falsification:** read `NetworkManager` at the loss (no grace period),
 /// or let networkd's owner not end the grace period, and `NetworkManager` is

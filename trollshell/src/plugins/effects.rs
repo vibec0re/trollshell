@@ -2847,20 +2847,22 @@ impl DropAudit {
     /// instant with it. `Some((from, to))`: spent, and the entry's key moved
     /// from `from` to `to`, for the caller to refile it under.
     ///
-    /// The move follows [`TokenBucket::allow`], which adds back the time since
-    /// its last call at [`AUDIT_DROP_PER_SEC`], capped at the burst, then
-    /// spends one token. A bucket that had refilled by `now` is left one token
-    /// short, so it refills one token's time (ten seconds) after `now`. One
-    /// that had not is one token further from full than it was, so its refill
-    /// moves one token's time later. A refused call spends nothing, and the
-    /// refill stays where it was.
+    /// The new instant is the bucket's own ([`TokenBucket::full_at`]), so the
+    /// index and the bucket share one copy of the refill arithmetic. In
+    /// effect: [`TokenBucket::allow`] adds back the time since its latest call
+    /// at [`AUDIT_DROP_PER_SEC`], capped at the burst, then spends one token.
+    /// A bucket that had refilled by `now` is left one token short, so it
+    /// refills one token's time (ten seconds) after `now`. One that had not
+    /// is one token further from full than it was, so its refill moves one
+    /// token's time later. A refused call spends nothing, and the refill
+    /// stays where it was. A `now` older than the bucket's latest call counts
+    /// as that call's instant (see `allow`).
     fn spend(&mut self, now: Instant) -> Option<(RefillKey, RefillKey)> {
         if !self.bucket.allow(now) {
             return None;
         }
         let from = self.refill_key;
-        let token = Duration::from_secs_f64(AUDIT_DROP_PER_SEC.recip());
-        self.refill_key = (from.0.max(now) + token, from.1);
+        self.refill_key = (self.bucket.full_at(), from.1);
         Some((from, self.refill_key))
     }
 }
@@ -3010,8 +3012,9 @@ impl DropBudgets {
     /// below.
     ///
     /// The bucket still has the last word. The filed instant is whole
-    /// nanoseconds, worked out by [`DropAudit::spend`]; the bucket's tokens
-    /// are `f64`, so the two can disagree by a rounding. An entry filed as due
+    /// nanoseconds, read off the bucket by [`DropAudit::spend`]
+    /// ([`TokenBucket::full_at`]); the bucket's tokens are `f64`, so the two
+    /// can disagree by a rounding. An entry filed as due
     /// that its bucket says is not full yet stays where it is filed, and is
     /// asked again at the next sweep. One whose bucket refilled a rounding
     /// before its filed instant is retired at the first sweep after that

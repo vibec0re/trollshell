@@ -1049,6 +1049,23 @@ impl TokenBucket {
         self.last + Duration::from_secs_f64(wait) + Duration::from_micros(1)
     }
 
+    /// The instant this bucket will have refilled to its full burst if
+    /// nothing is spent first: the latest call's instant if it is full
+    /// already, else that plus the time its missing tokens take to come back.
+    ///
+    /// The drop table's refill index (`DropBudgets::by_refill`) files each
+    /// entry under this, so the index reads the refill off the bucket rather
+    /// than keeping a second copy of the arithmetic. Not rounded up, unlike
+    /// [`ready_at`](Self::ready_at). `Duration::from_secs_f64` rounds to the
+    /// nearest nanosecond, and the bucket's `f64` tokens can still be a
+    /// rounding short of full at that instant, which is why
+    /// [`is_full`](Self::is_full) has the last word before an entry is
+    /// forgotten.
+    pub(super) fn full_at(&self) -> Instant {
+        let missing = self.burst - self.tokens;
+        self.last + Duration::from_secs_f64(missing / self.refill_per_sec)
+    }
+
     /// Whether this bucket has refilled to its full burst as of `now`, i.e.
     /// whether it still remembers anything about what was spent.
     ///

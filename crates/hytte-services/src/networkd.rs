@@ -2080,7 +2080,11 @@ where
     // list.
     let first = Fallback::CheckNetworkd { undecided: 0 };
     let mut state = Fallback::after_checking(&reading, 0, Instant::now(), grace);
-    say_fallback_step(first, state, None, grace);
+    // Until a sign moves the watch, its reads are start-up's own, made
+    // whether or not anything changed: what they find on a healthy host is
+    // said at `debug!`, not as a fallback step (#1718 re-review).
+    let mut starting = true;
+    say_fallback_step(first, state, None, grace, starting);
     // A running `NetworkManager` that keeps failing to answer is read again
     // every 10 s, and said once, not every time (#1713 review), on a latch
     // per read (#1718 review).
@@ -2166,7 +2170,8 @@ where
             // one, said again.
             nm_failing = NmFailing::new();
         }
-        say_fallback_step(state, next, sign, grace);
+        starting &= sign.is_none();
+        say_fallback_step(state, next, sign, grace, starting);
         state = next;
     }
 }
@@ -2501,8 +2506,18 @@ impl Fallback {
 }
 
 /// Say one step of [`fallback_reading`] that is worth saying: from `from` to
-/// `to`, moved by `sign` if a sign moved it.
-fn say_fallback_step(from: Fallback, to: Fallback, sign: Option<OwnerSign>, grace: Duration) {
+/// `to`, moved by `sign` if a sign moved it, `starting` while no sign has
+/// moved the watch yet ([`say_start_up_step`]).
+fn say_fallback_step(
+    from: Fallback,
+    to: Fallback,
+    sign: Option<OwnerSign>,
+    grace: Duration,
+    starting: bool,
+) {
+    if starting && say_start_up_step(from, to) {
+        return;
+    }
     match (from, to, sign) {
         (
             Fallback::Running
@@ -2591,6 +2606,31 @@ fn say_fallback_step(from: Fallback, to: Fallback, sign: Option<OwnerSign>, grac
         }
         _ => {}
     }
+}
+
+/// Say a step of the stop watch's start-up reads at `debug!`, if `from` to
+/// `to` is one, and whether it was (#1718 re-review). The watch's first read
+/// is judged as a check is, so on a healthy start-up it finds networkd
+/// managing a link, or managing nothing beside no `NetworkManager`; said as
+/// the check's steps, those were `info!` lines that sounded like a fallback
+/// on every start-up. A networkd already gone, and a `NetworkManager` that
+/// answers or fails to, are still said as they are anywhere else.
+fn say_start_up_step(from: Fallback, to: Fallback) -> bool {
+    match (from, to) {
+        (Fallback::CheckNetworkd { .. }, Fallback::Running) => tracing::debug!(
+            "networkd: at start-up, systemd-networkd manages a link; watching it as the link source"
+        ),
+        (Fallback::CheckNetworkd { .. }, Fallback::ReadNmForIdle) => tracing::debug!(
+            "networkd: at start-up, systemd-networkd manages none of its links (or has left one \
+             undecided through every re-read); reading NetworkManager in case it runs"
+        ),
+        (Fallback::ReadNmForIdle, Fallback::Running) => tracing::debug!(
+            "networkd: at start-up, NetworkManager is not running; watching systemd-networkd as \
+             the link source"
+        ),
+        _ => return false,
+    }
+    true
 }
 
 /// One sign [`fallback_reading`] or [`takeover_reading`] takes off its
@@ -5931,6 +5971,62 @@ mod tests {
                 "read nm @0s",
             ]
         );
+    }
+
+    /// A healthy start-up says nothing at `info!` or `warn!`: the stop
+    /// watch's first read finds networkd managing a link, or managing
+    /// nothing beside no `NetworkManager` (read, and found not running), and
+    /// says so at `debug!` (#1718 re-review). Said as the steps of a check,
+    /// those were "manages a link; keeping it as the link source", or
+    /// "reading `NetworkManager` to take its place" and "`NetworkManager` is
+    /// not running after all", on every start-up. The same steps after a
+    /// `NetworkManager` start (30 s) are a check, and still said at `info!`.
+    ///
+    /// **Falsification:** say the first read's steps as any other step
+    /// (`starting` always false) and the first two cases record `info!`
+    /// lines; keep `starting` past the first sign and the third records
+    /// one line, not three.
+    #[tokio::test(start_paused = true)]
+    async fn a_healthy_start_up_says_its_first_reading_at_debug() {
+        for (case, start) in [("managing", managing()), ("idle", idle())] {
+            let (captured, guard) = hytte_config::test_support::capture();
+            let (ended, log) = drive_fallback_over(
+                RuleIn::Now,
+                Vec::new(),
+                Ok(start),
+                Vec::new(),
+                Some(Vec::new()),
+                vec![nm_not_running()],
+                NETWORKD_STOP_GRACE * 20,
+            )
+            .await;
+            drop(guard);
+            assert_eq!(ended, None, "{case}: {log:?}");
+            let said: Vec<String> = [tracing::Level::INFO, tracing::Level::WARN]
+                .into_iter()
+                .flat_map(|level| captured.messages_at(level))
+                .collect();
+            assert!(said.is_empty(), "{case}: {said:?}");
+        }
+
+        let (captured, guard) = hytte_config::test_support::capture();
+        let (ended, log) = drive_fallback_over(
+            RuleIn::Now,
+            vec![sign(30, NM_STARTS)],
+            Ok(idle()),
+            Vec::new(),
+            Some(vec![Ok(idle())]),
+            vec![nm_not_running(), nm_not_running()],
+            NETWORKD_STOP_GRACE * 20,
+        )
+        .await;
+        drop(guard);
+        assert_eq!(ended, None, "{log:?}");
+        let infos = captured.messages_at(tracing::Level::INFO);
+        assert_eq!(infos.len(), 3, "{infos:?}");
+        assert!(infos[0].contains("NetworkManager has started"), "{infos:?}");
+        assert!(infos[1].contains("manages none of its links"), "{infos:?}");
+        assert!(infos[2].contains("not running after all"), "{infos:?}");
     }
 
     // --- a NetworkManager that starts beside a networkd that manages nothing (#1688) ---

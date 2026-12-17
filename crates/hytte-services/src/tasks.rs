@@ -84,7 +84,10 @@ pub struct Task {
     /// alone, as chrono's did. Whether a pass republishes the list compares
     /// the zone too (`needs_publish`).
     pub due: Option<jiff::ZonedDateTime>,
-    /// True when DUE was a DATE (no time-of-day).
+    /// True when DUE was a DATE (no time-of-day). `due` is then that date's
+    /// first instant in the pass's zone, so `due`'s own date is the date the
+    /// `DUE` names, whatever zone the host is in now; its "today" is read
+    /// where the host is now ([`today_for_due`], #1716).
     pub due_all_day: bool,
     /// Coarse STATUS bucket — Completed and Cancelled are dropped at
     /// parse time.
@@ -863,7 +866,9 @@ fn parse_one(
 /// [`Task`]'s equality compares a due's instant alone, as chrono's did, but
 /// since #1696 a due also carries the zone its pass read
 /// ([`fresh_system_zone`](crate::calendar::fresh_system_zone)), and
-/// [`format_due`] and the due picker read "today" in it. After a host
+/// [`format_due`] and the due picker read a timed due's "today" in it
+/// ([`today_for_due`]; a date-only due's is read where the host is now, so
+/// it does not wait for this republish, #1716). After a host
 /// time-zone change a pass reads every due at the same instant, so the two
 /// lists compared equal and the published one kept the old zone until some
 /// task changed: in the #1715 review's run, a due at 00:00 on the 17th in New
@@ -1210,26 +1215,65 @@ fn generate_uid() -> String {
 /// Format a task's due for an `AdwActionRow` subtitle. Empty string when
 /// the task has no due.
 ///
-/// "Today" is read in the zone the due itself is in (the pass's,
-/// [`fresh_system_zone`](crate::calendar::fresh_system_zone)), so "Today",
-/// "Tomorrow" and "Overdue" compare one zone's dates even just after a host
-/// time-zone change, before the next pass. Until #1696 it was chrono's
-/// `Local`, read afresh, against a date read in the offset the pass had. The
-/// first pass after a zone change republishes the list in the new zone
-/// (`needs_publish`), so a due is in the old zone for one pass at most.
+/// "Today" is [`today_for_due`] at now in the zone the host has now
+/// ([`fresh_system_zone`](crate::calendar::fresh_system_zone), reread past
+/// jiff's cache of it): for a date-only due, that zone's date; for a timed
+/// one, now's date in the due's own zone (the pass's). The first pass after
+/// a zone change republishes the list in the new zone (`needs_publish`), so
+/// a timed due is in the old zone for one pass at most. Until #1696 "today"
+/// was chrono's `Local`, read afresh, for both.
 #[must_use]
 pub fn format_due(task: &Task) -> String {
-    format_due_at(task, jiff::Timestamp::now())
+    format_due_at(
+        task,
+        &jiff::Timestamp::now().to_zoned_datetime(crate::calendar::fresh_system_zone()),
+    )
 }
 
-/// [`format_due`] at the instant `now`: "today" is `now`'s date in the due's
-/// own zone. A seam, so which zone "today" is read in can be tested without
-/// depending on the real clock.
-fn format_due_at(task: &Task, now: jiff::Timestamp) -> String {
+/// [`format_due`] at `now`, the instant in the zone the host has now: "today"
+/// is [`today_for_due`]'s. A seam, so which zone "today" is read in can be
+/// tested without depending on the real clock or the host's zone.
+fn format_due_at(task: &Task, now: &jiff::ZonedDateTime) -> String {
     let Some(due) = &task.due else {
         return String::new();
     };
-    format_due_on(task, now.to_zoned_datetime(due.time_zone().clone()).date())
+    format_due_on(task, today_for_due(due, task.due_all_day, now))
+}
+
+/// The date a due's own date is compared against as "today", at `now` (the
+/// instant in the zone the host has now): by [`format_due`] and by the due
+/// picker's seeding (`widgets::tasks` in `trollshell`), so a label and the
+/// chip the edit popover opens on agree.
+///
+/// - **Date-only** (`all_day`): `now`'s own date. Such a due names a date,
+///   not an instant; a pass holds it as that date's first instant in the zone
+///   the pass read, so `due`'s date in that zone is the date the `DUE` names,
+///   in any zone the host is in now. Comparing it against the pass's zone's
+///   today instead read a day off after a host time-zone change, until the
+///   next pass republished the list in the new zone, whenever the two zones'
+///   dates differed (#1716): with a Berlin pass's list, at 19:00 on the 16th
+///   in New York, `DUE;VALUE=DATE:20261217` read "Today" (New York's
+///   "Tomorrow"), and the edit popover saved it a day early. `main` before
+///   #1696 read chrono's `Local` afresh, which is right for these. Not the due
+///   reread in `now`'s zone either: the 17th's Berlin midnight is 18:00 on the
+///   16th in New York.
+/// - **Timed**: `now`'s date in the due's own zone. Its label carries its
+///   wall clock, which reads in that zone, so "Today, 06:00" is one zone's
+///   date and clock. After a host zone change that zone is the old one until
+///   the next pass (`needs_publish`), as #1715 left it.
+#[must_use]
+pub fn today_for_due(
+    due: &jiff::ZonedDateTime,
+    all_day: bool,
+    now: &jiff::ZonedDateTime,
+) -> jiff::civil::Date {
+    if all_day {
+        now.date()
+    } else {
+        now.timestamp()
+            .to_zoned_datetime(due.time_zone().clone())
+            .date()
+    }
 }
 
 /// [`format_due`] with "today" supplied, so the labels can be tested
@@ -1439,14 +1483,17 @@ mod tests {
             "a pass in New York republishes a list a Berlin pass published"
         );
 
-        let now: jiff::Timestamp = "2026-12-17T00:00:00Z".parse().unwrap();
+        let now = "2026-12-17T00:00:00Z"
+            .parse::<jiff::Timestamp>()
+            .unwrap()
+            .to_zoned_datetime(new_york.clone());
         assert_eq!(
-            format_due_at(&published[0], now),
+            format_due_at(&published[0], &now),
             "Today, 06:00",
             "fixture: the list the Berlin pass left reads Berlin's today"
         );
         assert_eq!(
-            format_due_at(&scanned[0], now),
+            format_due_at(&scanned[0], &now),
             "Tomorrow, 00:00",
             "the republished list reads New York's today"
         );
@@ -1468,6 +1515,199 @@ mod tests {
             !needs_publish(&pass(&cet()), &pass(&cet())),
             "one POSIX rule, parsed twice"
         );
+    }
+
+    /// The POSIX rule for New York's current clocks, [`CET`]'s
+    /// counterpart for the #1716 scenario: no tzdata needed.
+    const EST: &str = "EST5EDT,M3.2.0,M11.1.0";
+
+    /// **A date-only due reads "today" where the host is now, not in the zone
+    /// its list was published in** (#1716). The #1715 review round's
+    /// scenario: a Berlin pass published the list, the host is now in New
+    /// York at 19:00 on the 16th (01:00 on the 17th in Berlin), and no New
+    /// York pass has run yet. Each date-only due reads New York's labels from
+    /// either pass's list: the 16th "Today", the 17th "Tomorrow", the 18th
+    /// "Fri 18 Dec". Against Berlin's today, as #1715 read them, the Berlin
+    /// list said "Overdue · Yesterday", "Today" and "Tomorrow". A timed due
+    /// keeps #1715's rule, its own zone's today: the Berlin list's
+    /// `DUE:20261217T050000Z` still reads "Today, 06:00" until the New York
+    /// pass republishes it as "Tomorrow, 00:00".
+    ///
+    /// POSIX rules for both zones, so this runs without tzdata.
+    #[test]
+    fn a_date_only_due_reads_today_where_the_host_is_now() {
+        let berlin = jiff::tz::TimeZone::posix(CET).unwrap();
+        let new_york = jiff::tz::TimeZone::posix(EST).unwrap();
+        let read_in = |zone: &jiff::tz::TimeZone, line: &str| {
+            parse_one(&vtodo_with(line), "l", "L", zone).expect("a live task")
+        };
+        let now = "2026-12-17T00:00:00Z"
+            .parse::<jiff::Timestamp>()
+            .unwrap()
+            .to_zoned_datetime(new_york.clone());
+        assert_eq!(
+            (
+                now.date(),
+                now.hour(),
+                now.with_time_zone(berlin.clone()).date()
+            ),
+            (
+                jiff::civil::date(2026, 12, 16),
+                19,
+                jiff::civil::date(2026, 12, 17)
+            ),
+            "fixture: 19:00 on the 16th in New York, the 17th in Berlin"
+        );
+        let seventeenth = read_in(&berlin, "DUE;VALUE=DATE:20261217")
+            .due
+            .expect("a due");
+        assert_eq!(
+            (
+                seventeenth.date(),
+                seventeenth.with_time_zone(new_york.clone()).date()
+            ),
+            (
+                jiff::civil::date(2026, 12, 17),
+                jiff::civil::date(2026, 12, 16)
+            ),
+            "fixture: the Berlin pass's 17th is the 17th in its own zone, and the 16th reread in \
+             New York's"
+        );
+
+        for (line, want) in [
+            ("DUE;VALUE=DATE:20261216", "Today"),
+            ("DUE;VALUE=DATE:20261217", "Tomorrow"),
+            ("DUE;VALUE=DATE:20261218", "Fri 18 Dec"),
+        ] {
+            assert_eq!(
+                format_due_at(&read_in(&berlin, line), &now),
+                want,
+                "{line}, in the list the Berlin pass published"
+            );
+            assert_eq!(
+                format_due_at(&read_in(&new_york, line), &now),
+                want,
+                "{line}, in the list a New York pass publishes"
+            );
+        }
+
+        let timed = "DUE:20261217T050000Z";
+        assert_eq!(
+            format_due_at(&read_in(&berlin, timed), &now),
+            "Today, 06:00",
+            "a timed due in the Berlin pass's list still reads Berlin's today and clock"
+        );
+        assert_eq!(
+            format_due_at(&read_in(&new_york, timed), &now),
+            "Tomorrow, 00:00",
+            "a timed due in a New York pass's list"
+        );
+    }
+
+    const DUE_LABEL_CHILD: &str = "HYTTE_1716_DUE_LABEL_CHILD";
+    const DUE_LABEL_CHILD_OK: &str = "hytte-1716-due-label-child-reached-the-end";
+
+    /// A `TZif` file (RFC 8536, version 1) for a zone `utoff` seconds east of
+    /// UTC all year: no transitions, one local time type. What a re-exec'd
+    /// child's `TZ` names, so the system zone can change under a running
+    /// process without any tzdata; `calendar`'s tests write the same.
+    fn fixed_offset_tzif(utoff: i32) -> Vec<u8> {
+        let mut tzif = b"TZif".to_vec();
+        tzif.push(0); // version 1
+        tzif.extend_from_slice(&[0; 15]);
+        // isutcnt, isstdcnt, leapcnt, timecnt, typecnt, charcnt
+        for count in [0_u32, 0, 0, 0, 1, 4] {
+            tzif.extend_from_slice(&count.to_be_bytes());
+        }
+        tzif.extend_from_slice(&utoff.to_be_bytes());
+        tzif.extend_from_slice(&[0, 0]); // isdst, designation index
+        tzif.extend_from_slice(b"TST\0");
+        tzif
+    }
+
+    /// **[`format_due`] reads a date-only due's "today" in the zone the host
+    /// has now** (#1716): not in the zone the due was read in, and not in the
+    /// one jiff cached. The child runs with `TZ` naming a scratch `TZif` file
+    /// at +12:00, as `/etc/localtime` names the host's, and reads a date-only
+    /// due there (the published list). Then the file becomes −12:00, and jiff
+    /// still holds +12:00 (the child checks it). The two zones are a day apart
+    /// at every instant, so a due on −12:00's tomorrow reads "Tomorrow" only
+    /// if `format_due` rereads the zone and reads the due's today there;
+    /// either other reading says "Today". [`format_due_at`]'s own rule is
+    /// `a_date_only_due_reads_today_where_the_host_is_now`; this is the real
+    /// clock and zone read wired to it.
+    #[test]
+    fn format_due_reads_a_date_only_today_in_the_zone_the_host_has_now() {
+        let dir = tempfile::tempdir().expect("a scratch dir");
+        let zone = dir.path().join("localtime");
+        std::fs::write(&zone, fixed_offset_tzif(12 * 3_600)).expect("write the zone");
+        let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+                "tasks::tests::due_label_child",
+            ])
+            .env("TZ", &zone)
+            .env(DUE_LABEL_CHILD, &zone)
+            .output()
+            .expect("re-exec the test binary");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains(DUE_LABEL_CHILD_OK),
+            "--- stdout ---\n{stdout}\n--- stderr ---\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// The child half of the test above; a no-op outside its child. A run
+    /// that crosses midnight in −12:00 while it formats starts over.
+    #[test]
+    fn due_label_child() {
+        let Some(zone) = std::env::var_os(DUE_LABEL_CHILD) else {
+            return;
+        };
+        let zone = std::path::Path::new(&zone);
+        let offset = |hours: i32| jiff::tz::Offset::from_seconds(hours * 3_600).unwrap();
+        let published = jiff::tz::TimeZone::system();
+        assert_eq!(
+            published.to_offset(jiff::Timestamp::now()),
+            offset(12),
+            "fixture: the zone the list was read in"
+        );
+        let next = zone.with_extension("next");
+        std::fs::write(&next, fixed_offset_tzif(-12 * 3_600)).expect("write the next zone");
+        std::fs::rename(&next, zone).expect("switch the zone");
+        assert_eq!(
+            jiff::tz::TimeZone::system().to_offset(jiff::Timestamp::now()),
+            offset(12),
+            "fixture: jiff still holds the zone the list was read in"
+        );
+        let west = offset(-12).to_time_zone();
+        let today = || {
+            jiff::Timestamp::now()
+                .to_zoned_datetime(west.clone())
+                .date()
+        };
+        for _ in 0..3 {
+            let on = today();
+            let task = Task {
+                due: Some(crate::calendar::local_midnight(
+                    on.tomorrow().expect("in range"),
+                    &published,
+                )),
+                due_all_day: true,
+                ..task_with(None)
+            };
+            let label = format_due(&task);
+            if today() != on {
+                continue;
+            }
+            assert_eq!(label, "Tomorrow", "-12:00's tomorrow, read in -12:00");
+            println!("{DUE_LABEL_CHILD_OK}");
+            return;
+        }
+        panic!("the clock crossed midnight in -12:00 on three runs");
     }
 
     #[test]

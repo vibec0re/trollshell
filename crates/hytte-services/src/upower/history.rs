@@ -63,12 +63,15 @@
 //! - **The timespan is cut to 95 %** (`timespan *= 0.95f`,
 //!   `src/up-history.c:224`), so [`RATE_TIMESPAN`] and [`CHARGE_TIMESPAN`] ask
 //!   for a little more than they need.
-//! - **A resolution is a cap, not a sample rate.** A reply shorter than
-//!   `resolution` is the raw log; a longer one is averaged into about that many
-//!   time slices, split wherever the state changes
-//!   (`up_history_array_limit_resolution`, `src/up-history.c:114`); `0`
-//!   answers nothing (`:132`). [`RATE_RESOLUTION`] only bounds the reply, far
-//!   finer than a bucket; [`CHARGE_RESOLUTION`] keeps the charge log raw.
+//! - **Both series are asked for raw.** A reply shorter than `resolution` is
+//!   the log as it is (`src/up-history.c:139`); a longer one is averaged into
+//!   about that many time slices, split wherever the state changes
+//!   (`up_history_array_limit_resolution`, `:114`), and `0` answers nothing
+//!   (`:132`). The gap rule cannot read an averaged reply: it would lose the
+//!   resume's 0 W row into its neighbour's mean and read the newest slice as
+//!   a daemon-start marker (#1720 re-review, HIGH-1 and MED-1; see
+//!   [`RATE_RESOLUTION`]). So [`RATE_RESOLUTION`] and [`CHARGE_RESOLUTION`]
+//!   are `u32::MAX`, more rows than any log holds.
 //!
 //! # The discharge rate
 //!
@@ -224,16 +227,46 @@ const RATE_TIMESPAN: u32 = 91_895;
 /// `604 800 / 0.95 = 636 631.6`.
 const CHARGE_TIMESPAN: u32 = 636_632;
 
-/// `GetHistory`'s `resolution` for the rate: a bound on the reply's length
-/// (see the module docs). A battery read every 30 seconds writes at most
-/// ~3 000 rows in [`RATE_TIMESPAN`]; past 1 000 `UPower` averages them into
-/// slices of about a minute and a half, ten to a bucket.
-const RATE_RESOLUTION: u32 = 1_000;
+/// `UPower`'s fastest battery poll, in seconds: every 5 while a rate estimate
+/// needs another read (`UP_DAEMON_ESTIMATE_TIMEOUT`, `src/up-constants.h:31`;
+/// `src/up-device-battery.c:195`). A series that changes on every such read
+/// writes `timespan / 5` rows.
+const UP_DAEMON_ESTIMATE_TIMEOUT: u32 = 5;
 
-/// `GetHistory`'s `resolution` for the charge: high enough that the reply is
-/// the raw log. Charge rows come in 1 % steps, at most a few hundred a day, so
-/// [`CHARGE_TIMESPAN`] holds a few thousand at the very most.
-const CHARGE_RESOLUTION: u32 = 10_000;
+/// `GetHistory`'s `resolution` for the rate: the raw log, never averaged
+/// (#1720 re-review, HIGH-1 and MED-1). `UPower` copies a reply shorter than
+/// `resolution` as it is (`length < max_num`, `src/up-history.c:139`) and
+/// averages a longer one, time and value, into slices of about
+/// `timespan / resolution`, split only where the state changes (`:154-189`).
+/// The gap rule cannot read that:
+///
+/// - the resume's 0 W row shares its state with the reading 10 seconds after
+///   it, so the two usually share a slice, which reads their mean; with no
+///   row at or below [`DISTRUSTED_RATE`] left, the night reads as a plateau,
+///   and the rate from before the suspend stands across it;
+/// - the slicing loop's `state` starts unknown and is set only when a slice
+///   is emitted (`:123`, `:173`), so the newest row comes out alone, in the
+///   unknown state: a daemon-start marker, as this module reads rows.
+///
+/// `u32::MAX` is more rows than a log holds, so no reply is averaged. The cost
+/// is one row per change: about 3 000 a day at the 30-second read (some 70 KB
+/// on the wire, 24 bytes a row), and at most one per
+/// [`UP_DAEMON_ESTIMATE_TIMEOUT`], `91 895 / 5`, about 18 400 rows in
+/// [`RATE_TIMESPAN`].
+const RATE_RESOLUTION: u32 = u32::MAX;
+
+/// `GetHistory`'s `resolution` for the charge: the raw log, for
+/// [`RATE_RESOLUTION`]'s reasons (a marker read where there is none would
+/// end a charge reading early). Charge rows come in 1 % steps, at most a few
+/// hundred a day, so [`CHARGE_TIMESPAN`] holds a few thousand.
+const CHARGE_RESOLUTION: u32 = u32::MAX;
+
+// Neither reply is averaged, however often `UPower` writes: more rows than a
+// series written on every one of its fastest reads can hold.
+const _: () = assert!(
+    RATE_RESOLUTION > RATE_TIMESPAN / UP_DAEMON_ESTIMATE_TIMEOUT
+        && CHARGE_RESOLUTION > CHARGE_TIMESPAN / UP_DAEMON_ESTIMATE_TIMEOUT
+);
 
 /// How often the open Power drawer re-reads the history. `UPower` writes a row
 /// at most every 30 seconds on a steady battery, and a bucket is 15 minutes.
@@ -2025,8 +2058,285 @@ mod tests {
                 "no more than it needs: {kept}"
             );
         }
-        assert_eq!(Kind::Rate.request(), (91_895, 1_000));
-        assert_eq!(Kind::Charge.request(), (636_632, 10_000));
+        assert_eq!(Kind::Rate.request(), (91_895, 4_294_967_295));
+        assert_eq!(Kind::Charge.request(), (636_632, 4_294_967_295));
+    }
+
+    // ── What `GetHistory` answers (#1720 re-review, HIGH-1, MED-1) ─────────
+
+    /// `up_history_copy_array_timespan` (upower 1.91.5,
+    /// `src/up-history.c:200-232`), line for line: `timespan *= 0.95f` in
+    /// single precision, then the log walked from its newest row down to index
+    /// 1 (index 0 is never copied), keeping the rows younger than that, so the
+    /// copy is newest first. Times are compared in 64-bit signed arithmetic, as
+    /// the C's `gint64` does.
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    fn copy_timespan(log: &[HistoryRow], timespan: u32, now: u32) -> Vec<HistoryRow> {
+        if timespan == 0 {
+            return log.to_vec();
+        }
+        let timespan = (timespan as f32 * 0.95_f32) as u32;
+        (1..log.len())
+            .rev()
+            .map(|i| log[i])
+            .filter(|&(time, _, _)| i64::from(now) - i64::from(time) < i64::from(timespan))
+            .collect()
+    }
+
+    /// `up_history_array_limit_resolution` (`src/up-history.c:114-195`), line
+    /// for line, over what [`copy_timespan`] hands it (newest first): `0`
+    /// answers nothing, a copy shorter than `max_num` is answered as it is
+    /// (`:139`), and a longer one is averaged, time and value, into a new
+    /// point whenever a row is older than the next of `max_num` equal time
+    /// slices or its state differs from the point's. `state` starts unknown
+    /// and is set only when a point is emitted (`:123`, `:173`). The `guint64`
+    /// arithmetic wraps as the C's does.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+    fn limit_resolution(array: &[HistoryRow], max_num: u32) -> Vec<HistoryRow> {
+        if max_num == 0 || array.is_empty() {
+            return Vec::new();
+        }
+        let length = u32::try_from(array.len()).expect("a guint holds the length");
+        if length < max_num {
+            return array.to_vec();
+        }
+        let last = u64::from(array[array.len() - 1].0);
+        let first = u64::from(array[0].0);
+        let mut new = Vec::new();
+        let (mut state, mut time_s, mut value, mut count, mut step) =
+            (UNKNOWN, 0_u64, 0.0_f64, 0_u64, 1_u64);
+        for &(time, item_value, item_state) in array {
+            let preset = first
+                .wrapping_sub(first.wrapping_sub(last).wrapping_mul(step) / u64::from(max_num));
+            if count > 0 && (u64::from(time) < preset || item_state != state) {
+                new.push(((time_s / count) as u32, value / count as f64, state));
+                step += 1;
+                time_s = u64::from(time);
+                value = item_value;
+                state = item_state;
+                count = 1;
+            } else {
+                count += 1;
+                time_s += u64::from(time);
+                value += item_value;
+            }
+        }
+        if count > 0 {
+            new.push(((time_s / count) as u32, value / count as f64, state));
+        }
+        new
+    }
+
+    /// What `UPower` answers `GetHistory(type, timespan, resolution)` with at
+    /// `now`, from its in-memory log `log` of that series (oldest first, as it
+    /// appends): `up_history_get_data` (`src/up-history.c:238-274`), the
+    /// timespan cut and then the resolution limit. A log `UPower` holds no row
+    /// of is a refusal, which this does not model: `log` is never empty here.
+    fn upower_reply(
+        log: &[HistoryRow],
+        now: u32,
+        (timespan, resolution): (u32, u32),
+    ) -> Vec<HistoryRow> {
+        assert!(!log.is_empty(), "an empty log is a refusal");
+        limit_resolution(&copy_timespan(log, timespan, now), resolution)
+    }
+
+    /// The transcription, worked by hand. Raw, the reply is the log newest
+    /// first, without its oldest row (index 0) and without rows older than
+    /// 95 % of the timespan. Averaged, two rows become one at their mean time
+    /// and value, and the newest row comes out on its own, in the unknown
+    /// state: what this module reads as a daemon-start marker.
+    #[test]
+    fn the_transcribed_reply_is_upowers() {
+        let log: Vec<HistoryRow> = vec![
+            (0, 1.0, DISCHARGING),
+            (100, 1.0, DISCHARGING),
+            (200, 2.0, DISCHARGING),
+            (300, 3.0, DISCHARGING),
+        ];
+        assert_eq!(
+            upower_reply(&log, 300, (10_000, 4)),
+            [
+                (300, 3.0, DISCHARGING),
+                (200, 2.0, DISCHARGING),
+                (100, 1.0, DISCHARGING)
+            ]
+        );
+        assert_eq!(
+            upower_reply(&log, 300, (200, u32::MAX)),
+            [(300, 3.0, DISCHARGING), (200, 2.0, DISCHARGING)],
+            "95 % of 200 s keeps the rows after 110"
+        );
+        // Three rows at a resolution of two: slices of 100 s from the newest.
+        // The newest is emitted when the next row's state differs from the
+        // loop's unknown; the other two share a slice.
+        assert_eq!(
+            upower_reply(&log, 300, (10_000, 2)),
+            [(300, 3.0, UNKNOWN), (150, 1.5, DISCHARGING)]
+        );
+        assert!(upower_reply(&log, 300, (10_000, 0)).is_empty());
+    }
+
+    /// A day as `UPower` logs it, one row per change (`src/up-history.c:773`,
+    /// `:804`): on battery with a rate moving every 30 s for 12 h up to the
+    /// suspend at `suspend`; asleep 8 h; the resume writes its distrusted 0 W
+    /// row, then the rate moves every 30 s from 10 s later up to `now`. The
+    /// charge falls a percent every 20 min while awake: 100 % to 64 % by the
+    /// suspend, 58 % at the resume. Both logs oldest first, as `UPower` keeps
+    /// them.
+    fn a_logged_day(suspend: u32, now: u32) -> (Vec<HistoryRow>, Vec<HistoryRow>) {
+        let resume = suspend + 28_800;
+        let mut rate: Vec<HistoryRow> = (0..=1_440_u32)
+            .map(|i| {
+                (
+                    suspend - 43_200 + i * 30,
+                    8.0 + f64::from(i % 5) * 0.1,
+                    DISCHARGING,
+                )
+            })
+            .collect();
+        rate.push((resume, 0.0, DISCHARGING));
+        rate.extend(
+            (0..)
+                .map(|i: u32| {
+                    (
+                        resume + 10 + i * 30,
+                        6.0 + f64::from(i % 7) * 0.1,
+                        DISCHARGING,
+                    )
+                })
+                .take_while(|row| row.0 <= now),
+        );
+        let mut charge: Vec<HistoryRow> = (0..37_u32)
+            .map(|k| {
+                (
+                    suspend - 43_200 + k * 1_200,
+                    100.0 - f64::from(k),
+                    DISCHARGING,
+                )
+            })
+            .collect();
+        charge.extend(
+            (0..30_u32)
+                .map(|k| (resume + k * 1_200, 58.0 - f64::from(k), DISCHARGING))
+                .take_while(|row| row.0 <= now),
+        );
+        (rate, charge)
+    }
+
+    /// **Both series are asked for raw (#1720 re-review, HIGH-1).** The day
+    /// above, read the way the open drawer reads it: once a minute for an
+    /// hour, from 4 h after the resume, each read what `UPower` answers the
+    /// request [`Kind::request`] makes. The rate reply then holds some 2 000
+    /// rows. Asked raw, the night is a gap in every read.
+    ///
+    /// Asked at a resolution of 1 000 (this module's value until the
+    /// re-review), `UPower` averages the reply, the resume's 0 W row with the
+    /// reading 10 s after it, and the night reads as a plateau at the 8 W from
+    /// before the suspend in most reads: the control below.
+    ///
+    /// **Falsified** by asking the rate at 1 000 again.
+    #[test]
+    fn an_averaged_reply_would_hide_the_resume_so_it_is_asked_raw() {
+        let suspend = 1_000_000;
+        let resume = suspend + 28_800;
+        // The bucket of `Window::ending(now)` holding time `t`, before `now`.
+        let bucket_of =
+            |now: u32, t: u32| 95 - usize::try_from((now - t - 1) / 900).expect("a small index");
+        let mut averaged_drew_the_night = 0;
+        for k in 0..60_u32 {
+            let now = resume + 14_400 + k * 60;
+            let (rate_log, charge_log) = a_logged_day(suspend, now);
+            let charge = upower_reply(&charge_log, now, Kind::Charge.request());
+            let read = |rate: Vec<HistoryRow>| {
+                assemble(
+                    &[fetched("/bat0", Some(charge.clone()), Some(rate))],
+                    Window::ending(now),
+                )
+            };
+            let rate = upower_reply(&rate_log, now, Kind::Rate.request());
+            assert!(
+                rate.len() > 1_000,
+                "{} rows: past the old resolution",
+                rate.len()
+            );
+            // The buckets wholly inside the stretch: from a quarter hour
+            // after the last row before the suspend to the resume.
+            let night = bucket_of(now, suspend + 1_800)..=bucket_of(now, resume - 900);
+            let history = read(rate);
+            let bat0 = &history.batteries[0];
+            assert!(
+                bat0.rate[night.clone()].iter().all(Option::is_none),
+                "read {k}: the night is no gap in the rate: {:?}",
+                &bat0.rate[night.clone()]
+            );
+            assert!(
+                bat0.charge[night.clone()].iter().all(Option::is_none),
+                "read {k}: the night is no gap in the charge"
+            );
+
+            let averaged = read(upower_reply(
+                &rate_log,
+                now,
+                (Kind::Rate.request().0, 1_000),
+            ));
+            // The pre-suspend rate moves between 8.0 and 8.4 W.
+            if averaged.batteries[0].rate[night]
+                .iter()
+                .all(|r| r.is_some_and(|watts| watts >= 7.9))
+            {
+                averaged_drew_the_night += 1;
+            }
+        }
+        assert!(
+            averaged_drew_the_night > 30,
+            "the control: averaged, the night drew the pre-suspend rate in \
+             {averaged_drew_the_night} of 60 reads"
+        );
+    }
+
+    /// **Averaging would also stamp the newest row a marker (#1720
+    /// re-review, MED-1).** [`a_silence_up_to_now_is_read`]'s day of rows,
+    /// as `UPower` answers the request this module makes: the discharge reads
+    /// the steady 1.2 W up to now, and so does the value beside it.
+    ///
+    /// **Falsified** by asking the rate at 1 000 (the newest row is read as a
+    /// marker: the value column reads another rate, and the last buckets 0 W).
+    #[test]
+    fn the_newest_row_of_the_reply_is_a_reading() {
+        let now = 1_000_000;
+        let mut rate_log: Vec<HistoryRow> = (0..2_780_u32)
+            .map(|i| {
+                (
+                    now - 86_400 + i * 30,
+                    4.0 + f64::from(i % 7) * 0.1,
+                    DISCHARGING,
+                )
+            })
+            .filter(|row| row.0 < now - 3_000)
+            .collect();
+        rate_log.push((now - 3_000, 1.2, DISCHARGING));
+        let charge_log: Vec<HistoryRow> = (0..37_u32)
+            .map(|k| (now - 86_400 + k * 2_300, 100.0 - f64::from(k), DISCHARGING))
+            .collect();
+        let rate = upower_reply(&rate_log, now, Kind::Rate.request());
+        assert_eq!(rate.first(), Some(&(now - 3_000, 1.2, DISCHARGING)));
+        let history = assemble(
+            &[fetched(
+                "/bat0",
+                Some(upower_reply(&charge_log, now, Kind::Charge.request())),
+                Some(rate),
+            )],
+            Window::ending(now),
+        );
+        let bat0 = &history.batteries[0];
+        assert_eq!(bat0.rate_now, Some(1.2));
+        assert_eq!(bat0.rate[93..], [Some(1.2); 3], "{:?}", &bat0.rate[90..]);
+        assert!(bat0.rate.iter().all(Option::is_some), "{:?}", bat0.rate);
     }
 
     /// Slow while `UPower` answers, quick right after a pass it did not finish.

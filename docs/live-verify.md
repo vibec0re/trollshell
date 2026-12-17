@@ -186,8 +186,21 @@ range above is a floor, not a ceiling.
      The row that marks the resume is a rate row of 0 W in state 2
      (discharging) at the resume's time: within two minutes of the resume
      `upower -i …/battery_BAT0` lists it as `0.000 discharging` under
-     `History (rate):`, and later step 10's `GetHistory` call does (without
-     the `jq` filter, and with a timespan reaching back to the resume).
+     `History (rate):`. Later, read it with the call the shell makes, asked
+     **raw** as the shell asks it (a resolution of `4294967295`: at `1000` or
+     any value below the reply's length UPower averages the reply, and the
+     0 W row disappears into its neighbour's mean, #1720 re-review). This
+     prints every silence of more than 15 min in the last day, as the row
+     before it and the four after it, `[time, watts, state]`:
+
+     ```sh
+     busctl --json=short call org.freedesktop.UPower \
+       /org/freedesktop/UPower/devices/battery_BAT0 \
+       org.freedesktop.UPower.Device GetHistory suu rate 90000 4294967295 |
+       jq -c '.data[0] | sort_by(.[0]) | . as $r
+         | range(1; length) | select($r[.][0] - $r[. - 1][0] > 900)
+         | $r[. - 1:. + 4]'
+     ```
      Repeat it plugging the charger in while the laptop sleeps: the graphs
      break the same way, the Discharge graph does not draw the pre-suspend
      rate across the night, and the resume's 0 W row reads `charging` (or
@@ -249,7 +262,7 @@ range above is a floor, not a ceiling.
       ```sh
       busctl --json=short call org.freedesktop.UPower \
         /org/freedesktop/UPower/devices/battery_BAT0 \
-        org.freedesktop.UPower.Device GetHistory suu rate 4000 1000 |
+        org.freedesktop.UPower.Device GetHistory suu rate 4000 4294967295 |
         jq '[.data[0][][0]] | sort | [range(1; length) as $i | .[$i] - .[$i-1]] | max'
       ```
 

@@ -516,16 +516,17 @@ fn assert_is_the_scripted_laptop(history: &BatteryHistory) {
 }
 
 /// `GetHistory` was asked of the two batteries only, never the display
-/// device, the AC adapter or the mouse, with `("charge", 636 632, 10 000)`
-/// (seven days, raw) and `("rate", 91 895, 1 000)`, literally.
+/// device, the AC adapter or the mouse, with `("charge", 636 632, 4 294 967 295)`
+/// (seven days) and `("rate", 91 895, 4 294 967 295)`, literally: both raw
+/// (#1720 re-review, HIGH-1).
 fn assert_asked_only_the_batteries(asked: &Asked) {
     let asked = asked.lock().expect("asked");
     assert!(!asked.is_empty());
     for (path, kind, timespan, resolution) in asked.iter() {
         assert!(path == BAT0 || path == BAT1, "asked {path} for its history");
         let want = match kind.as_str() {
-            "charge" => (636_632, 10_000),
-            "rate" => (91_895, 1_000),
+            "charge" => (636_632, 4_294_967_295),
+            "rate" => (91_895, 4_294_967_295),
             other => panic!("asked for {other}"),
         };
         assert_eq!((*timespan, *resolution), want, "{kind}");
@@ -542,7 +543,8 @@ fn assert_asked_only_the_batteries(asked: &Asked) {
 ///    newest rate row.
 /// 3. It asked `GetHistory` of the two batteries only — never the display
 ///    device, the AC adapter or the mouse — with `("charge", 636 632,
-///    10 000)` (seven days, raw) and `("rate", 91 895, 1 000)`, literally.
+///    4 294 967 295)` (seven days) and `("rate", 91 895, 4 294 967 295)`,
+///    literally: both raw.
 /// 4. `UPower` going away fails the pass: the cadence goes quick and the last
 ///    history stays up. A restarted `UPower`, whose history now carries a
 ///    restart marker and reads 56 %, replaces it, with no dip to 0 %.

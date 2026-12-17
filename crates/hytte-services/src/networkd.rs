@@ -1966,7 +1966,10 @@ where
             Fallback::RecheckNetworkd { until, undecided } => {
                 timeout_at(until, next_sign(&mut items, &owner_rule, state))
                     .await
-                    .map_or(Moved::To(Fallback::CheckNetworkd { undecided }), Moved::Sign)
+                    .map_or(
+                        Moved::To(Fallback::CheckNetworkd { undecided }),
+                        Moved::Sign,
+                    )
             }
             Fallback::CheckNetworkd { undecided } => {
                 tokio::select! {
@@ -2216,9 +2219,7 @@ impl Fallback {
             Ok(links) => match networkd_manages(links) {
                 Manages::Yes => Self::Running,
                 Manages::No => Self::ReadNmForIdle,
-                Manages::NotYet if undecided >= NETWORKD_RECHECK_FAST_TRIES => {
-                    Self::ReadNmForIdle
-                }
+                Manages::NotYet if undecided >= NETWORKD_RECHECK_FAST_TRIES => Self::ReadNmForIdle,
                 Manages::NotYet => Self::RecheckNetworkd {
                     until: now + recheck_after(undecided),
                     undecided: undecided.saturating_add(1),
@@ -4564,7 +4565,13 @@ mod tests {
         let lost = NmName::Lost { until: now + grace };
         let later = now + Duration::from_secs(3);
         for (from, sign, to) in [
-            (NmName::Held, NmLost, NmName::Lost { until: later + grace }),
+            (
+                NmName::Held,
+                NmLost,
+                NmName::Lost {
+                    until: later + grace,
+                },
+            ),
             (NmName::Held, NmOwned, NmName::Held),
             (NmName::Held, NetworkdOwned, NmName::Held),
             (lost, NmLost, lost),
@@ -4583,7 +4590,11 @@ mod tests {
                 LinkBackend::NetworkManager,
                 LinkBackend::NetworkManager,
             ),
-            (lost, LinkBackend::NetworkManager, LinkBackend::NetworkManager),
+            (
+                lost,
+                LinkBackend::NetworkManager,
+                LinkBackend::NetworkManager,
+            ),
             (NmName::Gone, LinkBackend::NetworkManager, LinkBackend::None),
             (NmName::Gone, LinkBackend::None, LinkBackend::None),
         ] {
@@ -4692,7 +4703,8 @@ mod tests {
         nm: Vec<NmRead>,
         budget: Duration,
     ) -> (Option<(Vec<String>, Duration)>, Vec<String>) {
-        let (ended, log) = drive_fallback_over(rule, items, Ok(managing()), owner, None, nm, budget).await;
+        let (ended, log) =
+            drive_fallback_over(rule, items, Ok(managing()), owner, None, nm, budget).await;
         let ended = ended.map(|(handover, links, at)| {
             assert_eq!(handover, Handover::Stopped, "{log:?}");
             (links, at)

@@ -3032,7 +3032,9 @@ async fn n22_a_restarted_listen_sends_its_verdicts_on_the_same_channel() {
     // The first read failed, and at least one restart's read met no owner.
     wait_seen(&seen, LIST_LINKS, 2).await;
     assert!(
-        !verdict.has_changed().expect("listen_forever holds the sender"),
+        !verdict
+            .has_changed()
+            .expect("listen_forever holds the sender"),
         "a read that failed sent a verdict"
     );
 
@@ -3067,7 +3069,9 @@ async fn n22_a_restarted_listen_sends_its_verdicts_on_the_same_channel() {
         networkd.calls.lock().expect("calls")
     );
     assert!(
-        !verdict.has_changed().expect("listen_forever holds the sender"),
+        !verdict
+            .has_changed()
+            .expect("listen_forever holds the sender"),
         "a poll that found the same reading sent a verdict"
     );
     assert_eq!(activations(), 0, "networkd was started on the way");

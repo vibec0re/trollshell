@@ -2381,9 +2381,11 @@ where
             .unwrap_or(Moved::To(Fallback::Ask)),
             Fallback::Running => wait_running(&mut items, &owner_rule, &mut verdict).await,
             Fallback::NmAbsent => Moved::Sign(next_sign(&mut items, &owner_rule, state).await),
-            Fallback::Unsure => timeout(NETWORKD_RECHECK, next_sign(&mut items, &owner_rule, state))
-                .await
-                .map_or(Moved::To(Fallback::Ask), Moved::Sign),
+            Fallback::Unsure => {
+                timeout(NETWORKD_RECHECK, next_sign(&mut items, &owner_rule, state))
+                    .await
+                    .map_or(Moved::To(Fallback::Ask), Moved::Sign)
+            }
             Fallback::Stopped { until } | Fallback::NmFailed { until } => {
                 timeout_at(until, next_sign(&mut items, &owner_rule, state))
                     .await
@@ -5924,7 +5926,8 @@ mod tests {
             if tokio::time::Instant::now() < due {
                 tokio::time::sleep_until(due).await;
             }
-            log.borrow_mut().push(format!("verdict {manages:?} @{secs}s"));
+            log.borrow_mut()
+                .push(format!("verdict {manages:?} @{secs}s"));
             send_verdict(out, manages);
         }
         std::future::pending::<()>().await;
@@ -6238,11 +6241,7 @@ mod tests {
         assert_eq!(ended, None, "{log:?}");
         assert_eq!(
             log[2..],
-            [
-                "first read of networkd @0s",
-                "marker",
-                "read networkd @20s",
-            ]
+            ["first read of networkd @0s", "marker", "read networkd @20s"]
         );
 
         let (ended, log) = drive_fallback_with_networkd(

@@ -8253,6 +8253,62 @@ mod tests {
         }
     }
 
+    /// While `NetworkManager`'s grace period runs, the takeover watch asks
+    /// the bus nothing (the `nm == NmName::Held` guard on its question,
+    /// #1725 review, NIT 1): the grace period runs from the loss the watch
+    /// saw, and a no-owner answer would restart it there. `NetworkManager`
+    /// is lost at 55 s, so its grace period ends at 65 s:
+    ///
+    /// - a hole at 58 s reads networkd, by the `NetworkManager` rule, and
+    ///   asks nothing;
+    /// - the idle re-read at 60 s (the review's T3) reads networkd and asks
+    ///   nothing.
+    ///
+    /// Either way networkd is read again at 65 s, by the rule from no
+    /// source, and takes the list, after the one question the watch asked
+    /// when it started.
+    ///
+    /// **Falsification:** ask whenever `NetworkManager` is not
+    /// [`NmName::Gone`] (`nm != NmName::Gone` for the guard) and the hole
+    /// asks, the answer restarts the grace period there, and the list is
+    /// taken at 68 s, after two questions.
+    #[tokio::test(start_paused = true)]
+    async fn inside_networkmanagers_grace_period_the_takeover_watch_asks_nothing() {
+        for (case, items, log_want) in [
+            (
+                "a hole at 58 s",
+                vec![sign(55, NM_LOST), (58, SignalItem::Resubscribed)],
+                vec!["org.freedesktop.NetworkManager lost", "marker", "read"],
+            ),
+            (
+                "the idle re-read at 60 s",
+                vec![sign(55, NM_LOST)],
+                vec!["org.freedesktop.NetworkManager lost", "read"],
+            ),
+        ] {
+            let started = tokio::time::Instant::now();
+            let (taken, log) = drive_takeover_ruled(
+                RuleIn::Now,
+                LinkBackend::NetworkManager,
+                vec![Ok(true), Ok(false), Ok(false)],
+                at_seconds(items),
+                (0..10).map(|_| Ok(idle())).collect(),
+                NETWORKD_IDLE_RECHECK * 10,
+            )
+            .await;
+            assert_eq!(taken, Some(names(&idle())), "{case}: {log:?}");
+            assert_eq!(
+                started.elapsed(),
+                Duration::from_secs(65),
+                "{case}: {log:?}"
+            );
+            let mut want = vec!["subscribe", "rule installed", "read", "nm has owner"];
+            want.extend(log_want);
+            want.push("read");
+            assert_eq!(log, want, "{case}");
+        }
+    }
+
     // --- a networkd that stops managing its links while it runs (#1724) ---
 
     /// While networkd is the source beside a `NetworkManager` that holds its

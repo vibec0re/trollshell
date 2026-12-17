@@ -728,21 +728,37 @@ fn render(state: &State) {
     let grid_start = grid_origin(year, month);
 
     for (i, cell) in state.cells.iter().enumerate() {
-        let date = grid_start.saturating_add(i64::try_from(i).unwrap_or(0).days());
-        paint_cell(cell, date, month, today, selected, events_by_day.get(&date));
+        let date = grid_day(grid_start, i);
+        let sources = date.and_then(|date| events_by_day.get(&date));
+        paint_cell(cell, date, month, today, selected, sources);
     }
 }
 
+/// The date in cell `index` of a grid that starts at `origin`
+/// ([`grid_origin`]), or `None` past the last date jiff has (9999-12-31):
+/// December 9999's nine trailing cells, which chrono drew as 1 to 9 January
+/// 10000. They saturated to the 31st, so all ten cells were that day, each
+/// painted as one of the month's, and selecting the 31st marked all ten
+/// (#1715 review).
+fn grid_day(origin: Date, index: usize) -> Option<Date> {
+    origin.checked_add(i64::try_from(index).ok()?.days()).ok()
+}
+
+/// Paint one grid cell for `date` ([`grid_day`]). A cell past the last date
+/// jiff has (`None`) still reads 31, as the saturated date did, but stands
+/// for no date: it is painted as another month's ([`cell_classes`]), carries
+/// no dots, and a click on it does nothing.
 fn paint_cell(
     cell: &DayCell,
-    date: Date,
+    date: Option<Date>,
     viewed_month: u32,
     today: Date,
     selected: Option<Date>,
     sources: Option<&Vec<String>>,
 ) {
-    cell.date.set(Some(date));
-    cell.number.set_text(&date.day().to_string());
+    cell.date.set(date);
+    cell.number
+        .set_text(&date.unwrap_or(Date::MAX).day().to_string());
 
     for klass in [
         "ts-cal-day-today",
@@ -751,17 +767,37 @@ fn paint_cell(
     ] {
         cell.button.remove_css_class(klass);
     }
-    if year_month(date).1 != viewed_month {
-        cell.button.add_css_class("ts-cal-day-othermonth");
-    }
-    if date == today {
-        cell.button.add_css_class("ts-cal-day-today");
-    }
-    if selected == Some(date) {
-        cell.button.add_css_class("ts-cal-day-selected");
+    for klass in cell_classes(date, viewed_month, today, selected) {
+        cell.button.add_css_class(klass);
     }
 
     repaint_dots(&cell.dots, sources);
+}
+
+/// The state classes [`paint_cell`] gives the cell for `date` in the grid of
+/// `viewed_month`: another month's day, today, the selected day. A cell past
+/// the last date jiff has (`None`, [`grid_day`]) is another month's and is
+/// never today or selected, so selecting the real 9999-12-31 marks one cell.
+fn cell_classes(
+    date: Option<Date>,
+    viewed_month: u32,
+    today: Date,
+    selected: Option<Date>,
+) -> Vec<&'static str> {
+    let Some(date) = date else {
+        return vec!["ts-cal-day-othermonth"];
+    };
+    let mut classes = Vec::with_capacity(3);
+    if year_month(date).1 != viewed_month {
+        classes.push("ts-cal-day-othermonth");
+    }
+    if date == today {
+        classes.push("ts-cal-day-today");
+    }
+    if selected == Some(date) {
+        classes.push("ts-cal-day-selected");
+    }
+    classes
 }
 
 fn repaint_dots(dots: &gtk::Box, sources: Option<&Vec<String>>) {
@@ -1358,6 +1394,49 @@ mod tests {
         // June 2026 starts on a Monday.
         let origin = grid_origin(2026, 6);
         assert_eq!(origin, date(2026, 6, 1));
+    }
+
+    /// **December 9999's cells past the last date stand for none** (#1715
+    /// review): the grid runs from Monday 29 November to the 31st in 33
+    /// cells, and the nine after it would be January 10000, which jiff has
+    /// no date for. They saturated to the 31st and were painted as the
+    /// month's own, so selecting the 31st marked all ten. Now they are
+    /// another month's and never today or selected, and only the real 31st
+    /// is marked. Every other month has a date in every cell, the first one
+    /// jiff has (−9999-01-01, a Monday) included.
+    #[test]
+    fn the_grid_cells_past_the_last_date_are_another_months_and_never_selected() {
+        let last = date(9999, 12, 31);
+        let origin = grid_origin(9999, 12);
+        let days: Vec<Option<Date>> = (0..42).map(|i| grid_day(origin, i)).collect();
+        assert_eq!(days[0], Some(date(9999, 11, 29)), "fixture");
+        assert_eq!(days[32], Some(last), "fixture");
+        assert!(days[33..].iter().all(Option::is_none), "{days:?}");
+
+        let classes: Vec<Vec<&str>> = days
+            .iter()
+            .map(|day| cell_classes(*day, 12, last, Some(last)))
+            .collect();
+        assert_eq!(classes[0], ["ts-cal-day-othermonth"]);
+        assert_eq!(classes[31], Vec::<&str>::new());
+        assert_eq!(classes[32], ["ts-cal-day-today", "ts-cal-day-selected"]);
+        for (i, past_the_end) in classes.iter().enumerate().skip(33) {
+            assert_eq!(past_the_end, &["ts-cal-day-othermonth"], "cell {i}");
+        }
+        let selected = classes
+            .iter()
+            .filter(|c| c.contains(&"ts-cal-day-selected"))
+            .count();
+        assert_eq!(selected, 1, "only the real 31st is selected");
+
+        for (year, month) in [(2026, 12), (9999, 11), (-9999, 1)] {
+            let origin = grid_origin(year, month);
+            assert!(
+                (0..42).all(|i| grid_day(origin, i).is_some()),
+                "{year}-{month}"
+            );
+        }
+        assert_eq!(grid_origin(-9999, 1), date(-9999, 1, 1), "a Monday");
     }
 
     /// **Weekday numbering is unchanged (#1696)**: chrono's

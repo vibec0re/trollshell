@@ -2936,11 +2936,11 @@ async fn n21_a_device_that_comes_and_goes_moves_the_list_at_most_once_a_minute()
     );
     // A sampler 200 ms apart can see two switches up to that much closer
     // than they were.
-    let minute = super::NETWORKD_IDLE_RECHECK - Duration::from_secs(1);
+    let minute = super::NETWORKD_IDLE_RECHECK.saturating_sub(Duration::from_secs(1));
     for pair in switches.windows(2) {
         let ((was_at, was), (at, to)) = (pair[0], pair[1]);
         assert!(
-            at - was_at >= minute,
+            at.saturating_sub(was_at) >= minute,
             "the list moved to {was:?} at {was_at:?} and to {to:?} at {at:?}, less than a \
              minute apart (the device came back at {back_at:?}): {switches:?}"
         );

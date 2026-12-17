@@ -582,14 +582,15 @@ pub(crate) fn unrecorded(unread: &[(u32, u32)], window: Window) -> Vec<f64> {
 /// `UPower` was not reading ([`unrecorded`]). A bucket it read none of is a
 /// gap (`None`) in either series.
 ///
-/// The charge is each covered bucket's mean, with a straight line across a
-/// stretch with no row (a plateau) and the last reading held after the last
-/// row; it starts at its first reading rather than holding that back to the
-/// window's start. With no bucket covered there is no charge to draw, and it
-/// is empty. The rate is each bucket's mean over the part of it `UPower` read,
-/// uncovered seconds there counting as no discharge, so a rate history
-/// `UPower` answered with nothing in the window (a battery docked all day)
-/// draws 0 W.
+/// The charge is each covered bucket's mean, filled by [`fill_gaps`]
+/// between the stretches `UPower` was not reading: a straight line across a
+/// stretch with no row (a plateau), and the last reading held up to a gap or
+/// the window's end; it starts at its first reading rather than holding that
+/// back to the window's start. With no bucket covered there is no charge to
+/// draw, and it is empty. The rate is each bucket's mean over the part of it
+/// `UPower` read, uncovered seconds there counting as no discharge, so a rate
+/// history `UPower` answered with nothing in the window (a battery docked all
+/// day) draws 0 W.
 pub(crate) fn finish(
     kind: Kind,
     coverage: &[Coverage],
@@ -608,44 +609,62 @@ pub(crate) fn finish(
             })
             .collect(),
         Kind::Charge if !coverage.iter().any(|c| c.covered()) => Vec::new(),
-        Kind::Charge => fill_gaps(
-            &coverage
+        Kind::Charge => {
+            let means: Vec<Option<f64>> = coverage
                 .iter()
                 .map(|c| c.covered().then(|| c.integral / c.seconds))
-                .collect::<Vec<_>>(),
-        )
-        .into_iter()
-        .enumerate()
-        .map(|(i, mean)| mean.filter(|_| unread(i) < full))
-        .collect(),
+                .collect();
+            let read: Vec<bool> = (0..coverage.len()).map(|i| unread(i) < full).collect();
+            fill_gaps(&means, &read)
+        }
     }
 }
 
-/// `means` with every `None` after the first value filled: between two values
-/// on the straight line joining them, after the last with that value. Before
-/// the first value it stays `None`: a line starts where its readings start.
-fn fill_gaps(means: &[Option<f64>]) -> Vec<Option<f64>> {
-    let known: Vec<(usize, f64)> = means
-        .iter()
-        .enumerate()
-        .filter_map(|(i, m)| m.map(|v| (i, v)))
-        .collect();
-    let mut out = Vec::with_capacity(means.len());
-    let mut after = 0;
-    for i in 0..means.len() {
-        while after < known.len() && known[after].0 < i {
-            after += 1;
+/// `means`, filled in every bucket `read` says `UPower` read, and `None` (a
+/// gap) in every other.
+///
+/// The read buckets fall into runs between the gaps, and each run is filled
+/// on its own (#1720 review), so no line reaches across a gap to bend the
+/// buckets on either side of it: between two values on the straight line
+/// joining them, and after a run's last value with that value, up to the gap.
+/// Before a run's first value it holds the last value before the gap: the
+/// reading that stood, since `UPower` writes a charge row on a resume only
+/// when the charge moved. Before the first value of all it stays `None`: a
+/// line starts where its readings start.
+fn fill_gaps(means: &[Option<f64>], read: &[bool]) -> Vec<Option<f64>> {
+    let is_read = |i: usize| read.get(i).copied().unwrap_or(true);
+    let mut out = vec![None; means.len()];
+    // The last value before the run being filled.
+    let mut held = None;
+    let mut start = 0;
+    while start < means.len() {
+        if !is_read(start) {
+            start += 1;
+            continue;
         }
-        let value = match (after.checked_sub(1).map(|b| known[b]), known.get(after)) {
-            (_, Some(&(at, v))) if at == i => Some(v),
-            (Some((lo, a)), Some(&(hi, b))) => {
-                let t = crate::cast::usize_to_f64(i - lo) / crate::cast::usize_to_f64(hi - lo);
-                Some((b - a).mul_add(t, a))
+        let end = (start..means.len())
+            .find(|&i| !is_read(i))
+            .unwrap_or(means.len());
+        let known: Vec<(usize, f64)> = (start..end)
+            .filter_map(|i| means[i].map(|v| (i, v)))
+            .collect();
+        let mut after = 0;
+        for (i, slot) in out.iter_mut().enumerate().take(end).skip(start) {
+            while after < known.len() && known[after].0 < i {
+                after += 1;
             }
-            (Some((_, a)), None) => Some(a),
-            (None, _) => None,
-        };
-        out.push(value);
+            *slot = match (after.checked_sub(1).map(|b| known[b]), known.get(after)) {
+                (_, Some(&(at, v))) if at == i => Some(v),
+                (Some((lo, a)), Some(&(hi, b))) => {
+                    let t = crate::cast::usize_to_f64(i - lo) / crate::cast::usize_to_f64(hi - lo);
+                    Some((b - a).mul_add(t, a))
+                }
+                (Some((_, a)), None) => Some(a),
+                (None, _) => held,
+            };
+        }
+        held = known.last().map(|&(_, v)| v).or(held);
+        start = end;
     }
     out
 }
@@ -1248,7 +1267,10 @@ mod tests {
     #[test]
     fn gaps_fill_by_kind() {
         assert_eq!(
-            fill_gaps(&[None, Some(80.0), None, None, Some(50.0), None]),
+            fill_gaps(
+                &[None, Some(80.0), None, None, Some(50.0), None],
+                &[true; 6]
+            ),
             vec![
                 None,
                 Some(80.0),
@@ -1326,6 +1348,75 @@ mod tests {
                 night.bucket
             ),
             vec![Some(90.0), Some(90.0), None, None, Some(60.0)]
+        );
+    }
+
+    /// **The charge holds its reading up to a gap (#1720 review, NIT).** Awake
+    /// and discharging from 0, with the rate moving every 30 s and the charge
+    /// at 90 % with no whole percent gone before the suspend at 2 400 s; asleep
+    /// until 15 300 s, when the resume writes its 0 W row and a charge row at
+    /// 83 %. The awake buckets read 90 % right up to the break, not a slope
+    /// toward the 83 % on its far side; and with no charge row at the resume
+    /// (the charge had not moved), the reading before the gap stands on after
+    /// it until the next row.
+    ///
+    /// **Falsified** by filling the charge across the whole window before
+    /// masking the gaps (`90, 89.6, 89.2, 88.8` before the break).
+    #[test]
+    fn the_charge_holds_its_reading_up_to_a_gap() {
+        let w = Window {
+            end: 18_000,
+            bucket: 900,
+            buckets: 20,
+        };
+        let moving = |from: u32, to: u32| {
+            (0..)
+                .map(move |i: u32| from + i * 30)
+                .take_while(move |t| *t <= to)
+                .map(|t| (t, 6.0 + f64::from(t / 30 % 5) * 0.1, DISCHARGING))
+        };
+        let mut rate: Vec<HistoryRow> = moving(0, 2_400).collect();
+        rate.push((15_300, 0.0, DISCHARGING));
+        rate.extend(moving(15_330, 18_000));
+        let drawn = |charge: &[HistoryRow]| {
+            let stretches = unread(&rate, charge);
+            finish(
+                Kind::Charge,
+                &resample(charge, Kind::Charge, w, &stretches),
+                &unrecorded(&stretches, w),
+                w.bucket,
+            )
+        };
+        let mut want = vec![Some(90.0); 4];
+        want.extend([None; 13]);
+        want.extend([Some(83.0); 3]);
+        assert_eq!(
+            drawn(&[(0, 90.0, DISCHARGING), (15_300, 83.0, DISCHARGING)]),
+            want
+        );
+        // No charge row at the resume: 90 % stands until 89 % at 16 200.
+        let mut want = vec![Some(90.0); 4];
+        want.extend([None; 13]);
+        want.extend([Some(90.0), Some(89.0), Some(89.0)]);
+        assert_eq!(
+            drawn(&[(0, 90.0, DISCHARGING), (16_200, 89.0, DISCHARGING)]),
+            want
+        );
+        // The fill itself: a run's end holds; a run's start holds the value
+        // before the gap.
+        assert_eq!(
+            fill_gaps(
+                &[Some(90.0), None, None, None, Some(60.0)],
+                &[true, true, false, false, true]
+            ),
+            [Some(90.0), Some(90.0), None, None, Some(60.0)]
+        );
+        assert_eq!(
+            fill_gaps(
+                &[Some(90.0), None, None, Some(80.0)],
+                &[true, false, true, true]
+            ),
+            [Some(90.0), None, Some(90.0), Some(80.0)]
         );
     }
 

@@ -201,6 +201,14 @@ range above is a floor, not a ceiling.
          | range(1; length) | select($r[.][0] - $r[. - 1][0] > 900)
          | $r[. - 1:. + 4]'
      ```
+
+     For the suspend, the row before is the last reading before it and the
+     0 W row must be among the four after it, within a minute of the first
+     (`RESUME_LATENESS`): usually it is the first, but a battery uevent read
+     before logind's resume signal can put a real reading ahead of it (#1720
+     re-review, LOW-2). Record on #1667 which came first and how many seconds
+     apart; a 0 W row more than a minute after the first row after the night
+     draws the night as the rate before the suspend.
      Repeat it plugging the charger in while the laptop sleeps: the graphs
      break the same way, the Discharge graph does not draw the pre-suspend
      rate across the night, and the resume's 0 W row reads `charging` (or

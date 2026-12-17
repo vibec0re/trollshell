@@ -119,7 +119,13 @@
 //!     ([`DISTRUSTED_RATE`] or less; `src/up-device-battery.c:262-265`,
 //!     `:355-358`). That row is recorded in the state the battery woke in:
 //!     discharging on battery, or charging or full if it was plugged in
-//!     while asleep, and either way the battery was not being read.
+//!     while asleep, and either way the battery was not being read. It need
+//!     not be the first row after the night: a battery uevent the resume
+//!     raised can be read before logind's signal reaches `UPower`, writing a
+//!     real reading first, so the 0 W row counts up to [`RESUME_LATENESS`]
+//!     (a minute) after the row that ends the silence (#1720 re-review,
+//!     LOW-2), unless the silence opened at 0 W itself (an estimate's
+//!     plateau; see [`RESUME_LATENESS`]).
 //!
 //!   Neither row is a stop's alone, though. `UPower` writes the same
 //!   distrusted 0 W while it reads on, whenever it re-reads every
@@ -155,13 +161,15 @@
 //! - **Drawn as a break although `UPower` was reading:** a discharging rate
 //!   that held one value for more than [`MAX_HOLD`] before a suspend breaks
 //!   from [`MAX_HOLD`] after its last row rather than from the suspend; and
-//!   such a plateau breaks across itself when what ends it is
+//!   such a plateau (one that opened above 0 W) breaks across itself when
+//!   what ends it, or what follows its end within [`RESUME_LATENESS`], is
 //!   - an AC plug-in, whose distrusted rate is the same 0 W a resume writes;
 //!   - a device removal, down to a Bluetooth mouse disconnecting, which
 //!     writes that 0 W too (above): the one cost here that needs neither a
 //!     charger nor a suspend, so an idle laptop on battery can show a break
 //!     while it was awake;
-//!   - a `systemctl restart upower`.
+//!
+//!   or when a `systemctl restart upower` ends it.
 //!
 //! The shell does not watch logind's `PrepareForSleep` to tell these apart
 //! (`idle_notify` does, for the relock): it sees only the sleeps that happen
@@ -314,6 +322,31 @@ const STATE_DISCHARGING: u32 = 2;
 /// resume, since the resume left it no earlier read to estimate from
 /// (`:147-150`).
 const DISTRUSTED_RATE: f64 = 0.01;
+
+/// How long after the read that ends a silence the resume's 0 W row can
+/// still come, in seconds (#1720 re-review, LOW-2). Only logind's
+/// `PrepareForSleep(false)` makes `UPower` write it
+/// (`src/linux/up-backend.c:857-868`), but the battery `change` uevent a
+/// resume raises is read as it arrives (`UP_REFRESH_EVENT`,
+/// `src/linux/up-enumerator-udev.c:370`): the suspend pauses only the poll
+/// (`src/up-daemon.c:1025`, `:1087-1092`). When that uevent is handled first,
+/// the first row after the night is a real reading and the 0 W row follows
+/// it, as many seconds later as logind's signal lags. A minute is generous
+/// for that lag.
+///
+/// What the minute costs: a plug-in or a device removal (which write the
+/// same 0 W, see the module docs) up to a minute after a discharging plateau
+/// ends breaks that plateau too. It is granted only to a silence whose own
+/// row read above [`DISTRUSTED_RATE`] ([`shows_a_break`]): `UPower`'s
+/// estimate for a battery that reports no rate sits at 0 W while the energy
+/// reading does not move (`src/up-device-battery.c:174-178`), which on a gauge
+/// that reports only a percentage (the energy is inferred from it, `:309-311`)
+/// is for as long as the percentage holds; it reads a rate at the step and 0 W
+/// again at the next read, 30 seconds on (its reference is the newest read at
+/// least 15 seconds old, `:117-135`). Such a silence, opened at 0 W, keeps the
+/// one-second read; and a resume after a 0 W row writes no row of its own to
+/// find, since its 0 W changes nothing.
+const RESUME_LATENESS: u32 = 60;
 
 /// One `GetHistory` row as `UPower` sends it (`a(udu)`): the unix time in
 /// seconds, the value, and the `UpDeviceState` it was recorded in.
@@ -566,13 +599,20 @@ pub(crate) fn resample(
     out
 }
 
-/// Whether the read that wrote the rows at `at` shows that `UPower` had not
-/// been reading the battery before it (see the module docs' "Gaps"): it wrote
-/// a daemon-start marker, in either series, or the rate `UPower` writes on a
-/// resume, [`DISTRUSTED_RATE`] or less. That row is recorded in whatever
-/// state the battery wakes in: discharging on battery, but charging, full or
-/// waiting to charge if it was plugged in while asleep, and a suspend on
-/// battery is as unread either way.
+/// Whether the rows from `at` on, `at` being the first row after a silence
+/// that followed a discharging rate row reading `opened`, show that `UPower`
+/// had not been reading the battery before them (see the module docs'
+/// "Gaps"):
+///
+/// - a daemon-start marker, in either series, in the read at `at`;
+/// - the rate `UPower` writes on a resume, [`DISTRUSTED_RATE`] or less, from
+///   `at` to [`RESUME_LATENESS`] after it, since a uevent's read can come
+///   first; or in the read at `at` alone when `opened` was itself
+///   [`DISTRUSTED_RATE`] or less (an estimate's 0 W plateau, which reads 0 W
+///   again within the minute after its next step). That row is recorded in
+///   whatever state the battery wakes in: discharging on battery, but
+///   charging, full or waiting to charge if it was plugged in while asleep,
+///   and a suspend on battery is as unread either way.
 ///
 /// A read is the rows stamped in the second of `at` or the one after it:
 /// `UPower` writes a read's charge row and then its rate row, each stamped
@@ -580,14 +620,20 @@ pub(crate) fn resample(
 /// `up_history_item_set_time_to_present`,
 /// `libupower-glib/up-history-item.c:117-125`), so a second can turn between
 /// the two.
-fn shows_a_break(at: u32, rate: &[HistoryRow], charge: &[HistoryRow]) -> bool {
+fn shows_a_break(at: u32, opened: f64, rate: &[HistoryRow], charge: &[HistoryRow]) -> bool {
     let of_the_read = |time: u32| (at..=at.saturating_add(1)).contains(&time);
+    let lateness = if opened > DISTRUSTED_RATE {
+        RESUME_LATENESS
+    } else {
+        1
+    };
+    let of_the_resume = |time: u32| (at..=at.saturating_add(lateness)).contains(&time);
     rate.iter()
         .chain(charge)
         .any(|&(time, _, state)| of_the_read(time) && state == STATE_UNKNOWN)
         || rate
             .iter()
-            .any(|&(time, value, _)| of_the_read(time) && value <= DISTRUSTED_RATE)
+            .any(|&(time, value, _)| of_the_resume(time) && value <= DISTRUSTED_RATE)
 }
 
 /// The stretches `UPower` was not reading this battery, as `(from, until)`
@@ -601,8 +647,9 @@ fn shows_a_break(at: u32, rate: &[HistoryRow], charge: &[HistoryRow]) -> bool {
 ///   [`MAX_HOLD`] after that row to the next row. Only such a row opens one:
 ///   a silence after any other row, and any silence in the charge, is taken
 ///   for a plateau.
-/// - **The break:** the read that ends the silence shows that `UPower` had
-///   stopped reading ([`shows_a_break`]): a daemon start, or a resume. A
+/// - **The break:** the read that ends the silence, or the resume's row up to
+///   [`RESUME_LATENESS`] after it, shows that `UPower` had stopped reading
+///   ([`shows_a_break`]): a daemon start, or a resume. A
 ///   silence ended by anything else was a discharging rate that held one
 ///   value while `UPower` read it all along (#1720 review, MED-1). A silence
 ///   with no row after it is never a stretch: it runs up to now, and `UPower`
@@ -613,10 +660,10 @@ pub(crate) fn unread(rate: &[HistoryRow], charge: &[HistoryRow]) -> Vec<(u32, u3
     let mut out: Vec<(u32, u32)> = rate
         .iter()
         .filter(|&&(_, value, state)| state == STATE_DISCHARGING && value.is_finite())
-        .filter_map(|&(time, _, _)| {
+        .filter_map(|&(time, opened, _)| {
             let next = *times.get(times.partition_point(|&t| t <= time))?;
             let from = time.saturating_add(MAX_HOLD);
-            (next > from && shows_a_break(next, rate, charge)).then_some((from, next))
+            (next > from && shows_a_break(next, opened, rate, charge)).then_some((from, next))
         })
         .collect();
     out.sort_unstable();
@@ -1631,13 +1678,13 @@ mod tests {
     /// is the row a silence follows, and the rate moving again ends it: read
     /// all along. The same 0 W after a silence is the resume's distrusted rate
     /// (`:262-265`, `:355-358`): not read. The bound is `UPower`'s own trust
-    /// threshold, 0.01 W (`:352`), and the rows of one read can straddle a
-    /// second (`src/up-device.c:211-213`).
+    /// threshold, 0.01 W (`:352`), and the resume's row can come up to
+    /// `RESUME_LATENESS` after the row that ends the silence, not later.
     ///
     /// **Falsified** by reading any 0 W row as a resume (the estimate's
     /// plateau breaks), by reading none as one (the suspend draws as a line),
     /// or by matching the resume only in the second of the row that ends the
-    /// silence (the straddled read draws as a line).
+    /// silence (the rate row 2 s after the charge row draws as a line).
     #[test]
     fn a_low_rate_is_a_resume_only_after_a_silence() {
         // A 0 W estimate 30 s after a moving reading, then nothing until the
@@ -1676,11 +1723,14 @@ mod tests {
             vec![0.0; 6],
             "after a charging row a silence is a plateau, whatever ends it"
         );
-        // The resume's charge row, and its rate row a second later.
+        // The resume's charge row, and its rate row a second later, or up to
+        // `RESUME_LATENESS` later, but not after that.
         let charge: Vec<HistoryRow> = vec![(3_600, 79.0, DISCHARGING)];
         for (late, want) in [
             (1, vec![0.0, 900.0, 900.0, 900.0, 0.0, 0.0]),
-            (2, vec![0.0; 6]),
+            (2, vec![0.0, 900.0, 900.0, 900.0, 0.0, 0.0]),
+            (60, vec![0.0, 900.0, 900.0, 900.0, 0.0, 0.0]),
+            (61, vec![0.0; 6]),
         ] {
             let rate: Vec<HistoryRow> =
                 vec![(0, 1.5, DISCHARGING), (3_600 + late, 0.0, DISCHARGING)];
@@ -1747,6 +1797,89 @@ mod tests {
             unread_seconds(&rate, &[], day()),
             vec![0.0, 900.0, 600.0, 0.0, 0.0, 0.0]
         );
+    }
+
+    /// **A uevent read before the resume (#1720 re-review, LOW-2).** On battery
+    /// at 8 W, asleep, and the battery's `change` uevent read before logind's
+    /// resume signal: the first row after the night is a real 6.9 W, and the
+    /// resume's distrusted 0 W comes 3 s later, then 6.8 W. The night is still
+    /// a gap in both series, and does not draw 8 W.
+    ///
+    /// **Falsified** by matching the resume's row only in the read that ends
+    /// the silence (the night reads 8 W and the charge slopes across it).
+    #[test]
+    fn a_uevent_read_before_the_resume_still_breaks() {
+        let night = Window {
+            end: 4_500,
+            bucket: 900,
+            buckets: 5,
+        };
+        let rate: Vec<HistoryRow> = vec![
+            (0, 8.0, DISCHARGING),
+            (3_600, 6.9, DISCHARGING),
+            (3_603, 0.0, DISCHARGING),
+            (3_613, 6.8, DISCHARGING),
+        ];
+        let charge: Vec<HistoryRow> = vec![(0, 90.0, DISCHARGING), (3_600, 60.0, DISCHARGING)];
+        assert_eq!(unread(&rate, &charge), [(900, 3_600)]);
+        let history = assemble(&[fetched("/bat0", Some(charge), Some(rate))], night);
+        let bat0 = &history.batteries[0];
+        assert_eq!(bat0.charge, [Some(90.0), None, None, None, Some(60.0)]);
+        assert_eq!(bat0.rate[..4], [Some(8.0), None, None, None]);
+        assert!(bat0.rate[4].is_some_and(|w| w < 6.9), "{:?}", bat0.rate[4]);
+    }
+
+    /// **An accepted cost of `RESUME_LATENESS` (#1720 re-review, LOW-2): a
+    /// plug-in up to a minute after a plateau ends breaks the plateau.** A
+    /// steady 1.8 W for 40 min ends with the rate moving, the laptop awake;
+    /// the charger goes in `after` seconds later, and `UPower` writes the
+    /// distrusted 0 W a resume writes, recorded charging. Within the minute it
+    /// reads as a resume after the plateau, past it as a plug-in.
+    #[test]
+    fn a_plug_in_within_a_minute_of_a_plateau_ending_breaks_it_an_accepted_cost() {
+        for (after, want) in [
+            (5, vec![(900, 2_400)]),
+            (30, vec![(900, 2_400)]),
+            (60, vec![(900, 2_400)]),
+            (61, vec![]),
+        ] {
+            let rate: Vec<HistoryRow> = vec![
+                (0, 1.8, DISCHARGING),
+                (2_400, 1.7, DISCHARGING),
+                (2_400 + after, 0.0, CHARGING),
+                (2_415 + after, 25.0, CHARGING),
+            ];
+            assert_eq!(unread(&rate, &[]), want, "plugged in {after} s after");
+        }
+    }
+
+    /// **An estimate's return to 0 W is no resume.** A battery that reports
+    /// no rate of its own, with a gauge that reports only a percentage, at a
+    /// low draw: `UPower`'s estimate reads 0 W while the percentage holds
+    /// (`src/up-device-battery.c:174-178`, `:309-311`), a rate at the step,
+    /// and 0 W again at the next read 30 s later (its reference is the newest
+    /// read at least 15 s old, `:117-135`). That 0 W is within
+    /// `RESUME_LATENESS` of the step, but the silence opened at 0 W, so only
+    /// the step's own read can end it in a break, and it does not.
+    ///
+    /// **Falsified** by granting every silence the minute (the idle hour is a
+    /// gap after every percent).
+    #[test]
+    fn an_estimates_return_to_zero_after_a_step_is_no_resume() {
+        let rate: Vec<HistoryRow> = vec![
+            (0, 0.0, DISCHARGING),
+            (2_400, 120.0, DISCHARGING),
+            (2_430, 0.0, DISCHARGING),
+            (4_800, 120.0, DISCHARGING),
+            (4_830, 0.0, DISCHARGING),
+        ];
+        let charge: Vec<HistoryRow> = vec![
+            (0, 80.0, DISCHARGING),
+            (2_400, 79.0, DISCHARGING),
+            (4_800, 78.0, DISCHARGING),
+        ];
+        let stretches = unread(&rate, &charge);
+        assert!(stretches.is_empty(), "{stretches:?}");
     }
 
     /// A silence after a rate row in any other state is a plateau, whatever

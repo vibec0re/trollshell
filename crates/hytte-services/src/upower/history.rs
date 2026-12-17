@@ -158,6 +158,9 @@
 //!     since the discharging row that would start it is not in the reply;
 //!   - a battery whose rate history `UPower` refused;
 //!   - a suspend short enough that its unrecorded part fills no whole bucket.
+//!   - a night of suspend-then-hibernate, if each of its hourly estimation
+//!     wakes writes a reading: the parts of the night between them are then
+//!     drawn as a line (inferred from the mode's design, not measured).
 //! - **Drawn as a break although `UPower` was reading:** a discharging rate
 //!   that held one value for more than [`MAX_HOLD`] before a suspend breaks
 //!   from [`MAX_HOLD`] after its last row rather than from the suspend; and
@@ -168,6 +171,10 @@
 //!     writes that 0 W too (above): the one cost here that needs neither a
 //!     charger nor a suspend, so an idle laptop on battery can show a break
 //!     while it was awake;
+//!   - any other rate row at or below [`DISTRUSTED_RATE`] within
+//!     [`RESUME_LATENESS`] after the plateau: a short accidental suspend that
+//!     starts just after it, or a 0 W pending-charge reading from an
+//!     underpowered USB-C charger;
 //!
 //!   or when a `systemctl restart upower` ends it.
 //!
@@ -258,10 +265,12 @@ const RATE_TIMESPAN: u32 = 91_895;
 /// `604 800 / 0.95 = 636 631.6`.
 const CHARGE_TIMESPAN: u32 = 636_632;
 
-/// `UPower`'s fastest battery poll, in seconds: every 5 while a rate estimate
-/// needs another read (`UP_DAEMON_ESTIMATE_TIMEOUT`, `src/up-constants.h:31`;
-/// `src/up-device-battery.c:195`). A series that changes on every such read
-/// writes `timespan / 5` rows.
+/// `UPower`'s usual fastest battery poll, in seconds: every 5 while a rate
+/// estimate needs another read (`UP_DAEMON_ESTIMATE_TIMEOUT`,
+/// `src/up-constants.h:31`; `src/up-device-battery.c:195`). A series that
+/// changes on every such read writes `timespan / 5` rows. It is typical, not a
+/// hard limit: the poll is 1 second after an AC change or while the state is
+/// unknown (`src/up-constants.h:29-30`), and a uevent read is not throttled.
 const UP_DAEMON_ESTIMATE_TIMEOUT: u32 = 5;
 
 /// `GetHistory`'s `resolution` for the rate: the raw log, never averaged
@@ -283,13 +292,18 @@ const UP_DAEMON_ESTIMATE_TIMEOUT: u32 = 5;
 /// is one row per change: about 3 000 a day at the 30-second read (some 70 KB
 /// on the wire, 24 bytes a row), and at most one per
 /// [`UP_DAEMON_ESTIMATE_TIMEOUT`], `91 895 / 5`, about 18 400 rows in
-/// [`RATE_TIMESPAN`].
+/// [`RATE_TIMESPAN`] (typical, for the reason above; `u32::MAX` is above any
+/// of these counts).
 const RATE_RESOLUTION: u32 = u32::MAX;
 
 /// `GetHistory`'s `resolution` for the charge: the raw log, for
 /// [`RATE_RESOLUTION`]'s reasons (a marker read where there is none would
-/// end a charge reading early). Charge rows come in 1 % steps, at most a few
-/// hundred a day, so [`CHARGE_TIMESPAN`] holds a few thousand.
+/// end a charge reading early). Charge rows come in 1 % steps on most
+/// batteries, at most a few hundred a day, so [`CHARGE_TIMESPAN`] holds a few
+/// thousand. Not on all: a `MacBook` computes a fractional percentage
+/// (`src/linux/up-enumerator-udev.c:117`, `src/up-device-battery.c:330`), a
+/// row on nearly every read, about 20 000 charge rows a week. `u32::MAX` is
+/// above that too.
 const CHARGE_RESOLUTION: u32 = u32::MAX;
 
 // Neither reply is averaged, however often `UPower` writes: more rows than a
@@ -342,9 +356,11 @@ const DISTRUSTED_RATE: f64 = 0.01;
 /// it, as many seconds later as logind's signal lags. A minute is generous
 /// for that lag.
 ///
-/// What the minute costs: a plug-in or a device removal (which write the
-/// same 0 W, see the module docs) up to a minute after a discharging plateau
-/// ends breaks that plateau too. It is granted only to a silence whose own
+/// What the minute costs: any rate row at or below [`DISTRUSTED_RATE`] (0.01 W)
+/// within a minute after a discharging plateau ends breaks that plateau too:
+/// a plug-in or a device removal (which write the same 0 W, see the module
+/// docs), a short accidental suspend that starts just after the plateau, and a
+/// 0 W pending-charge reading from an underpowered USB-C charger. It is granted only to a silence whose own
 /// row read above [`DISTRUSTED_RATE`] ([`shows_a_break`]): `UPower`'s
 /// estimate for a battery that reports no rate sits at 0 W while the energy
 /// reading does not move (`src/up-device-battery.c:174-178`), which on a gauge

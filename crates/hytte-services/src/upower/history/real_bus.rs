@@ -202,6 +202,8 @@ struct FakeDevice {
     rate: Option<Vec<HistoryRow>>,
     /// The live `Percentage` property.
     percentage: f64,
+    /// The `NativePath` property: the kernel's name for the device.
+    native_path: &'static str,
     asked: Asked,
     leave: Leave,
 }
@@ -226,6 +228,11 @@ impl FakeDevice {
     #[zbus(property)]
     fn percentage(&self) -> f64 {
         self.percentage
+    }
+
+    #[zbus(property)]
+    fn native_path(&self) -> String {
+        self.native_path.to_owned()
     }
 
     async fn get_history(
@@ -339,6 +346,7 @@ async fn fake_upower(
         charge,
         rate,
         percentage: 42.0,
+        native_path: path.rsplit_once('_').map_or("", |(_, name)| name),
         asked: asked.clone(),
         leave: if path == BAT0 {
             leave.clone()
@@ -452,6 +460,9 @@ fn assert_is_the_scripted_laptop(history: &BatteryHistory) {
     let paths: Vec<&str> = history.batteries.iter().map(|b| b.path.as_str()).collect();
     assert_eq!(paths, [BAT0, BAT1]);
     let (bat0, bat1) = (&history.batteries[0], &history.batteries[1]);
+    // Each battery's `NativePath`, read with the pass's `GetAll`.
+    assert_eq!(bat0.native_path.as_deref(), Some("BAT0"));
+    assert_eq!(bat1.native_path.as_deref(), Some("BAT1"));
     let len = bat0.charge.len();
     assert!(
         (12..=13).contains(&len),
@@ -765,6 +776,7 @@ async fn a_week_old_plateau_draws_the_live_percentage_over_a_real_bus() {
                 charge: Some(vec![]),
                 rate: Some(vec![]),
                 percentage: 83.0,
+                native_path: "BAT0",
                 asked: asked.clone(),
                 leave: Leave::default(),
             },

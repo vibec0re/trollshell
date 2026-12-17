@@ -292,6 +292,13 @@ pub struct BatteryTrace {
     /// `/org/freedesktop/UPower/devices/battery_BAT0`: what identifies the
     /// battery across reads, whatever order `EnumerateDevices` lists it in.
     pub path: String,
+    /// The kernel's name for the battery, `UPower`'s `NativePath` (`BAT0`,
+    /// `cw2015-battery`): for a power supply, the device's own name
+    /// (`up_native_get_native_path`, `src/linux/up-native.c:55-56`), which
+    /// the object path spells differently (`battery_cw2015_battery`,
+    /// `src/up-device.c:455-470`). `None` when `UPower` sent none, or an empty
+    /// one.
+    pub native_path: Option<String>,
     /// Charge in percent, oldest first. Empty when `UPower` answered no charge
     /// history for this battery.
     pub charge: Vec<Option<f64>>,
@@ -691,6 +698,10 @@ pub(crate) struct Fetched {
     /// start from (see [`seed_from_live`]). `None` when the property is
     /// missing or not a number.
     pub(crate) live_charge: Option<f64>,
+    /// The battery's `NativePath`, from the same `GetAll`
+    /// ([`BatteryTrace::native_path`]). `None` when it is missing, not a
+    /// string, or empty.
+    pub(crate) native_path: Option<String>,
 }
 
 /// The charge rows to lay over `window`: `rows` as `UPower` sent them, plus,
@@ -734,6 +745,7 @@ pub(crate) fn assemble(fetched: &[Fetched], window: Window) -> BatteryHistory {
     /// One battery's two series laid over the whole window.
     struct Laid<'a> {
         path: &'a str,
+        native_path: Option<&'a str>,
         charge: Option<Vec<Coverage>>,
         rate: Option<Vec<Coverage>>,
         rate_now: Option<f64>,
@@ -760,6 +772,7 @@ pub(crate) fn assemble(fetched: &[Fetched], window: Window) -> BatteryHistory {
             );
             Laid {
                 path: f.path.as_str(),
+                native_path: f.native_path.as_deref(),
                 charge: f.charge.as_deref().map(|rows| {
                     resample(
                         &seed_from_live(rows, f.live_charge, window),
@@ -801,6 +814,7 @@ pub(crate) fn assemble(fetched: &[Fetched], window: Window) -> BatteryHistory {
             };
             Some(BatteryTrace {
                 path: l.path.to_owned(),
+                native_path: l.native_path.map(str::to_owned),
                 charge: draw(&l.charge, Kind::Charge),
                 rate: draw(&l.rate, Kind::Rate),
                 rate_now: l.rate_now,
@@ -964,6 +978,7 @@ where
             charge,
             rate,
             live_charge: property::<f64>(&props, "Percentage"),
+            native_path: property::<String>(&props, "NativePath").filter(|name| !name.is_empty()),
         });
     }
     Some(out)
@@ -1733,6 +1748,7 @@ mod tests {
             charge,
             rate,
             live_charge: None,
+            native_path: None,
         }
     }
 
@@ -1844,12 +1860,14 @@ mod tests {
             vec![
                 BatteryTrace {
                     path: "/bat0".to_owned(),
+                    native_path: None,
                     charge: vec![Some(50.0); 4],
                     rate: vec![Some(4.0); 4],
                     rate_now: Some(4.0),
                 },
                 BatteryTrace {
                     path: "/bat1".to_owned(),
+                    native_path: None,
                     charge: vec![None, None, Some(90.0), Some(90.0)],
                     rate: vec![None, None, Some(0.0), Some(0.0)],
                     rate_now: Some(0.0),

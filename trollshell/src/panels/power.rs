@@ -382,13 +382,12 @@ fn trailing_number(name: &str) -> Option<usize> {
 /// next free one (or, with every slot taken, shares the one it wanted).
 fn palette_slots(history: &BatteryHistory) -> Vec<(&str, usize)> {
     let slots = BATTERY_PALETTE.len();
-    let mut paths: Vec<&str> = history.batteries.iter().map(|b| b.path.as_str()).collect();
-    paths.sort_unstable();
+    let batteries = by_path(history);
     let mut unnumbered = 0;
-    let wanted: Vec<(Option<usize>, usize)> = paths
+    let wanted: Vec<(Option<usize>, usize)> = batteries
         .iter()
-        .map(|path| {
-            let number = trailing_number(battery_name(path));
+        .map(|battery| {
+            let number = trailing_number(battery_name(battery));
             let want = number.unwrap_or_else(|| {
                 unnumbered += 1;
                 unnumbered - 1
@@ -397,7 +396,7 @@ fn palette_slots(history: &BatteryHistory) -> Vec<(&str, usize)> {
         })
         .collect();
     let mut taken = vec![false; slots];
-    let mut chosen = vec![0; paths.len()];
+    let mut chosen = vec![0; batteries.len()];
     for numbered in [true, false] {
         for (index, &(number, want)) in wanted.iter().enumerate() {
             if number.is_some() != numbered {
@@ -411,7 +410,19 @@ fn palette_slots(history: &BatteryHistory) -> Vec<(&str, usize)> {
             chosen[index] = slot;
         }
     }
-    paths.into_iter().zip(chosen).collect()
+    batteries
+        .into_iter()
+        .map(|battery| battery.path.as_str())
+        .zip(chosen)
+        .collect()
+}
+
+/// `history`'s batteries in the order of their device paths: the legend's, and
+/// the value column's.
+fn by_path(history: &BatteryHistory) -> Vec<&BatteryTrace> {
+    let mut batteries: Vec<&BatteryTrace> = history.batteries.iter().collect();
+    batteries.sort_by(|a, b| a.path.cmp(&b.path));
+    batteries
 }
 
 fn rgba([r, g, b]: [u8; 3]) -> gdk::RGBA {
@@ -423,12 +434,26 @@ fn rgba([r, g, b]: [u8; 3]) -> gdk::RGBA {
     )
 }
 
-/// What the legend calls a battery: the kernel's name for it (`BAT0`), the
-/// last part of the device path, which `UPower` builds as `battery_` and the
-/// last component of the device's sysfs path (`up_device_compute_object_path`,
-/// `src/up-device.c:441-471` in upower 1.91.5). A path of another shape is
-/// named by its last component.
-fn battery_name(path: &str) -> &str {
+/// What the drawer calls a battery: the kernel's name for it, `UPower`'s
+/// `NativePath` (`BAT0`, `cw2015-battery`; [`BatteryTrace::native_path`]),
+/// its last component should it ever be a path (#1720 review, NIT). Without
+/// one, the name read back out of the device path ([`path_name`]).
+fn battery_name(battery: &BatteryTrace) -> &str {
+    battery
+        .native_path
+        .as_deref()
+        .and_then(|native| native.rsplit('/').next())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| path_name(&battery.path))
+}
+
+/// The kernel's name as far as the device path keeps it: its last part, which
+/// `UPower` builds as `battery_` and the last component of the native path,
+/// with `-`, `.`, `:` and `@` rewritten (`up_device_compute_object_path`,
+/// `src/up-device.c:441-471` in upower 1.91.5), so `battery_cw2015_battery`
+/// for `cw2015-battery`. A path of another shape is named by its last
+/// component.
+fn path_name(path: &str) -> &str {
     let last = path.rsplit('/').next().unwrap_or(path);
     last.strip_prefix("battery_")
         .filter(|name| !name.is_empty())
@@ -442,11 +467,14 @@ fn legend(history: &BatteryHistory) -> Vec<(String, [u8; 3])> {
     if history.batteries.len() < 2 {
         return Vec::new();
     }
-    let mut paths: Vec<&str> = history.batteries.iter().map(|b| b.path.as_str()).collect();
-    paths.sort_unstable();
-    paths
+    by_path(history)
         .into_iter()
-        .map(|path| (battery_name(path).to_owned(), battery_color(history, path)))
+        .map(|battery| {
+            (
+                battery_name(battery).to_owned(),
+                battery_color(history, &battery.path),
+            )
+        })
         .collect()
 }
 
@@ -678,6 +706,7 @@ mod history_text_tests {
     fn trace(path: &str, charge: &[f64], rate: &[f64], rate_now: Option<f64>) -> BatteryTrace {
         BatteryTrace {
             path: path.to_owned(),
+            native_path: None,
             charge: some(charge),
             rate: some(rate),
             rate_now,
@@ -738,6 +767,7 @@ mod history_text_tests {
         let history = BatteryHistory {
             batteries: vec![BatteryTrace {
                 path: "/bat0".to_owned(),
+                native_path: None,
                 charge: vec![Some(90.0), None, Some(60.0), None],
                 rate: vec![None, None, None, None],
                 rate_now: Some(0.0),
@@ -964,24 +994,59 @@ mod history_text_tests {
         );
     }
 
-    /// The name is the device path's last part without `UPower`'s `battery_`
-    /// prefix; any other path is named by its last part.
+    /// The name is the kernel's, `UPower`'s `NativePath` (#1720 review, NIT):
+    /// `cw2015-battery` reads `cw2015-battery`, not the device path's
+    /// `cw2015_battery`. Without one, or with an empty one, it is the device
+    /// path's last part without `UPower`'s `battery_` prefix, and any other
+    /// path is named by its last part.
+    ///
+    /// **Falsified** by naming a battery by its device path alone (the first
+    /// case reads `cw2015_battery`).
     #[test]
     fn a_battery_is_named_by_its_kernel_name() {
-        assert_eq!(battery_name(BAT0), "BAT0");
+        let named = |path: &str, native: Option<&str>| BatteryTrace {
+            native_path: native.map(str::to_owned),
+            ..trace(path, &[50.0], &[], None)
+        };
+        let cw = "/org/freedesktop/UPower/devices/battery_cw2015_battery";
+        let name = |path, native| battery_name(&named(path, native)).to_owned();
+        assert_eq!(name(cw, Some("cw2015-battery")), "cw2015-battery");
+        assert_eq!(name(cw, None), "cw2015_battery");
+        assert_eq!(name(BAT0, Some("")), "BAT0");
+        assert_eq!(name(BAT0, Some("/sys/class/power_supply/BAT0")), "BAT0");
         assert_eq!(
-            battery_name("/org/freedesktop/UPower/devices/battery_CMB1"),
+            name("/org/freedesktop/UPower/devices/battery_CMB1", None),
             "CMB1"
         );
         assert_eq!(
-            battery_name("/org/freedesktop/UPower/devices/ups_hiddev0"),
+            name("/org/freedesktop/UPower/devices/ups_hiddev0", None),
             "ups_hiddev0"
         );
         assert_eq!(
-            battery_name("/org/freedesktop/UPower/devices/battery_"),
+            name("/org/freedesktop/UPower/devices/battery_", None),
             "battery_"
         );
-        assert_eq!(battery_name("bat0"), "bat0");
+        assert_eq!(name("bat0", None), "bat0");
+    }
+
+    /// The colour slot reads the same name: a battery whose `NativePath`
+    /// ends in a number takes that slot whatever its device path says.
+    #[test]
+    fn the_colour_reads_the_kernel_name() {
+        let history = BatteryHistory {
+            batteries: vec![
+                trace(BAT0, &[50.0, 50.0], &[], None),
+                BatteryTrace {
+                    native_path: Some("BAT2".to_owned()),
+                    ..trace("/org/freedesktop/UPower/devices/battery_x", &[50.0], &[], None)
+                },
+            ],
+            span: Duration::from_mins(30),
+        };
+        assert_eq!(
+            battery_color(&history, "/org/freedesktop/UPower/devices/battery_x"),
+            BATTERY_PALETTE[2]
+        );
     }
 }
 
@@ -1027,6 +1092,7 @@ mod history_row_tests {
     fn battery(path: &str, charge: f64) -> BatteryTrace {
         BatteryTrace {
             path: path.to_owned(),
+            native_path: None,
             charge: vec![Some(charge); 12],
             rate: vec![Some(0.0); 12],
             rate_now: Some(0.0),
@@ -1204,6 +1270,7 @@ mod history_row_tests {
         let history = Mutable::new(BatteryHistory {
             batteries: vec![BatteryTrace {
                 path: "/bat0".to_owned(),
+                native_path: None,
                 charge: vec![Some(57.0); 12],
                 rate: vec![Some(0.0), Some(0.0), Some(1.6)],
                 rate_now: Some(8.0),
@@ -1279,6 +1346,7 @@ mod history_row_tests {
         let history = Mutable::new(BatteryHistory {
             batteries: vec![BatteryTrace {
                 path: "/bat0".to_owned(),
+                native_path: None,
                 charge: vec![Some(57.0); 12],
                 rate: Vec::new(),
                 rate_now: None,

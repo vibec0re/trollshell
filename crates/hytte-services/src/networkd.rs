@@ -149,7 +149,11 @@
 //! `NetworkManager` that answers. Until the #1718 review it was the source
 //! again unread, so a `NetworkManager` that started inside networkd's
 //! restart gap (a `nixos-rebuild switch` that enables `NetworkManager` and
-//! restarts networkd) left the list on a networkd that manages nothing.
+//! restarts networkd) left the list on a networkd that manages nothing. A
+//! hole in the watch's subscription reads networkd the same way, wherever
+//! the watch is, since networkd may have come back inside it; until the
+//! review's re-review a hole while networkd was away only asked for its
+//! owner, and such a networkd was the source again unread.
 //!
 //! **Without `NetworkManager`.** If `NetworkManager` is not running, the
 //! panel stays as it was before #1688: networkd's last links, marked
@@ -232,8 +236,8 @@
 //! it over again by the takeover rule (above).
 //!
 //! The watch acts on `NetworkManager` *taking* its name, and also reads
-//! networkd as a check does when it starts and after a hole while networkd
-//! runs (#1718 review). So a `NetworkManager` that took its name before the
+//! networkd as a check does when it starts and after a hole (#1718 review
+//! and its re-review). So a `NetworkManager` that took its name before the
 //! watch's rule was in place, that was already running when an inconclusive
 //! probe kept networkd, or that started inside a hole in the subscription is
 //! read too. One that starts on a bus that refuses the rule is not seen
@@ -1877,13 +1881,14 @@ enum Handover {
 ///   manages a link puts the watch back to waiting for a loss, and a later
 ///   loss starts a new grace period;
 /// - a marker (`Resubscribed`, `Lagged`) is a hole an owner change may have
-///   fallen into. While networkd runs it reads networkd's links, as a check
-///   does (#1718 review, LOW-3): the read answers whether networkd has an
-///   owner, and a `NetworkManager` that started inside the hole is read if
-///   networkd manages nothing. Anywhere else it asks the bus whether
-///   networkd's name has an owner (`has_owner`): a networkd still without
-///   one then starts a new grace period, since when it stopped is no longer
-///   known;
+///   fallen into. Wherever the watch is, it reads networkd's links, as a
+///   check does: the read answers whether networkd has an owner, a networkd
+///   that came back inside the hole is read like any networkd that came
+///   back, and a `NetworkManager` that started inside it is read if
+///   networkd manages nothing (#1718 review, LOW-3; its re-review, LOW 1,
+///   for a hole while networkd is away, which asked only for its owner
+///   before). A networkd still away then starts a new grace period, since
+///   when it stopped is no longer known;
 /// - on a bus that has not installed the rule (#1713 review, LOW-3), the
 ///   first read goes out after [`NETWORKD_RECHECK`] without it, a
 ///   running networkd's owner is asked again every [`NETWORKD_RECHECK`],
@@ -2115,11 +2120,12 @@ fn say_failed_read(e: &hytte_bus::BusError, next: Fallback, latches: &mut NmFail
 /// `NetworkManager`, and so what it waits for next.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Fallback {
-    /// Ask the bus whether networkd's name has an owner: after a hole in the
-    /// subscription while networkd is away, and on a timer while networkd
-    /// runs on a bus without the watch's rule. It asks at once, and takes no
-    /// sign. (The watch starts with a read of networkd's links since the
-    /// #1718 review.)
+    /// Ask the bus whether networkd's name has an owner: on a timer while
+    /// networkd runs on a bus without the watch's rule, and again after a
+    /// question the bus did not answer ([`Fallback::Unsure`]). It asks at
+    /// once, and takes no sign. (The watch starts with a read of networkd's
+    /// links since the #1718 review, and a hole anywhere reads them since its
+    /// re-review: a read answers whether networkd has an owner too.)
     Ask,
     /// The bus did not answer that: ask again after [`NETWORKD_RECHECK`], or
     /// on the next sign.
@@ -2295,11 +2301,20 @@ impl Fallback {
             //   change lost in a hole), so it starts over at once, counting
             //   from 0; a hole needs no question of its own there, for the
             //   same reason.
-            // - A hole while networkd runs: an owner change may have gone
-            //   missing, `NetworkManager` starting among them, which is read
-            //   if networkd manages nothing (#1718 review, LOW-3). Until the
-            //   review this asked only for networkd's owner, and such a
-            //   `NetworkManager` waited for its next start.
+            // - A hole, wherever the watch is: an owner change may have gone
+            //   missing, networkd's or `NetworkManager`'s. The read answers
+            //   whether networkd has an owner too, so it covers what asking
+            //   would, and it reads a networkd that came back inside the
+            //   hole, which is a networkd nobody has read (below). A networkd
+            //   still away starts a new grace period from that read, since
+            //   when it stopped is no longer known. While networkd runs, a
+            //   `NetworkManager` that started inside the hole is read if
+            //   networkd manages nothing (#1718 review, LOW-3). Until the
+            //   re-review (LOW 1) a hole anywhere but `Running` only asked
+            //   for networkd's owner, and a networkd back inside it went
+            //   straight back to `Running`, unread: beside a
+            //   `NetworkManager` that started in its restart gap, the list
+            //   stayed on a networkd that manages nothing.
             // - networkd back after a stop, whether within the grace period
             //   or after it: a networkd nobody has read. One that manages a
             //   link is the source again, and `NetworkManager` is not read;
@@ -2314,13 +2329,16 @@ impl Fallback {
                 _,
             )
             | (Self::Running | Self::Unsure, OwnerSign::NmOwned)
-            | (Self::Running, OwnerSign::Hole)
+            | (_, OwnerSign::Hole)
             | (
                 Self::Stopped { .. } | Self::ReadNm | Self::NmAbsent | Self::NmFailed { .. },
                 OwnerSign::NetworkdOwned,
             ) => Self::CheckNetworkd { undecided: 0 },
-            // What was known may be stale: ask again.
-            (_, OwnerSign::Hole) | (Self::Ask | Self::Unsure, _) => Self::Ask,
+            // The bus has not said whether networkd has an owner: ask again.
+            // Only the timer of a watch without its rule asks (`Ask`), and
+            // an owner change reaches such a watch only once the rule has
+            // landed, which is a hole first.
+            (Self::Ask | Self::Unsure, _) => Self::Ask,
             // networkd changing hands while it runs, with no loss seen.
             (_, OwnerSign::NetworkdOwned) => Self::Running,
             // `NetworkManager` has started since it was found not running,
@@ -2364,10 +2382,19 @@ fn say_fallback_step(from: Fallback, to: Fallback, sign: Option<OwnerSign>, grac
                  whether it manages one"
             );
         }
-        (Fallback::Running, Fallback::CheckNetworkd { .. }, Some(OwnerSign::Hole)) => {
+        (
+            Fallback::Running
+            | Fallback::Unsure
+            | Fallback::Stopped { .. }
+            | Fallback::ReadNm
+            | Fallback::NmAbsent
+            | Fallback::NmFailed { .. },
+            Fallback::CheckNetworkd { .. },
+            Some(OwnerSign::Hole),
+        ) => {
             tracing::info!(
                 "networkd: the watch may have missed an owner change; reading systemd-networkd's \
-                 links to see whether it still runs and manages one"
+                 links to see whether it runs and manages one"
             );
         }
         (Fallback::Stopped { .. }, Fallback::CheckNetworkd { .. }, _) => tracing::info!(
@@ -5077,23 +5104,22 @@ mod tests {
         );
     }
 
-    /// A marker is a hole an owner change may have fallen into. While
-    /// networkd runs, the watch reads networkd's links, as a check (#1718
-    /// review, LOW-3): a networkd gone by then starts a grace period from
-    /// that read; one that manages a link is waited on as before; one that
-    /// manages nothing is a networkd beside which a `NetworkManager` may
-    /// have started inside the hole, so `NetworkManager` is read and takes
-    /// the list. Anywhere else the watch asks the bus whether networkd has
-    /// an owner, and a bus that cannot say is asked again
-    /// [`NETWORKD_RECHECK`] later.
+    /// A marker is a hole an owner change may have fallen into. Wherever the
+    /// watch is, it reads networkd's links, as a check (#1718 review, LOW-3;
+    /// its re-review, LOW 1, for a networkd that is away): a networkd gone by
+    /// then starts a grace period from that read; one that manages a link is
+    /// waited on as before; one that manages nothing is a networkd beside
+    /// which a `NetworkManager` may have started inside the hole, so
+    /// `NetworkManager` is read and takes the list. The bus is never asked
+    /// for networkd's owner: the read answers that.
     ///
     /// **Falsification:** ignore markers and the first case does not end;
     /// send a hole while networkd runs to `Ask` (the rule before the review)
     /// and the first three cases ask for an owner the script does not have;
-    /// never ask again after an unanswered question and the last case asks
-    /// once.
+    /// send a hole while networkd is away to `Ask` (the rule before the
+    /// re-review) and the last case does.
     #[tokio::test(start_paused = true)]
-    async fn a_hole_reads_a_running_networkd_and_asks_the_bus_otherwise() {
+    async fn a_hole_reads_networkd_wherever_the_watch_is() {
         let (ended, log) = drive_fallback_with_networkd(
             vec![(20, SignalItem::Resubscribed)],
             Vec::new(),
@@ -5167,16 +5193,26 @@ mod tests {
             ["read networkd @20s", "read nm @20s"]
         );
 
-        // A hole while networkd is away asks for its owner, and a bus that
-        // cannot say is asked again 10 s later.
-        let (ended, log) = drive_fallback(
+        // A hole while networkd is away reads it too, and a networkd still
+        // away starts a new grace period from that read: `NetworkManager` is
+        // read 10 s after the hole, not after the loss.
+        let (ended, log) = drive_fallback_with_networkd(
             vec![sign(30, LOST), (35, SignalItem::Resubscribed)],
-            vec![Err(timed_out()), Ok(true)],
             Vec::new(),
+            vec![not_running()],
+            vec![nm_links()],
             NETWORKD_STOP_GRACE * 20,
         )
         .await;
-        assert_eq!(ended, None, "{log:?}");
+        assert_eq!(
+            ended,
+            Some((
+                Handover::Stopped,
+                vec!["nm0".to_owned()],
+                Duration::from_secs(45)
+            )),
+            "{log:?}"
+        );
         assert_eq!(
             log,
             [
@@ -5185,10 +5221,59 @@ mod tests {
                 "first read of networkd @0s",
                 "org.freedesktop.network1 lost",
                 "marker",
-                "has owner @35s",
-                "has owner @45s",
+                "read networkd @35s",
+                "read nm @45s",
             ]
         );
+    }
+
+    /// networkd stops (30 s), `NetworkManager` starts in its restart gap
+    /// (31 s), and networkd comes back managing nothing (32 s), but its
+    /// owner change falls into a hole in the subscription. The hole reads
+    /// networkd, finds it back and managing nothing, and `NetworkManager`
+    /// takes the list at 32 s, as it does when networkd's return is seen
+    /// (the control). Until the #1718 re-review (LOW 1) the hole asked for
+    /// networkd's owner, which the bus answered `true`, and the watch went
+    /// back to `Running` with networkd unread: the list stayed on a
+    /// networkd that manages nothing, beside a running `NetworkManager`.
+    /// The re-review's scratch test S1, made permanent.
+    ///
+    /// **Falsification:** send `(Stopped, Hole)` to `Ask` again and the hole
+    /// case never ends: the bus answers that networkd has an owner, and
+    /// neither networkd nor `NetworkManager` is read.
+    #[tokio::test(start_paused = true)]
+    async fn a_networkd_back_inside_a_hole_after_a_stop_is_read() {
+        for (case, back) in [
+            ("control", sign(32, BACK).1),
+            ("a hole", SignalItem::Resubscribed),
+        ] {
+            let (ended, log) = drive_fallback_with_networkd(
+                vec![sign(30, LOST), sign(31, NM_STARTS), (32, back)],
+                // What the bus would answer, were it asked.
+                vec![Ok(true)],
+                vec![Ok(idle())],
+                vec![nm_links()],
+                NETWORKD_STOP_GRACE * 20,
+            )
+            .await;
+            assert_eq!(
+                ended,
+                Some((
+                    Handover::ManagesNothing,
+                    vec!["nm0".to_owned()],
+                    Duration::from_secs(32)
+                )),
+                "{case}: the list stayed on a networkd that manages nothing beside a running \
+                 NetworkManager: {log:?}"
+            );
+            assert_eq!(
+                log.iter()
+                    .filter(|l| l.starts_with("read") || l.starts_with("has owner"))
+                    .collect::<Vec<_>>(),
+                ["read networkd @32s", "read nm @32s"],
+                "{case}"
+            );
+        }
     }
 
     /// A networkd that takes its name back while `NetworkManager` is being
@@ -5228,34 +5313,45 @@ mod tests {
     /// gone starts the grace period, and `NetworkManager` is read at its end
     /// (#1713 review, LOW-3).
     ///
+    /// A question the bus does not answer is asked again
+    /// [`NETWORKD_RECHECK`] later (`Unsure`); until the #1718 re-review a
+    /// hole while networkd was away asked it too, and its case pinned this.
+    ///
     /// **Falsification:** wait for the rule with no deadline and nothing is
     /// read (`["subscribe"]`); drop the timer from the `Running` wait and
-    /// the record stops at the first read.
+    /// the record stops at the first read; never ask again after an
+    /// unanswered question and the second case stops at its first question.
     #[tokio::test(start_paused = true)]
     async fn a_stop_watch_whose_rule_never_lands_asks_on_a_timer() {
-        let (ended, log) = drive_fallback_ruled(
-            RuleIn::Never,
-            Vec::new(),
-            vec![Ok(true), Ok(false)],
-            vec![nm_links()],
-            NETWORKD_STOP_GRACE * 20,
-        )
-        .await;
-        assert_eq!(
-            ended,
-            Some((vec!["nm0".to_owned()], Duration::from_secs(40))),
-            "{log:?}"
-        );
-        assert_eq!(
-            log,
-            [
-                "subscribe",
-                "first read of networkd @10s",
-                "has owner @20s",
-                "has owner @30s",
-                "read nm @40s",
-            ]
-        );
+        for (case, owner) in [
+            ("answered", vec![Ok(true), Ok(false)]),
+            ("unanswered first", vec![Err(timed_out()), Ok(false)]),
+        ] {
+            let (ended, log) = drive_fallback_ruled(
+                RuleIn::Never,
+                Vec::new(),
+                owner,
+                vec![nm_links()],
+                NETWORKD_STOP_GRACE * 20,
+            )
+            .await;
+            assert_eq!(
+                ended,
+                Some((vec!["nm0".to_owned()], Duration::from_secs(40))),
+                "{case}: {log:?}"
+            );
+            assert_eq!(
+                log,
+                [
+                    "subscribe",
+                    "first read of networkd @10s",
+                    "has owner @20s",
+                    "has owner @30s",
+                    "read nm @40s",
+                ],
+                "{case}"
+            );
+        }
     }
 
     /// A rule that lands after the deadline is a hole: an owner change
@@ -6129,13 +6225,16 @@ mod tests {
     /// check of networkd where it used to change nothing, and the three
     /// steps of that check. Since the #1718 review networkd taking its name
     /// back after a stop starts that check too, where it used to go straight
-    /// back to `Running`.
+    /// back to `Running`, and since its re-review a hole anywhere starts it,
+    /// where a hole while networkd was away asked for networkd's owner.
     ///
     /// **Falsification:** each arm of `Fallback::on_sign` and
     /// `Fallback::after_asking` changed fails its row here; restore the old
     /// `(Running, NmOwned) → Running` and its row does, and the old
     /// `(Stopped, NetworkdOwned) → Running` and its row does, and the old
-    /// `(Running, Hole) → Ask` and its row does.
+    /// `(Running, Hole) → Ask` and its row does, and the old hole → `Ask`
+    /// anywhere else and the five rows of a hole after a stop or in `Unsure`
+    /// do.
     #[test]
     fn the_fallback_rule() {
         use OwnerSign::{Hole, NetworkdLost, NetworkdOwned, NmLost, NmOwned};
@@ -6217,19 +6316,20 @@ mod tests {
             (stopped, NetworkdOwned, check),
             (stopped, NetworkdLost, stopped),
             (stopped, NmOwned, stopped),
-            (stopped, Hole, Fallback::Ask),
+            (stopped, Hole, check),
             (Fallback::ReadNm, NetworkdOwned, check),
             (Fallback::ReadNm, NmOwned, Fallback::ReadNm),
             (Fallback::ReadNm, NetworkdLost, Fallback::ReadNm),
-            (Fallback::ReadNm, Hole, Fallback::Ask),
+            (Fallback::ReadNm, Hole, check),
             (Fallback::NmAbsent, NmOwned, Fallback::ReadNm),
             (Fallback::NmAbsent, NetworkdOwned, check),
             (Fallback::NmAbsent, NetworkdLost, Fallback::NmAbsent),
-            (Fallback::NmAbsent, Hole, Fallback::Ask),
+            (Fallback::NmAbsent, Hole, check),
             (failed, NmOwned, Fallback::ReadNm),
             (failed, NetworkdOwned, check),
             (failed, NetworkdLost, failed),
-            (failed, Hole, Fallback::Ask),
+            (failed, Hole, check),
+            (Fallback::Unsure, Hole, check),
             (Fallback::Unsure, NetworkdOwned, Fallback::Ask),
             (Fallback::Unsure, NetworkdLost, Fallback::Ask),
         ] {

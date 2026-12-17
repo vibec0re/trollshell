@@ -1491,9 +1491,10 @@ async fn n7_the_probe_prefers_networkd_only_when_it_manages_a_link() {
 // ── #1688: a networkd that stops mid-session ────────────────────────────────
 
 /// The stop watch asking the bus whether networkd's name has an owner, as
-/// [`monitor`] records it: after a hole while networkd is away, and every
-/// `NETWORKD_RECHECK` while networkd runs on a bus without the watch's rule
-/// (n14). Until the #1718 review it was also the watch's first question.
+/// [`monitor`] records it: every `NETWORKD_RECHECK` while networkd runs on a
+/// bus without the watch's rule (n14). Until the #1718 review it was also
+/// the watch's first question, and until its re-review what a hole while
+/// networkd was away asked.
 const NETWORKD_HAS_OWNER: &str = "org.freedesktop.DBus NameHasOwner org.freedesktop.network1";
 
 /// Wait until the stop watch has read networkd's links for the first time,

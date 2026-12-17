@@ -4811,7 +4811,13 @@ mod tests {
         // LOW 3).
         assert_eq!(
             log,
-            ["subscribe", "rule installed", "read", "nm has owner", "read"]
+            [
+                "subscribe",
+                "rule installed",
+                "read",
+                "nm has owner",
+                "read"
+            ]
         );
         assert_eq!(started.elapsed(), NETWORKD_IDLE_RECHECK);
 
@@ -8112,7 +8118,15 @@ mod tests {
                 vec![Ok(true), Ok(false)],
                 vec![hole(35)],
                 undecided,
-                vec!["read", "read", "read", "marker", "nm has owner", "read", "read"],
+                vec![
+                    "read",
+                    "read",
+                    "read",
+                    "marker",
+                    "nm has owner",
+                    "read",
+                    "read",
+                ],
                 Some(45),
             ),
             (

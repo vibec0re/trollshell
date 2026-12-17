@@ -665,6 +665,23 @@ fn count(seen: &Mutex<Vec<String>>, call: &str) -> usize {
         .count()
 }
 
+/// How many of the calls `seen` recorded before the `nth` (from 1) of
+/// `before` are `call`. The monitor records in the order the bus routes, so
+/// this is the order the service sent them in.
+fn count_before(seen: &Mutex<Vec<String>>, call: &str, (before, nth): (&str, usize)) -> usize {
+    let seen = seen.lock().expect("seen");
+    let at = seen
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.as_str() == before)
+        .nth(nth - 1)
+        .map_or_else(
+            || panic!("the bus never routed {before:?} {nth}×: {seen:?}"),
+            |(at, _)| at,
+        );
+    seen[..at].iter().filter(|c| c.as_str() == call).count()
+}
+
 /// Wait until `seen` has recorded `call` at least `times` times.
 async fn wait_seen(seen: &Mutex<Vec<String>>, call: &str, times: usize) {
     let waited = tokio::time::timeout(BUDGET, async {
@@ -1516,9 +1533,10 @@ async fn wait_stop_watch(seen: &Mutex<Vec<String>>) {
 const NM_GET_DEVICES: &str = "org.freedesktop.NetworkManager GetDevices";
 
 /// The takeover watch asking the bus whether `NetworkManager`'s name has an
-/// owner, as [`monitor`] records it: once, from `NetworkManager`, after its
-/// rule is in place and before it first waits (#1718 re-review, LOW 2).
-/// Nothing else in the service asks it.
+/// owner, as [`monitor`] records it: from `NetworkManager`, once its rule
+/// is in place, before it first waits (#1718 re-review, LOW 2), and at each
+/// idle re-read, before it reads networkd (#1724). Nothing else in the
+/// service asks it.
 const NM_HAS_OWNER: &str = "org.freedesktop.DBus NameHasOwner org.freedesktop.NetworkManager";
 
 /// Whether a recorded link list is `NetworkManager`'s (`nm0`) and whether it
@@ -2543,6 +2561,10 @@ async fn n18_a_networkmanager_that_stops_after_the_switch_gives_the_list_back() 
 /// networkd, labelled `Networkd` (#1722). Until #1722 it stayed `nm0` until
 /// networkd next restarted.
 ///
+/// The re-read asks the bus whether `NetworkManager` still has its name
+/// before it reads networkd (#1724): the second question on the bus, ahead
+/// of the third `ListLinks`.
+///
 /// From the switch on, the list stays networkd's: the stop watch's first
 /// read finds a link networkd manages, so `NetworkManager` is not read
 /// again. Everything published from just before the flip is recorded: no
@@ -2553,7 +2575,8 @@ async fn n18_a_networkmanager_that_stops_after_the_switch_gives_the_list_back() 
 /// #1722) and the list stays `nm0`; time it with the fast re-check and
 /// networkd is read again 10 s after the first read, before the lower bound;
 /// switch on the re-read whatever networkd manages and the first read takes
-/// the list at start-up.
+/// the list at start-up; hand the takeover watch a question that answers
+/// without the bus and the count of questions is short.
 #[tokio::test(flavor = "multi_thread")]
 async fn n19_a_running_networkd_that_starts_managing_a_link_takes_the_list() {
     const TEST: &str = "n19_a_running_networkd_that_starts_managing_a_link_takes_the_list";
@@ -2565,7 +2588,7 @@ async fn n19_a_running_networkd_that_starts_managing_a_link_takes_the_list() {
     let (_nm, _) = fake_networkmanager(&address).await;
     let service = spawn_service();
     wait_published(&service, LinkSource::NetworkManager, &["nm0"]).await;
-    // The probe's read, then the takeover watch's first, then its one
+    // The probe's read, then the takeover watch's first, then its first
     // question whether `NetworkManager` has its name, after which it arms
     // the idle re-read: from here the re-read is a minute off.
     wait_seen(&seen, NM_HAS_OWNER, 1).await;
@@ -2605,6 +2628,15 @@ async fn n19_a_running_networkd_that_starts_managing_a_link_takes_the_list() {
         reread >= super::NETWORKD_IDLE_RECHECK / 2,
         "networkd was read again {reread:?} after the takeover watch's first read, sooner than \
          the idle re-read: {:?}",
+        seen.lock().expect("seen")
+    );
+    // The questions ahead of the re-read's `ListLinks` are the takeover
+    // watch's two.
+    assert_eq!(
+        count_before(&seen, NM_HAS_OWNER, (LIST_LINKS, 3)),
+        2,
+        "the idle re-read did not ask once whether NetworkManager has its name before it read \
+         networkd: {:?}",
         seen.lock().expect("seen")
     );
     wait_published(&service, LinkSource::Networkd, &["lo", "enp0s1", "wlan0"]).await;

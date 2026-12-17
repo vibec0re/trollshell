@@ -2929,7 +2929,8 @@ fn to_upcoming_events_windows_caps_and_maps() {
 /// zone: the frame carries unix seconds, so the zone must not reach it.
 /// Then the floor: an instant a fraction before 1970 projects onto the second
 /// below it, as chrono's `timestamp()` did, where jiff's `as_second` would
-/// round it toward 0.
+/// round it toward 0. Both ends, and the window filter's reading of both
+/// (the #1715 review found the end and the filter unpinned).
 #[test]
 fn the_calendar_digest_is_byte_identical_on_the_wire() {
     let now = 1_784_721_600_i64;
@@ -2955,17 +2956,38 @@ fn the_calendar_digest_is_byte_identical_on_the_wire() {
          aa6c756e636820f09f8d9ca863616c656e646172a8506572736f6e616c"
     );
 
-    let before_1970 = hytte::services::calendar::CalendarEvent {
-        start: jiff::Timestamp::new(-1, -500_000_000)
+    // An event from -1.5 s to -0.5 s: chrono's `timestamp()` floored both
+    // ends to -2 and -1, where jiff's `as_second` truncates them to -1 and 0.
+    let at = |nanos: i64| {
+        jiff::Timestamp::from_nanosecond(i128::from(nanos))
             .expect("ts")
-            .to_zoned_datetime(jiff::tz::TimeZone::UTC),
-        ..upcoming_event(-1, 3600, "epoch", "A")
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
     };
-    let out = to_upcoming_events(&[before_1970], -10);
+    let before_1970 = hytte::services::calendar::CalendarEvent {
+        start: at(-1_500_000_000),
+        end: at(-500_000_000),
+        ..upcoming_event(-2, -1, "epoch", "A")
+    };
+    let out = to_upcoming_events(std::slice::from_ref(&before_1970), -10);
     assert_eq!(
-        (out[0].start_unix, out[0].end_unix),
-        (-2, 3600),
-        "-1.5 s is the second -2, as chrono's `timestamp()` floored it"
+        out.iter()
+            .map(|e| (e.start_unix, e.end_unix))
+            .collect::<Vec<_>>(),
+        [(-2, -1)],
+        "-1.5 s and -0.5 s are the seconds -2 and -1, as chrono's `timestamp()` floored them"
+    );
+    // The window filter reads the same floors (#1715 review). At -1 the
+    // event is over: its end is the second -1, not 0.
+    assert!(
+        to_upcoming_events(std::slice::from_ref(&before_1970), -1).is_empty(),
+        "an end at -0.5 s is not after the second -1"
+    );
+    // A 24 h window from -86 401 s ends at -1, and the event starts inside
+    // it: its start is the second -2, not -1.
+    assert_eq!(
+        to_upcoming_events(std::slice::from_ref(&before_1970), -1 - 24 * 3600).len(),
+        1,
+        "a start at -1.5 s is before a window ending at the second -1"
     );
 }
 

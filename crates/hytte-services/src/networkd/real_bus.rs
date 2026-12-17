@@ -37,7 +37,8 @@
 //! minute after its last read (N19). Since #1724, the mirror: a networkd
 //! that is the source beside a running `NetworkManager` and stops managing
 //! its link without changing hands gives the list back at the stop watch's
-//! own idle re-read (N20).
+//! own idle re-read (N20). Since the #1725 review, a device networkd manages
+//! that comes and goes moves the list at most once a minute (N21).
 //!
 //! Each test re-execs this test binary with `DBUS_SYSTEM_BUS_ADDRESS` set to
 //! a fresh broker, for the reason and in the shape `bluetooth::devices`'
@@ -2827,5 +2828,107 @@ async fn n20_a_networkd_that_stops_managing_beside_networkmanager_gives_the_list
         "the control: a plain ListLinks starts networkd ({:?})",
         plain.err()
     );
+    println!("{CHILD_OK} {}", test_name(TEST));
+}
+
+// ── #1725 review: a device that comes and goes ──────────────────────────────
+
+/// How long n21 watches the list after its first switch, with the device
+/// back: half the minute a correct watch waits, and far more than the 10 s
+/// re-check or `listen`'s 5 s poll.
+const N21_WATCHED: Duration = Duration::from_secs(30);
+
+/// n20's start, and then a device that comes and goes (a flaky USB tether
+/// an operator's `.network` file matches): the list moves at most once a
+/// minute (#1725 review, LOW 1). Since #1724 each watch switches on a
+/// decided reading, so nothing keeps a networkd that took the list, as
+/// before it; what bounds the rate is that the watch that runs after a
+/// switch reads networkd at once, finding what the switch was made on, and
+/// then not for a minute.
+///
+/// `enp0s1` goes as soon as the stop watch has asked its question, so its
+/// re-read moves the list to `NetworkManager` (n20). It comes back as soon
+/// as the takeover watch that follows has made its first read, which finds
+/// it gone, and asked its own question. A watch that read networkd again
+/// sooner than a minute after that would take the list back within the
+/// [`N21_WATCHED`] watched after it. Every switch a 200 ms sampler sees is
+/// recorded; there must be at least one (the device did move the list),
+/// and no two less than a minute apart. The review's scratch test ran the
+/// device on and off for 270 s and saw a switch a minute (four, alternating);
+/// this one stops half a minute after the first, to keep the child well
+/// inside its budget.
+///
+/// **Falsification:** read an idle networkd from `NetworkManager` again on
+/// the fast re-check (`NextRead::Idle` timed `recheck(0)`) and the list
+/// goes back to networkd about 10 s after the first switch.
+#[tokio::test(flavor = "multi_thread")]
+async fn n21_a_device_that_comes_and_goes_moves_the_list_at_most_once_a_minute() {
+    const TEST: &str = "n21_a_device_that_comes_and_goes_moves_the_list_at_most_once_a_minute";
+    let Some(address) = in_child(TEST) else {
+        return run_in_child(TEST).await;
+    };
+    let seen = monitor(&address).await;
+    let networkd = scripted_networkd(&address, ONE_MANAGED, None).await;
+    let (_nm, _nm_calls) = fake_networkmanager(&address).await;
+    let service = spawn_service();
+    wait_published(&service, LinkSource::Networkd, &["lo", "enp0s1", "wlan0"]).await;
+    // The stop watch's question, after which its re-read is a minute off.
+    wait_seen(&seen, NM_HAS_OWNER, 1).await;
+
+    // The device goes.
+    *networkd.links.lock().expect("links") = UNMANAGED_LINKS.to_vec();
+    let started = tokio::time::Instant::now();
+    let first_by = super::NETWORKD_IDLE_RECHECK + Duration::from_secs(5);
+    let mut switches: Vec<(Duration, LinkSource)> = Vec::new();
+    let mut last = service.source.get();
+    let mut back_at = None;
+    loop {
+        // `fall_back` retracts the source before it publishes
+        // `NetworkManager`'s: that is not a switch.
+        let now = service.source.get();
+        if now != last && now != LinkSource::Unknown {
+            switches.push((started.elapsed(), now));
+            last = now;
+        }
+        match back_at {
+            // The takeover watch's first read is in, and found the device
+            // gone: its question follows it. The device comes back.
+            None if last == LinkSource::NetworkManager && count(&seen, NM_HAS_OWNER) >= 2 => {
+                *networkd.links.lock().expect("links") = ONE_MANAGED.to_vec();
+                back_at = Some(started.elapsed());
+            }
+            None => assert!(
+                started.elapsed() < first_by,
+                "the list did not move to NetworkManager within {first_by:?} of the device \
+                 going; it is {:?} from {:?}: {:?}",
+                link_names(&service.links),
+                service.source.get(),
+                seen.lock().expect("seen")
+            ),
+            Some(at) if started.elapsed() >= at + N21_WATCHED => break,
+            Some(_) => {}
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    println!("n21: device back at {back_at:?}; switches {switches:?}");
+    assert!(
+        switches
+            .first()
+            .is_some_and(|(_, to)| *to == LinkSource::NetworkManager),
+        "the device going did not move the list to NetworkManager: {switches:?}"
+    );
+    // A sampler 200 ms apart can see two switches up to that much closer
+    // than they were.
+    let minute = super::NETWORKD_IDLE_RECHECK - Duration::from_secs(1);
+    for pair in switches.windows(2) {
+        let ((was_at, was), (at, to)) = (pair[0], pair[1]);
+        assert!(
+            at - was_at >= minute,
+            "the list moved to {was:?} at {was_at:?} and to {to:?} at {at:?}, less than a \
+             minute apart (the device came back at {back_at:?}): {switches:?}"
+        );
+    }
+
+    service.task.abort();
     println!("{CHILD_OK} {}", test_name(TEST));
 }

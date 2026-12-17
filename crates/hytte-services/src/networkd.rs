@@ -300,9 +300,22 @@
 //! watch's rule there is no re-read, since the watch cannot follow
 //! `NetworkManager`'s name there.
 //!
-//! This cannot flap: the takeover watch that runs after the switch takes the
-//! list back only on a decided reading in which networkd manages a link. The
-//! cost, on a host that runs both with networkd managing a link, is one
+//! A reading that holds still cannot flap: the takeover watch that runs
+//! after the switch takes the list back only on a decided reading in which
+//! networkd manages a link. A reading that toggles can move the list both
+//! ways (#1725 review): a device an operator's `.network` file matches that
+//! comes and goes, such as a flaky USB tether, is handed to
+//! `NetworkManager` by this re-read while it is gone and taken back by the
+//! takeover watch's own (#1722) once it is there again, where before #1724
+//! a networkd that took the list kept it. It moves at most once a minute: the watch that runs after a switch reads networkd
+//! at once, finding what the switch was made on, and then not for a minute,
+//! so each switch puts the next a minute away. Only a device that toggles
+//! back in the moment between the read that moved the list and that first
+//! read moves it straight back. `n21` in `real_bus` pins the minute. Each
+//! switch republishes the list from the other backend and says so in the
+//! journal.
+//!
+//! The cost, on a host that runs both with networkd managing a link, is one
 //! `ListLinks` and a `Describe` and a `Get` per link a minute, beside
 //! `listen`'s reads of the same every 5 s.
 //!
@@ -1389,8 +1402,12 @@ const NETWORKD_RECHECK_SLOW: Duration = Duration::from_mins(1);
 /// loses its name while the timer runs cancels it ([`takeover_reading`]).
 /// A switch it leads to goes through the takeover rule and [`take_over`]
 /// like any other, so it needs a decided reading in which networkd manages
-/// a link, and cannot flap: the stop watch that runs once networkd is the
-/// source keeps a networkd that manages a link. Each such re-read asks the
+/// a link. On a reading that holds still that cannot flap: the stop watch
+/// that runs once networkd is the source keeps a networkd that manages a
+/// link. One that toggles (a device that comes and goes) moves the list at
+/// most once a minute, since the stop watch reads networkd at once after
+/// the switch and then on this same timer, a minute later (#1725 review;
+/// the module doc's "A networkd that stops managing its links"). Each such re-read asks the
 /// bus first whether `NetworkManager` still has its name (#1724), since a
 /// loss inside a hole in the subscription reaches nobody.
 ///

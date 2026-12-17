@@ -676,9 +676,10 @@ fn build_empty_day_row(day: Date, today: Date) -> adw::ActionRow {
 /// 59/60 ticks to no-ops.
 ///
 /// The minute key is the instant's own minute, so the other 59 ticks read no
-/// zone at all; the tick that passes reads it afresh ([`zoned_now`]'s
-/// [`calendar::fresh_system_zone`]) and hands that one read to the grid's
-/// "today" and the whole Upcoming list ([`refresh_upcoming_list_at`]).
+/// zone at all; the tick that passes reads it afresh ([`minute_tick`],
+/// through [`zoned_at`], the read [`zoned_now`] makes too) and hands that one
+/// read to the grid's "today" and the whole Upcoming list
+/// ([`refresh_upcoming_list_at`]).
 fn wire_clock_bind<S>(
     tick: S,
     state: &State,
@@ -696,14 +697,23 @@ fn wire_clock_bind<S>(
     let placeholder_track = placeholder_track.clone();
     let last_minute: Rc<Cell<Option<i64>>> = Rc::new(Cell::new(None));
     bind(tick, anchor, move |_, _tick| {
-        let at = jiff::Timestamp::now();
-        let minute_key = at.as_second().div_euclid(60);
-        if last_minute.replace(Some(minute_key)) == Some(minute_key) {
-            return;
+        if let Some(now) = minute_tick(&last_minute, jiff::Timestamp::now()) {
+            refresh_upcoming_list_at(&state, &group, &rows_track, &placeholder_track, &now);
         }
-        let now = at.to_zoned_datetime(calendar::fresh_system_zone());
-        refresh_upcoming_list_at(&state, &group, &rows_track, &placeholder_track, &now);
     });
+}
+
+/// One step of the clock tick ([`wire_clock_bind`]) at the instant `at`:
+/// `None` while `at` is in the minute `last` already saw, else the clock read
+/// in the zone the host has now ([`zoned_at`]), which the tick hands to the
+/// whole refresh. Pinned with [`zoned_now`] by
+/// `tests::the_drawer_clock_reads_the_zone_the_host_has_now`.
+fn minute_tick(last: &Cell<Option<i64>>, at: jiff::Timestamp) -> Option<jiff::ZonedDateTime> {
+    let minute_key = at.as_second().div_euclid(60);
+    if last.replace(Some(minute_key)) == Some(minute_key) {
+        return None;
+    }
+    Some(zoned_at(at))
 }
 
 // ── Render ────────────────────────────────────────────────────────────────────
@@ -924,7 +934,15 @@ fn browse_threshold(anchor: jiff::civil::Date, now: &jiff::ZonedDateTime) -> jif
 /// minutes of a host time-zone change an in-progress event could drop off
 /// the list). Pinned by `tests::the_drawer_clock_reads_the_zone_the_host_has_now`.
 pub(super) fn zoned_now() -> jiff::ZonedDateTime {
-    jiff::Timestamp::now().to_zoned_datetime(calendar::fresh_system_zone())
+    zoned_at(jiff::Timestamp::now())
+}
+
+/// The instant `at` in the viewer's zone as the host has it now
+/// ([`calendar::fresh_system_zone`]): [`zoned_now`]'s read, and the clock
+/// tick's ([`minute_tick`]), which has its instant already. One place reads
+/// the zone for both, so neither can fall back to jiff's cached one alone.
+fn zoned_at(at: jiff::Timestamp) -> jiff::ZonedDateTime {
+    at.to_zoned_datetime(calendar::fresh_system_zone())
 }
 
 // ── Calendar-source color hashing ────────────────────────────────────────────
@@ -1961,7 +1979,12 @@ mod tests {
     /// in-progress event could be hidden. The child runs with `TZ` naming a
     /// scratch `TZif` file, as `/etc/localtime` names the host's: one read in
     /// +01:00, then the file becomes a −05:00 zone, jiff still holds +01:00
-    /// (the child checks it), and the next read must be −05:00.
+    /// (the child checks it), and the clock tick's next read
+    /// ([`minute_tick`], #1715 review) must be −05:00. Then the file becomes
+    /// +01:00 again, jiff holds the tick's −05:00, and [`zoned_now`]'s next
+    /// read must be +01:00. Each read is checked against a cache the other
+    /// did not refresh, so either one falling back to jiff's cached zone
+    /// fails.
     #[test]
     fn the_drawer_clock_reads_the_zone_the_host_has_now() {
         let dir = tempfile::tempdir().expect("a scratch dir");
@@ -1994,19 +2017,35 @@ mod tests {
         };
         let zone = std::path::Path::new(&zone);
         let offset = |seconds| jiff::tz::Offset::from_seconds(seconds).unwrap();
+        let switch_to = |seconds: i32| {
+            let next = zone.with_extension("next");
+            std::fs::write(&next, fixed_offset_tzif(seconds)).expect("write the next zone");
+            std::fs::rename(&next, zone).expect("switch the zone");
+            assert_ne!(
+                TimeZone::system().to_offset(jiff::Timestamp::now()),
+                offset(seconds),
+                "fixture: jiff still holds the zone the last read took"
+            );
+        };
         assert_eq!(zoned_now().offset(), offset(3_600), "a read in +01:00");
-        let next = zone.with_extension("next");
-        std::fs::write(&next, fixed_offset_tzif(-5 * 3_600)).expect("write the next zone");
-        std::fs::rename(&next, zone).expect("switch the zone");
+
+        // The clock tick's own read (#1715 review): the tick has its instant
+        // already, and reads the zone through the same `zoned_at`.
+        switch_to(-5 * 3_600);
+        let last_minute = std::cell::Cell::new(None);
+        let at = jiff::Timestamp::now();
         assert_eq!(
-            TimeZone::system().to_offset(jiff::Timestamp::now()),
-            offset(3_600),
-            "fixture: jiff still holds the zone the last read took"
+            minute_tick(&last_minute, at).map(|now| now.offset()),
+            Some(offset(-5 * 3_600)),
+            "the tick's read, in -05:00"
         );
+        assert_eq!(minute_tick(&last_minute, at), None, "the same minute again");
+
+        switch_to(3_600);
         assert_eq!(
             zoned_now().offset(),
-            offset(-5 * 3_600),
-            "the next read, in -05:00"
+            offset(3_600),
+            "the next read, in +01:00 again"
         );
         println!("{CLOCK_CHILD_OK}");
     }

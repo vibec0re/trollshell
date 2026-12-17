@@ -1750,7 +1750,11 @@ mod history_row_tests {
         // at it (a 16-character name is the widest the legend ever asks for,
         // which is a little wider than `BAT1`).
         let capped = with("0123456789abcdef");
-        assert_eq!(with(long), capped, "a 30-character name widened the section");
+        assert_eq!(
+            with(long),
+            capped,
+            "a 30-character name widened the section"
+        );
         assert_eq!(with(&long.repeat(3)), capped, "a 90-character name did");
         assert!(capped < short + 60, "{capped} against {short}");
     }

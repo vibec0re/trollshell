@@ -8239,6 +8239,67 @@ mod tests {
         }
     }
 
+    /// The stop watch's idle re-read is a minute after its last read of
+    /// networkd's links, not after the wait it ends (#1724): a sign that
+    /// moves the watch back to `Running` without a read (networkd's name
+    /// handed straight from one owner to another at 30 s) leaves the re-read
+    /// at 60 s, where networkd, managing nothing by then, hands the list
+    /// over. A sign that does read (a hole at 30 s) times it from that read,
+    /// 90 s.
+    ///
+    /// **Falsification:** time the re-read from the wait
+    /// (`Instant::now()` for `read_at` in `wait_running`) and the first case
+    /// ends at 90 s. Until this test that mutation turned nothing red.
+    #[tokio::test(start_paused = true)]
+    async fn the_stop_watchs_idle_re_read_is_a_minute_after_its_last_read() {
+        for (case, items, networkd, at, want) in [
+            (
+                "networkd handed to a new owner at 30 s",
+                vec![sign(30, (NETWORKD_NAME, ":1.4", ":1.9"))],
+                vec![Ok(idle())],
+                60,
+                vec![
+                    "nm has owner @0s",
+                    "org.freedesktop.network1 owned",
+                    "read networkd @60s",
+                    "read nm @60s",
+                ],
+            ),
+            (
+                "a hole at 30 s",
+                vec![(30, SignalItem::Resubscribed)],
+                vec![Ok(managing()), Ok(idle())],
+                90,
+                vec![
+                    "nm has owner @0s",
+                    "marker",
+                    "read networkd @30s",
+                    "nm has owner @30s",
+                    "read networkd @90s",
+                    "read nm @90s",
+                ],
+            ),
+        ] {
+            let script = StopScript {
+                rule: RuleIn::Now,
+                items,
+                start: Ok(managing()),
+                owner: Vec::new(),
+                nm_owner: vec![Ok(true), Ok(true)],
+                networkd: Some(networkd),
+                nm: vec![nm_links()],
+            };
+            let (ended, log) = drive_fallback_beside(script, NETWORKD_IDLE_RECHECK * 10).await;
+            let at = Duration::from_secs(at);
+            assert_eq!(
+                ended,
+                Some((Handover::ManagesNothing, vec!["nm0".to_owned()], at)),
+                "{case}: {log:?}"
+            );
+            assert_eq!(log[3..], want, "{case}");
+        }
+    }
+
     /// With `NetworkManager` absent, a networkd that is the source is read
     /// on no timer (#1724, as before it): it is what the start-up probe
     /// keeps on such a host, managing a link or not, so a re-read would be a

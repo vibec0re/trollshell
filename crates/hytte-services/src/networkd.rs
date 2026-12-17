@@ -1527,7 +1527,15 @@ where
             // to the count of undecided readings nor ends it.
             (NextRead::Failed, Woken::Timer) => undecided,
         };
-        reading = read_beside_nm(&read, &owner_rule, &mut items, &mut nm, &mut undecided, grace).await;
+        reading = read_beside_nm(
+            &read,
+            &owner_rule,
+            &mut items,
+            &mut nm,
+            &mut undecided,
+            grace,
+        )
+        .await;
     }
 }
 
@@ -4374,7 +4382,13 @@ mod tests {
             );
             assert_eq!(
                 log,
-                ["subscribe", "rule installed", "read", "nm has owner", "read"],
+                [
+                    "subscribe",
+                    "rule installed",
+                    "read",
+                    "nm has owner",
+                    "read"
+                ],
                 "{state:?}"
             );
             assert_eq!(started.elapsed(), NETWORKD_RECHECK, "{state:?}");
@@ -4588,7 +4602,13 @@ mod tests {
         assert_eq!(taken, Some(vec!["eth0".to_owned()]));
         assert_eq!(
             log,
-            ["subscribe", "rule installed", "read", "nm has owner", "read"]
+            [
+                "subscribe",
+                "rule installed",
+                "read",
+                "nm has owner",
+                "read"
+            ]
         );
         assert_eq!(started.elapsed(), NETWORKD_RECHECK);
 
@@ -6545,7 +6565,9 @@ mod tests {
         let (ended, log) = drive_fallback_with_networkd(
             vec![sign(30, NM_STARTS)],
             Vec::new(),
-            std::iter::repeat_with(|| Ok(undecided())).take(12).collect(),
+            std::iter::repeat_with(|| Ok(undecided()))
+                .take(12)
+                .collect(),
             vec![(Duration::ZERO, Err(timed_out())), nm_links()],
             NETWORKD_STOP_GRACE * 30,
         )

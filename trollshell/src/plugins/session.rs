@@ -979,6 +979,8 @@ pub(super) async fn push_latest<T>(
 /// arithmetic to drift.
 pub(super) struct TokenBucket {
     tokens: f64,
+    /// The latest `now` any call has passed in. `tokens` is what the bucket
+    /// held at that instant. It never moves back (see [`allow`](Self::allow)).
     last: Instant,
     burst: f64,
     refill_per_sec: f64,
@@ -994,17 +996,34 @@ impl TokenBucket {
         }
     }
 
-    /// What this bucket holds as of `now`, without spending anything.
+    /// What this bucket holds as of `now`, without spending anything. A `now`
+    /// before the latest call's gets what the bucket held at that call.
     fn refilled(&self, now: Instant) -> f64 {
         let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
         (self.tokens + elapsed * self.refill_per_sec).min(self.burst)
     }
 
-    /// Refill by the time elapsed since the last call (capped at the burst), then
-    /// try to spend one token. `true` = allowed, `false` = over budget (drop).
+    /// Refill by the time elapsed since the latest call (capped at the burst),
+    /// then try to spend one token. `true` = allowed, `false` = over budget
+    /// (drop).
+    ///
+    /// A `now` older than the latest call's refills nothing and leaves the
+    /// clock where it is (#1714 review). A caller that reads the clock before
+    /// it waits for a lock can arrive out of order. `record_audit` does, and
+    /// one plugin id reaches the drop budgets both from its reader task and
+    /// from the GTK thread. If the clock moved back to such a `now`, the next
+    /// call would be credited the stretch between the two instants a second
+    /// time. Fed `now`s up to 100 µs stale, the global drop bucket wrote 90
+    /// lines in a minute against a bound of 76. Kept at the latest `now`, the
+    /// clock credits the time that passed once, as an in-order caller would
+    /// have been credited, and a late call spends from what the bucket held
+    /// at the latest one.
+    ///
+    /// For a caller whose `now` only moves forward, this is the same as
+    /// `self.last = now`.
     pub(super) fn allow(&mut self, now: Instant) -> bool {
         self.tokens = self.refilled(now);
-        self.last = now;
+        self.last = self.last.max(now);
         if self.tokens >= 1.0 {
             self.tokens -= 1.0;
             true
@@ -1014,7 +1033,7 @@ impl TokenBucket {
     }
 
     /// The earliest instant at which [`allow`](Self::allow) will next answer
-    /// `true`: the last call's instant if a token is already held, else the
+    /// `true`: the latest call's instant if a token is already held, else the
     /// moment the refill reaches one.
     ///
     /// Rounded up by a microsecond, so `allow(ready_at())` is `true` rather than

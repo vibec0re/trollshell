@@ -4193,9 +4193,15 @@ mod tests {
     ///
     /// Returns the instant all of that happened at, and how many drop records
     /// the lines written so far stand for.
+    ///
+    /// The budgets are fresh at that instant. This thread's may not exist
+    /// until after `t0` is read, and a bucket made later than `t0` never moves
+    /// its clock back to it (`TokenBucket::allow`), so a test stepping ten
+    /// seconds from `t0` would find a token's refill a few microseconds short.
     fn refused_closing_count(id: &str) -> (Instant, u64) {
         let effect = Effect::OpenPage(Page::PowerMenu);
         let t0 = Instant::now();
+        with_drop_budgets(|budgets| *budgets = DropBudgets::new_at(t0));
         let ((), lines) = capture_audit(|| {
             for _ in 0..u64::from(AUDIT_DROP_BURST) + REFUSED_OWED {
                 record_audit_at(id, &effect, AuditDecision::DroppedUngranted, None, t0);
@@ -4665,17 +4671,39 @@ mod tests {
     /// `j - i + 1 <= AUDIT_DROP_GLOBAL_BURST + AUDIT_DROP_GLOBAL_PER_SEC *
     /// (times[j] - times[i])`.
     fn assert_global_drop_window_bound(times: &[Duration], seed: u64) {
+        assert_global_drop_window_bound_stale(times, Duration::ZERO, &format!("seed {seed}"));
+    }
+
+    /// [`assert_global_drop_window_bound`] for a run whose calls each read the
+    /// clock up to `stale` before the call, as `record_audit` does before it
+    /// waits for the lock. `times` are the clock's own instants. The bucket
+    /// keeps its clock at the latest `now` it was given, which is at most
+    /// `stale` behind, so a window of `times` is at most `stale` longer on the
+    /// bucket's clock, and may hold `AUDIT_DROP_GLOBAL_PER_SEC * stale` more
+    /// lines.
+    ///
+    /// One pass: `j - i + 1 <= burst + rate * (t_j - t_i) + slack` is
+    /// `v_j - v_i + 1 <= burst + slack` with `v_k = k - rate * t_k`, so each
+    /// line is held against the smallest `v` before it.
+    fn assert_global_drop_window_bound_stale(times: &[Duration], stale: Duration, context: &str) {
         let burst = f64::from(AUDIT_DROP_GLOBAL_BURST);
         let rate = super::AUDIT_DROP_GLOBAL_PER_SEC;
-        for (i, &start) in times.iter().enumerate() {
-            // `lines` counts the window's lines, `start`'s and `end`'s included.
-            for (lines, &end) in (1u32..).zip(&times[i..]) {
-                let cap = burst + rate * end.saturating_sub(start).as_secs_f64() + 1e-6;
-                assert!(
-                    f64::from(lines) <= cap,
-                    "seed {seed}: {lines} drop-related lines in [{start:?}, {end:?}], cap {cap}",
-                );
+        let slack = rate * stale.as_secs_f64() + 1e-6;
+        // The smallest `v` so far, and the line it belongs to.
+        let mut lowest = (f64::INFINITY, 0);
+        for (j, (count, &end)) in (0u32..).zip(times).enumerate() {
+            let v = f64::from(count) - rate * end.as_secs_f64();
+            if v < lowest.0 {
+                lowest = (v, j);
             }
+            let (low, i) = lowest;
+            assert!(
+                v - low + 1.0 <= burst + slack,
+                "{context}: {} drop-related lines in [{:?}, {end:?}], cap {}",
+                j - i + 1,
+                times[i],
+                burst + rate * end.saturating_sub(times[i]).as_secs_f64() + slack,
+            );
         }
     }
 
@@ -5128,16 +5156,165 @@ mod tests {
         lines
     }
 
-    /// **The index decides exactly what the walk did.** Seeded schedules of
-    /// drops (from a few ids, or from more than the table holds), connection
-    /// ends, global offers and clock steps (up to past a full refill) run
-    /// against two budgets: one through `DropBudgets::admit`, one through the
-    /// whole-table walk it replaced ([`admit_by_walking`]). Every call
-    /// answers the same lines, and the two hold the same entries owing the
-    /// same counts and the same global count, step for step. So retiring off
-    /// the index changes nothing the bound or the accounting rest on: the
-    /// same lines, at the same moments, in the same order. And `by_refill`
-    /// files every entry at its bucket's refill instant throughout.
+    /// Every drop record `budgets` holds that is not in a written line yet:
+    /// the global count plus every per-id one.
+    fn owed_records(budgets: &DropBudgets) -> u64 {
+        budgets.global_suppressed
+            + budgets
+                .per_id
+                .values()
+                .map(|audit| audit.suppressed)
+                .sum::<u64>()
+    }
+
+    /// What [`retire_beside_the_walk`] checks after every step: the index and
+    /// the walk hold the same global count and the same number of entries,
+    /// and the index files one key per entry.
+    fn assert_in_step(indexed: &DropBudgets, walked: &DropBudgets, context: &str) {
+        assert_eq!(
+            indexed.global_suppressed, walked.global_suppressed,
+            "{context}: the global count",
+        );
+        assert_eq!(
+            indexed.per_id.len(),
+            walked.per_id.len(),
+            "{context}: the table's size",
+        );
+        assert_eq!(
+            indexed.by_refill.len(),
+            indexed.per_id.len(),
+            "{context}: one filed key per entry",
+        );
+    }
+
+    /// One seeded schedule run against two budgets: one through
+    /// `DropBudgets::admit`, one through the whole-table walk it replaced
+    /// ([`admit_by_walking`]).
+    ///
+    /// - **Ids.** Drops come from 4, 40, 1030 or 1500 ids, by `seed`: a few,
+    ///   fewer than the 1024-entry table holds, just past it, and well past
+    ///   it.
+    /// - **Calls.** Drops are mixed with connection ends, global offers and
+    ///   clock steps. A step is mostly small. Now and then it is a token's
+    ///   refill or a whole burst's, sometimes it is nothing, and rarely it is
+    ///   hours.
+    /// - **Staleness.** Each call's `now` is up to `stale` older than the
+    ///   schedule's clock, drawn afresh per call. That is what a thread sees
+    ///   when it reads the clock before it waits for the lock, as
+    ///   `record_audit` does.
+    ///
+    /// Checked after every step: both answer the same lines, hold the same
+    /// global count and the same number of entries, and file one key per
+    /// entry. After an untracked drop nothing is left filed as due whose
+    /// bucket is full. Every 64 steps: the same entries owe the same counts,
+    /// every drop is in a line or a pending count, and `by_refill` files
+    /// every entry at its bucket's refill instant ([`assert_filed`]). Over
+    /// the run: no window holds more drop-related lines than the global
+    /// bucket pays for, stretched by `stale`
+    /// ([`assert_global_drop_window_bound_stale`]).
+    fn retire_beside_the_walk(seed: u64, stale: Duration) {
+        const STEPS: usize = 6000;
+        // Room before the first `now`, so a stale one is still an `Instant`.
+        let t0 = Instant::now() + stale;
+        let mut indexed = DropBudgets::new_at(t0);
+        let mut walked = DropBudgets::new_at(t0);
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let stale_ns = u64::try_from(stale.as_nanos()).expect("a staleness in u64 nanoseconds");
+        let id_space = [4, 40, 1030, 1500][usize::try_from(seed % 4).expect("below 4")];
+        let mut t = Duration::ZERO;
+        let (mut drops, mut written) = (0u64, 0u64);
+        let mut line_times = Vec::new();
+        for step in 0..STEPS {
+            let id = format!("walk-{}", rng.below(id_space));
+            let now = (t0 + t)
+                .checked_sub(Duration::from_nanos(rng.below(stale_ns + 1)))
+                .expect("t0 leaves room for a stale now");
+            let context = format!("seed {seed} step {step} stale {stale:?}");
+            // The drop records each written line stands for.
+            let lines: Vec<u64> = match rng.below(10) {
+                0..=5 => {
+                    drops += 1;
+                    let untracked = !indexed.per_id.contains_key(&id);
+                    let lines = indexed.admit(&id, now);
+                    assert_eq!(
+                        lines,
+                        admit_by_walking(&mut walked, &id, now),
+                        "{context}: a drop from {id}",
+                    );
+                    if untracked {
+                        for (_, due) in indexed.by_refill.range(..=(now, u64::MAX)) {
+                            assert!(
+                                !indexed.per_id[due].bucket.is_full(now),
+                                "{context}: {due} is due and full, and still filed",
+                            );
+                        }
+                    }
+                    lines.iter().map(records_of).collect()
+                }
+                6 => {
+                    let line = indexed.flush(&id, now);
+                    assert_eq!(
+                        line,
+                        walked.flush(&id, now),
+                        "{context}: {id}'s connection ends",
+                    );
+                    line.iter().map(records_of).collect()
+                }
+                7 => {
+                    let count = indexed.flush_global(now);
+                    assert_eq!(
+                        count,
+                        walked.flush_global(now),
+                        "{context}: an allowed record offers the global count",
+                    );
+                    count.into_iter().collect()
+                }
+                _ => {
+                    t += match rng.below(64) {
+                        0 => Duration::from_secs(3600 * (1 + rng.below(6))),
+                        1..=4 => Duration::from_millis(rng.below(200_000)),
+                        5..=16 => Duration::from_millis(rng.below(12_000)),
+                        17..=20 => Duration::ZERO,
+                        _ => Duration::from_millis(rng.below(300)),
+                    };
+                    Vec::new()
+                }
+            };
+            for records in lines {
+                written += records;
+                line_times.push(t);
+            }
+            assert_in_step(&indexed, &walked, &context);
+            if step % 64 == 0 || step + 1 == STEPS {
+                assert!(
+                    indexed
+                        .per_id
+                        .iter()
+                        .map(|(id, audit)| (id, audit.suppressed))
+                        .eq(walked
+                            .per_id
+                            .iter()
+                            .map(|(id, audit)| (id, audit.suppressed))),
+                    "{context}: the same entries, owing the same",
+                );
+                assert_eq!(
+                    written + owed_records(&indexed),
+                    drops,
+                    "{context}: every drop is in a written line or a pending count",
+                );
+                assert_filed(&indexed, &context);
+            }
+        }
+        assert_global_drop_window_bound_stale(&line_times, stale, &format!("seed {seed}"));
+    }
+
+    /// **The index decides exactly what the walk did.** Twenty-four seeds of
+    /// [`retire_beside_the_walk`], every `now` in order. Every call answers
+    /// the same lines, and the two hold the same entries owing the same
+    /// counts and the same global count, step for step. So retiring off the
+    /// index changes nothing the bound or the accounting rest on: the same
+    /// lines, at the same moments, in the same order. And `by_refill` files
+    /// every entry at its bucket's refill instant throughout.
     ///
     /// **Falsified** by removing a different entry than the one `by_refill`
     /// named (`per_id.pop_first()` in `DropBudgets::retire_refilled`), by
@@ -5147,71 +5324,77 @@ mod tests {
     /// [`counts_retired_together_come_back_in_id_order`] does on purpose.
     #[test]
     fn retiring_matches_the_whole_table_walk_on_random_schedules() {
-        const SEEDS: u64 = 24;
-        const STEPS: usize = 6000;
-        for seed in 1..=SEEDS {
-            let t0 = Instant::now();
-            let mut indexed = DropBudgets::new_at(t0);
-            let mut walked = DropBudgets::new_at(t0);
-            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-            let mut t = Duration::ZERO;
-            // Odd seeds stay inside the per-id table, even ones overflow it.
-            let id_space = if seed % 2 == 0 { 1500 } else { 40 };
-            for step in 0..STEPS {
-                let id = format!("walk-{}", rng.below(id_space));
-                let now = t0 + t;
-                let context = format!("seed {seed} step {step}");
-                match rng.below(10) {
-                    0..=5 => assert_eq!(
-                        indexed.admit(&id, now),
-                        admit_by_walking(&mut walked, &id, now),
-                        "{context}: a drop from {id}",
-                    ),
-                    6 => assert_eq!(
-                        indexed.flush(&id, now),
-                        walked.flush(&id, now),
-                        "{context}: {id}'s connection ends",
-                    ),
-                    7 => assert_eq!(
-                        indexed.flush_global(now),
-                        walked.flush_global(now),
-                        "{context}: an allowed record offers the global count",
-                    ),
-                    _ => {
-                        // Mostly small steps, now and then a token's refill,
-                        // and rarely past a whole burst's.
-                        t += match rng.below(16) {
-                            0 => Duration::from_millis(rng.below(200_000)),
-                            1..=3 => Duration::from_millis(rng.below(12_000)),
-                            _ => Duration::from_millis(rng.below(300)),
-                        };
-                    }
-                }
-                assert_eq!(
-                    indexed.global_suppressed, walked.global_suppressed,
-                    "{context}: the global count",
-                );
-                assert_eq!(
-                    indexed.per_id.len(),
-                    walked.per_id.len(),
-                    "{context}: the table's size",
-                );
-                if step % 64 == 0 || step + 1 == STEPS {
-                    assert!(
-                        indexed
-                            .per_id
-                            .iter()
-                            .map(|(id, audit)| (id, audit.suppressed))
-                            .eq(walked
-                                .per_id
-                                .iter()
-                                .map(|(id, audit)| (id, audit.suppressed))),
-                        "{context}: the same entries, owing the same",
-                    );
-                    assert_filed(&indexed, &context);
-                }
+        for seed in 1..=24 {
+            retire_beside_the_walk(seed, Duration::ZERO);
+        }
+    }
+
+    /// **Out-of-order `now`s change nothing.** `record_audit` reads the clock
+    /// before it waits for the budgets' lock, and one id reaches the budgets
+    /// both from its reader task and from the GTK thread's launch-budget
+    /// drop, so a call can bring a `now` older than one the budgets have
+    /// already seen. Here every call's `now` is up to 5 µs, 500 µs or 50 ms
+    /// stale ([`retire_beside_the_walk`], twenty-four seeds each). The index
+    /// still decides exactly what the walk does and files every entry at its
+    /// bucket's refill instant. The global bucket admits no more than its
+    /// burst plus its rate over the window, with the window stretched by the
+    /// staleness and nothing more.
+    ///
+    /// Until `TokenBucket::allow` kept its clock at the latest `now`, a stale
+    /// `now` moved the clock back. That moved a bucket's refill earlier and
+    /// left its entry filed late. At 50 ms stale, 9 of 200 seeds kept an
+    /// entry the walk had retired (#1714 review).
+    ///
+    /// **Falsified** by `self.last = now` in `TokenBucket::allow`.
+    #[test]
+    fn retiring_matches_the_walk_when_nows_arrive_out_of_order() {
+        for stale in [
+            Duration::from_micros(5),
+            Duration::from_micros(500),
+            Duration::from_millis(50),
+        ] {
+            for seed in 1..=24 {
+                retire_beside_the_walk(seed, stale);
             }
         }
+    }
+
+    /// **A stale `now` buys the global bucket nothing.** Calls reach the
+    /// global drop bucket out of order (see
+    /// [`retiring_matches_the_walk_when_nows_arrive_out_of_order`]). Fed one
+    /// call every 100 µs for a minute, each with a `now` up to 1 ms older
+    /// than the clock, the bucket admits no more than its burst plus a
+    /// minute of its rate: 64 + 0.2 × 60 = 76.
+    ///
+    /// **Falsified** by `self.last = now` in `TokenBucket::allow`. That moves
+    /// the bucket's clock back to each stale `now`, so the next call is
+    /// credited the same stretch again.
+    #[test]
+    fn stale_nows_buy_the_global_drop_bucket_no_tokens() {
+        const CALLS: u32 = 600_000;
+        const EVERY: Duration = Duration::from_micros(100);
+        const STALE_NS: u64 = 1_000_000;
+        let t0 = Instant::now() + Duration::from_nanos(STALE_NS);
+        let mut bucket = TokenBucket::new_at(
+            t0,
+            AUDIT_DROP_GLOBAL_BURST,
+            super::AUDIT_DROP_GLOBAL_PER_SEC,
+        );
+        let mut rng = Rng(7);
+        let mut admitted = 0u32;
+        for n in 0..CALLS {
+            let now = (t0 + EVERY * n)
+                .checked_sub(Duration::from_nanos(rng.below(STALE_NS + 1)))
+                .expect("t0 leaves room for a stale now");
+            admitted += u32::from(bucket.allow(now));
+        }
+        // The clock's last reading is the bucket's whole refill.
+        let bound = f64::from(AUDIT_DROP_GLOBAL_BURST)
+            + super::AUDIT_DROP_GLOBAL_PER_SEC * (EVERY * (CALLS - 1)).as_secs_f64();
+        assert!(
+            f64::from(admitted) <= bound,
+            "{admitted} lines in a minute, bound {bound}",
+        );
     }
 
     /// Nanosecond percentiles of `samples` (sorted in place), as one line.

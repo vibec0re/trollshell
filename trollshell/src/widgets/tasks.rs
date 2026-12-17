@@ -764,23 +764,35 @@ fn picked_due(mode: DueMode, selected: Option<Date>) -> Option<jiff::ZonedDateTi
     due_value(mode, selected, &zoned_now())
 }
 
-/// [`DuePicker::set_value`]'s pure part: the chip `due` (date-only when
-/// `all_day`) seeds the picker with at `now`, the instant in the zone the
-/// host has now, and in "Pick" mode the date it selects. "Today" is
-/// [`tasks::today_for_due`]'s, the one [`tasks::format_due`]'s label reads:
-/// for a date-only due `now`'s own date (#1716), for a timed one `now`'s
-/// date in the zone the due carries (the tasks pass's). A seam, so the
-/// seeding can be tested without GTK, the real clock or the host's zone.
+/// [`DuePicker::set_value`]'s pure part: the chip `due` seeds the picker with
+/// at `now`, the instant in the zone the host has now, and in "Pick" mode the
+/// date it selects. The due's date is its own (read in the zone it carries,
+/// the tasks pass's), and "today" is `now`'s date, for every due: the today
+/// [`due_value`] saves "Today" and "Tomorrow" against. A seam, so the seeding
+/// can be tested without GTK, the real clock or the host's zone.
+///
+/// **Not the label's "today".** [`tasks::format_due`] reads a timed due's
+/// "today" in the zone the due carries ([`tasks::today_for_due`]), because
+/// the label also shows the due's wall clock, read in that zone: "Today,
+/// 06:00" is one zone's date and clock. The picker shows no clock. It names
+/// a day and saves that day's midnight in the zone the host has now, so it
+/// reads "today" there too. The two differ only for a timed due, and only
+/// after a host time-zone change until the next tasks pass republishes the
+/// list in the new zone (`needs_publish`). There, a today read in the due's
+/// zone moved a saved due: the #1717 review's Berlin pass read
+/// `DUE:20261217T050000Z` (00:00 on the 17th in New York), and at 19:00 on
+/// the 16th in New York (the 17th in Berlin) the popover opened on "Today"
+/// and saving it unchanged wrote `…16T05:00Z`, a day early. `main` before
+/// #1696 read chrono's `Local` today here for every due, as this does.
 fn seeded_mode(
     due: Option<&jiff::ZonedDateTime>,
-    all_day: bool,
     now: &jiff::ZonedDateTime,
 ) -> (DueMode, Option<Date>) {
     let Some(due) = due else {
         return (DueMode::None, None);
     };
     let date = due.date();
-    let today = tasks::today_for_due(due, all_day, now);
+    let today = now.date();
     if date == today {
         (DueMode::Today, None)
     } else if today.tomorrow().ok() == Some(date) {
@@ -792,11 +804,12 @@ fn seeded_mode(
 
 /// [`DuePicker::set_value`] without the widget: [`seeded_mode`] now, in the
 /// viewer's zone as the host has it now ([`zoned_now`], reread past jiff's
-/// cache of it, as [`picked_due`] reads it), so a date-only due seeds from
-/// the host's today even before the next tasks pass republishes the list in
-/// a new zone (#1716). Once per seeding, which is once per popover open.
-fn seeded_now(due: Option<&jiff::ZonedDateTime>, all_day: bool) -> (DueMode, Option<Date>) {
-    seeded_mode(due, all_day, &zoned_now())
+/// cache of it, as [`picked_due`] reads it), so a due seeds from the host's
+/// today, the one a save reads, even before the next tasks pass republishes
+/// the list in a new zone (#1716). Once per seeding, which is once per
+/// popover open.
+fn seeded_now(due: Option<&jiff::ZonedDateTime>) -> (DueMode, Option<Date>) {
+    seeded_mode(due, &zoned_now())
 }
 
 impl DuePicker {
@@ -996,12 +1009,11 @@ impl DuePicker {
     /// Flips the visible chip in sync so the popover doesn't open with
     /// `mode = Today` but the "No date" chip still pressed.
     ///
-    /// "Today" is the one [`tasks::format_due`]'s label reads
-    /// ([`seeded_now`]): where the host is now for a date-only due
-    /// (`all_day`), in the zone the due carries (the tasks pass's) for a
-    /// timed one.
-    fn set_value(&self, due: Option<&jiff::ZonedDateTime>, all_day: bool) {
-        let (mode, picked) = seeded_now(due, all_day);
+    /// "Today" is read where the host is now, for a timed due and a
+    /// date-only one (`_all_day`) alike: the today a save reads
+    /// ([`seeded_now`], [`seeded_mode`] for why it is not the label's).
+    fn set_value(&self, due: Option<&jiff::ZonedDateTime>, _all_day: bool) {
+        let (mode, picked) = seeded_now(due);
         if let Some(date) = picked {
             *self.selected.borrow_mut() = Some(date);
             if let Some(gdt) = glib_date(date) {
@@ -1108,15 +1120,17 @@ mod due_value_tests {
     };
     use super::{DueMode, due_value, pick_summary, picked_due, seeded_mode, seeded_now};
 
-    /// **A due the new zone's pass republished seeds "Tomorrow", and saves
-    /// unchanged** (#1715 review, MED, the picker's half;
+    /// **A due seeds "Tomorrow" and saves unchanged, whichever zone's pass
+    /// published it** (#1715 review, MED, the picker's half;
     /// `hytte_services::tasks`' `the_first_pass_after_a_zone_change_republishes_the_list`
     /// is the list's). `DUE:20261217T050000Z` is 00:00 on the 17th in New
     /// York. At 19:00 on the 16th there, the due a New York pass publishes
     /// seeds the edit popover with "Tomorrow", and saving that writes the
-    /// same instant back. The due a Berlin pass read (01:00 on the 17th
-    /// there), which the list kept until some task changed while its dedup
-    /// ignored the zone, seeded "Today", and saving that wrote 05:00Z on the
+    /// same instant back. So does the due a Berlin pass read (06:00 on the
+    /// 17th there, where it is already the 17th), which the list keeps until
+    /// the next pass republishes it: the picker's "today" is New York's for
+    /// every due (#1717 review, LOW). #1715 read it in the zone the due carries, so
+    /// that due seeded "Today", and saving it unchanged wrote 05:00Z on the
     /// 16th: the due moved a day early, as the review's run under libfaketime
     /// showed. A date three days out seeds "Pick" with that date.
     #[test]
@@ -1133,27 +1147,30 @@ mod due_value_tests {
         let save = |mode| due_value(mode, None, &now_in_new_york).map(|t| t.timestamp());
 
         let republished = stored.to_zoned_datetime(new_york.clone());
-        let (mode, picked) = seeded_mode(Some(&republished), false, &now_in_new_york);
+        let (mode, picked) = seeded_mode(Some(&republished), &now_in_new_york);
         assert_eq!((mode, picked), (DueMode::Tomorrow, None));
         assert_eq!(save(mode), Some(stored), "saved unchanged");
 
         let berlin_read = stored.to_zoned_datetime(berlin);
-        let (mode, _) = seeded_mode(Some(&berlin_read), false, &now_in_new_york);
         assert_eq!(
-            (mode, save(mode)),
-            (DueMode::Today, Some(utc(2026, 12, 16, 5))),
-            "fixture: what the list a Berlin pass left seeded, and saved a day early"
+            now.to_zoned_datetime(berlin_read.time_zone().clone())
+                .date(),
+            berlin_read.date(),
+            "fixture: in Berlin, the due is today"
+        );
+        let (mode, picked) = seeded_mode(Some(&berlin_read), &now_in_new_york);
+        assert_eq!(
+            (mode, picked, save(mode)),
+            (DueMode::Tomorrow, None, Some(stored)),
+            "the list a Berlin pass left seeds New York's Tomorrow, and saves unchanged"
         );
 
         let later = utc(2026, 12, 20, 5).to_zoned_datetime(new_york);
         assert_eq!(
-            seeded_mode(Some(&later), false, &now_in_new_york),
+            seeded_mode(Some(&later), &now_in_new_york),
             (DueMode::Pick, Some(jiff::civil::date(2026, 12, 20)))
         );
-        assert_eq!(
-            seeded_mode(None, false, &now_in_new_york),
-            (DueMode::None, None)
-        );
+        assert_eq!(seeded_mode(None, &now_in_new_york), (DueMode::None, None));
     }
 
     /// Berlin's and New York's current clocks as POSIX rules, so the #1716
@@ -1171,8 +1188,9 @@ mod due_value_tests {
     /// "Today", the 17th "Tomorrow", the 18th "Pick" on the 18th. Saving that
     /// writes the due's own date's New York midnight, as `main` did. Against
     /// Berlin's today the 17th seeded "Today" and the 18th "Tomorrow", and
-    /// saving moved both a day early. A timed due keeps the zone it carries:
-    /// `DUE:20261217T050000Z` from the Berlin list still seeds "Today"
+    /// saving moved both a day early. A timed due seeds from New York's today
+    /// too (#1717 review): `DUE:20261217T050000Z` from the Berlin list seeds
+    /// "Tomorrow" and saves unchanged
     /// (`a_due_republished_in_the_new_zone_seeds_tomorrow_and_saves_unchanged`).
     #[test]
     fn a_date_only_due_seeds_from_the_hosts_today_and_saves_on_its_date() {
@@ -1200,7 +1218,7 @@ mod due_value_tests {
                 jiff::civil::date(2026, 12, day),
                 &berlin,
             );
-            let (mode, picked) = seeded_mode(Some(&due), true, &now);
+            let (mode, picked) = seeded_mode(Some(&due), &now);
             assert_eq!((mode, picked), seeds, "the {day}th, seeded");
             assert_eq!(
                 due_value(mode, picked, &now).map(|t| t.timestamp()),
@@ -1208,11 +1226,17 @@ mod due_value_tests {
                 "the {day}th, saved"
             );
         }
-        let timed = utc(2026, 12, 17, 5).to_zoned_datetime(berlin);
+        let stored = utc(2026, 12, 17, 5);
+        let timed = stored.to_zoned_datetime(berlin);
+        let (mode, picked) = seeded_mode(Some(&timed), &now);
         assert_eq!(
-            seeded_mode(Some(&timed), false, &now),
-            (DueMode::Today, None),
-            "a timed due still seeds from the zone it carries"
+            (
+                mode,
+                picked,
+                due_value(mode, picked, &now).map(|t| t.timestamp())
+            ),
+            (DueMode::Tomorrow, None, Some(stored)),
+            "a timed due in the Berlin list seeds New York's Tomorrow too, and saves unchanged"
         );
     }
 
@@ -1363,7 +1387,7 @@ mod due_value_tests {
     const SEED_CHILD: &str = "TROLLSHELL_1716_DUE_SEED_CHILD";
     const SEED_CHILD_OK: &str = "trollshell-1716-due-seed-child-reached-the-end";
 
-    /// **A date-only due seeds from the zone the host has now** (#1716,
+    /// **A due seeds from the zone the host has now** (#1716,
     /// [`seeded_now`]): not from the zone the due was read in, and not from
     /// the one jiff cached. The child runs with `TZ` naming a scratch `TZif`
     /// file at +12:00, as `/etc/localtime` names the host's, and reads a
@@ -1433,7 +1457,7 @@ mod due_value_tests {
                 on.tomorrow().expect("in range"),
                 &published,
             );
-            let seeded = seeded_now(Some(&due), true);
+            let seeded = seeded_now(Some(&due));
             if today() != on {
                 continue;
             }
@@ -1585,13 +1609,19 @@ mod tests {
         (emissions, free_inside)
     }
 
-    /// **`set_value` seeds from the zone the due carries** (#1715 review,
-    /// MED): a due at the start of tomorrow in a zone 3 h 17 min east of the
-    /// host's opens the picker on "Tomorrow", with that chip pressed, on the
-    /// real clock. The rule itself is `due_value_tests`'
+    /// **`set_value` reads a due's date in the zone the due carries, against
+    /// the host's today** (#1715 review, MED; #1717 review, LOW): a due at
+    /// the start of the host's tomorrow, held in a zone 3 h 17 min east of
+    /// the host's, opens the picker on "Tomorrow", with that chip pressed, on
+    /// the real clock. In the host's zone that due is about 20:43 today, so a
+    /// picker that reread the due there would open on "Today". The due is
+    /// built from the host's date, the one the seeding compares against, so
+    /// the answer does not depend on the time of day (it did while the
+    /// seeding read "today" in the due's zone: from 20:43 on the host, that
+    /// zone is a day ahead). A run that crosses midnight on the host while it
+    /// seeds starts over. The rule itself is `due_value_tests`'
     /// `a_due_republished_in_the_new_zone_seeds_tomorrow_and_saves_unchanged`,
-    /// on a fixed clock; this is its wiring to the picker. A run that crosses
-    /// midnight in that zone while it seeds starts over.
+    /// on a fixed clock; this is its wiring to the picker.
     #[gtk::test]
     fn set_value_seeds_tomorrow_in_the_zone_the_due_carries() {
         adw::init().expect("libadwaita init");
@@ -1599,11 +1629,6 @@ mod tests {
         let east = jiff::tz::Offset::from_seconds(host.seconds() + 3 * 3600 + 17 * 60)
             .expect("an offset")
             .to_time_zone();
-        let today = || {
-            jiff::Timestamp::now()
-                .to_zoned_datetime(east.clone())
-                .date()
-        };
         for _ in 0..3 {
             let seeded_on = today();
             let due = hytte::services::calendar::local_midnight(
@@ -1622,15 +1647,16 @@ mod tests {
             );
             return;
         }
-        panic!("the clock crossed midnight in the test's zone on three runs");
+        panic!("the clock crossed midnight on the host on three runs");
     }
 
-    /// **`set_value` seeds a date-only due from the host's today** (#1716):
-    /// its `all_day` reaches the seeding. A due on the host's tomorrow, read
-    /// in a zone 24 h from the host's (so the two zones' dates differ at
-    /// every instant), opens the picker on "Tomorrow", with that chip
-    /// pressed, as a date-only due, and on another chip as a timed one, whose
-    /// today is its own zone's. The rule itself is `due_value_tests`'
+    /// **`set_value` seeds every due from the host's today** (#1716; #1717
+    /// review, LOW). A due on the host's tomorrow, read in a zone 24 h from
+    /// the host's (so the two zones' dates differ at every instant), opens
+    /// the picker on "Tomorrow", with that chip pressed, as a date-only due
+    /// and as a timed one. Today read in the due's own zone, or the due
+    /// reread in the host's, opens it on another chip either way. The rule
+    /// itself is `due_value_tests`'
     /// `a_date_only_due_seeds_from_the_hosts_today_and_saves_on_its_date`,
     /// on a fixed clock; this is its wiring to the picker. A run that crosses
     /// midnight on the host while it seeds starts over.
@@ -1661,16 +1687,13 @@ mod tests {
             if today() != seeded_on {
                 continue;
             }
-            assert_eq!(*date_only.mode.borrow(), DueMode::Tomorrow);
-            assert!(
-                date_only.chip_tomorrow.is_active(),
-                "the Tomorrow chip is pressed"
-            );
-            assert_ne!(
-                *timed.mode.borrow(),
-                DueMode::Tomorrow,
-                "fixture: the same due as a timed one reads its own zone's today, a day away"
-            );
+            for (picker, kind) in [(&date_only, "date-only"), (&timed, "timed")] {
+                assert_eq!(*picker.mode.borrow(), DueMode::Tomorrow, "{kind}");
+                assert!(
+                    picker.chip_tomorrow.is_active(),
+                    "{kind}: the Tomorrow chip is pressed"
+                );
+            }
             return;
         }
         panic!("the clock crossed midnight on the host on three runs");

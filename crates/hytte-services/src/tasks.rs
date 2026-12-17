@@ -866,9 +866,9 @@ fn parse_one(
 /// [`Task`]'s equality compares a due's instant alone, as chrono's did, but
 /// since #1696 a due also carries the zone its pass read
 /// ([`fresh_system_zone`](crate::calendar::fresh_system_zone)), and
-/// [`format_due`] and the due picker read a timed due's "today" in it
-/// ([`today_for_due`]; a date-only due's is read where the host is now, so
-/// it does not wait for this republish, #1716). After a host
+/// [`format_due`] reads a timed due's "today" in it ([`today_for_due`]; a
+/// date-only due's is read where the host is now, as is every due's in the
+/// due picker, so neither waits for this republish, #1716). After a host
 /// time-zone change a pass reads every due at the same instant, so the two
 /// lists compared equal and the published one kept the old zone until some
 /// task changed: in the #1715 review's run, a due at 00:00 on the 17th in New
@@ -1240,10 +1240,11 @@ fn format_due_at(task: &Task, now: &jiff::ZonedDateTime) -> String {
     format_due_on(task, today_for_due(due, task.due_all_day, now))
 }
 
-/// The date a due's own date is compared against as "today", at `now` (the
-/// instant in the zone the host has now): by [`format_due`] and by the due
-/// picker's seeding (`widgets::tasks` in `trollshell`), so a label and the
-/// chip the edit popover opens on agree.
+/// The date [`format_due`]'s label compares a due's own date against as
+/// "today", at `now` (the instant in the zone the host has now). The label's
+/// rule only: the due picker's seeding (`widgets::tasks` in `trollshell`)
+/// reads "today" as `now`'s date for every due, since it shows no clock and
+/// saves the day's midnight in `now`'s zone (#1717 review).
 ///
 /// - **Date-only** (`all_day`): `now`'s own date. Such a due names a date,
 ///   not an instant; a pass holds it as that date's first instant in the zone

@@ -2964,9 +2964,14 @@ impl DropBudgets {
             return lines;
         };
         let earlier = std::mem::take(&mut audit.suppressed);
-        if let Some(id) = self.by_refill.remove(&from) {
-            self.by_refill.insert(to, id);
-        }
+        // Refile under the new key. `track` filed the entry and every spend
+        // refiles it, so the old key is there. Were it ever missing, the
+        // entry is filed anyway, under its own id: an entry left out of the
+        // index would never be retired.
+        let filed = self.by_refill.remove(&from);
+        debug_assert!(filed.is_some(), "{plugin_id} is filed under its key");
+        self.by_refill
+            .insert(to, filed.unwrap_or_else(|| plugin_id.to_owned()));
         let record = DropLine::Record {
             suppressed: earlier,
         };

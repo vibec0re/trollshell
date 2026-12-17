@@ -720,9 +720,9 @@ fn legend_row_from(
 /// One battery's line of the legend, at `line` of `grid`: a dot in its
 /// colour, its name, and its reading in each graph. The name and readings are
 /// plain text (the name comes from `UPower`, #753's rule); only the dot, whose
-/// markup is this function's own, is markup. An unusually long name is cut
-/// with an ellipsis rather than widening the drawer, and reads whole in its
-/// tooltip.
+/// markup is this function's own, is markup. An unusually long name is capped
+/// at 16 characters wide and cut with an ellipsis, so it does not widen the
+/// drawer, and reads whole in its tooltip.
 fn legend_entry(grid: &gtk::Grid, line: i32, entry: &LegendEntry) {
     let [r, g, b] = entry.color;
     let swatch = gtk::Label::new(None);
@@ -734,6 +734,10 @@ fn legend_entry(grid: &gtk::Grid, line: i32, entry: &LegendEntry) {
     name.add_css_class("ts-stat-value");
     name.set_xalign(0.0);
     name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    // Without a cap the label asks for its whole text as its natural width, so
+    // an unusually long name would widen the drawer despite the ellipsis
+    // (that only lets it shrink).
+    name.set_max_width_chars(16);
     name.set_tooltip_text(Some(&entry.name));
     grid.attach(&name, 1, line, 1, 1);
     for (column, reading) in [(2, &entry.charge), (3, &entry.rate)] {
@@ -1701,6 +1705,54 @@ mod history_row_tests {
             let first = *one.get_or_insert(charge);
             assert_eq!(charge, first, "{what} against one battery");
         }
+    }
+
+    /// The Battery section's natural width, as the drawer's column asks for
+    /// it: the three rows in one list, measured with no window and no default
+    /// size to hide a widening (#1720 final re-check, LOW-1).
+    fn natural_width(batteries: Vec<BatteryTrace>) -> i32 {
+        let history = Mutable::new(BatteryHistory {
+            batteries,
+            span: Duration::from_hours(3),
+        });
+        let columns = Columns::new();
+        let list = gtk::ListBox::new();
+        list.append(&graph_row(Graph::Charge, history.signal_cloned(), &columns).row);
+        list.append(&graph_row(Graph::Discharge, history.signal_cloned(), &columns).row);
+        list.append(&legend_row_from(history.signal_cloned()));
+        pump();
+        list.measure(gtk::Orientation::Horizontal, -1).1
+    }
+
+    /// **A long battery name does not widen the drawer (#1720 final
+    /// re-check, LOW-1).** A 30-character name leaves the Battery section's
+    /// natural width what `BAT0` and `BAT1` give it, not wider by the name.
+    ///
+    /// **Falsified** by removing the legend name's `set_max_width_chars`.
+    #[gtk::test]
+    fn a_long_battery_name_does_not_widen_the_section() {
+        adw::init().expect("libadwaita init");
+        let named = |path: &str, native: &str, charge: f64| BatteryTrace {
+            native_path: Some(native.to_owned()),
+            ..battery(path, charge)
+        };
+        let long = "a-very-long-battery-name-30-ch";
+        assert_eq!(long.len(), 30);
+        let with = |name: &str| {
+            natural_width(vec![
+                named(BAT0, "BAT0", 57.0),
+                named("/org/freedesktop/UPower/devices/battery_x", name, 80.0),
+            ])
+        };
+        let short = natural_width(vec![named(BAT0, "BAT0", 57.0), named(BAT1, "BAT1", 80.0)]);
+        assert!(short > 0, "{short}");
+        // The cap is on the name, so a name past it asks for no more than one
+        // at it (a 16-character name is the widest the legend ever asks for,
+        // which is a little wider than `BAT1`).
+        let capped = with("0123456789abcdef");
+        assert_eq!(with(long), capped, "a 30-character name widened the section");
+        assert_eq!(with(&long.repeat(3)), capped, "a 90-character name did");
+        assert!(capped < short + 60, "{capped} against {short}");
     }
 }
 

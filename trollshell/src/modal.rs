@@ -513,6 +513,12 @@ struct ModalPanel {
     /// Workspaces Edit sub-page — can grow the card past the screen, and a page
     /// that fits never scrolls.
     scroller: gtk::ScrolledWindow,
+    /// The target [`ModalPanel::scroller`]'s current offset belongs to: the one
+    /// [`set_stack_active`] last showed, kept across a close (unlike
+    /// [`ModalPanel::current`]). That function resets the offset only when a
+    /// different target comes in, so re-showing the same page keeps the reader's
+    /// place (#1728 review, LOW 2).
+    scroll_owner: RefCell<Option<Active>>,
     /// The visible `.ts-drawer` card — a `gtk::Overlay` whose custom-drawn
     /// background paints the concave-flare silhouette (#34) behind the page
     /// content. Measured (post-map) for its real allocated size so the *card*,
@@ -929,6 +935,7 @@ pub fn install(monitor: &Monitor, bar: &BarHandle, edge: Edge, offset: i32) {
                 revealer,
                 stack,
                 scroller,
+                scroll_owner: RefCell::new(None),
                 card,
                 current: RefCell::new(None),
                 positioner,
@@ -1281,15 +1288,26 @@ fn ensure_page(stack: &gtk::Stack, page: Page) {
 /// eagerly in [`build_pages_stack`] and always exists, so it needs no
 /// build-on-first-open (#349 PR2).
 ///
-/// Also scrolls the drawer back to its top (#1728). Every page now shares the
-/// card's one [`ModalPanel::scroller`], so without this a page would open at
-/// whatever offset the *previous* page was left scrolled to — down a long
-/// Network list, say — and so would the same page reopened after a close. Being
-/// the choke point for a page *becoming* visible is what makes this the place:
-/// the paths that re-show the page already on screen (`toggle_keep_open`'s
-/// arm of [`toggle_panel`], [`reshow_plugin_if_open`]) do not come through here,
-/// and keep the user where they were. The Stats deep link (#516) runs after
-/// this on every route and lands its own card from the top.
+/// Also scrolls the drawer back to its top (#1728) — **when the target
+/// changes**, and only then. Every page shares the card's one
+/// [`ModalPanel::scroller`], so without the reset a page would open at whatever
+/// offset the *previous* page was left scrolled to, down a long Network list,
+/// say.
+///
+/// Many routes come through here for the page that is **already** on screen,
+/// though, not only the ones that look like a swap: [`show_panel_active`]
+/// re-shows it for `open_by_key`/[`open_on_focused`] (a notification click
+/// while Notifications is open, the Bluetooth prompt, a keybind), and
+/// [`switch_active`]'s in-place deep link does the same. Resetting on every call
+/// threw the reader back to the top on all of those (#1728 review, LOW 2), so
+/// the reset is keyed on [`ModalPanel::scroll_owner`] — the target the offset
+/// belongs to — rather than on the call. The key is the whole [`Active`], not
+/// the stack child's name: every plugin's page shares the one
+/// [`PLUGIN_STACK_CHILD`], and every card's Edit form the one
+/// [`WORKSPACE_EDIT_STACK_CHILD`], so the name alone would carry one plugin's
+/// offset into another's page. Reopening a closed drawer on the page it was
+/// last showing keeps that page's place too. The Stats deep link (#516) runs
+/// after this on every route and lands its own card either way.
 fn set_stack_active(panel: &ModalPanel, active: &Active) {
     match active {
         Active::Builtin(page) => ensure_page(&panel.stack, *page),
@@ -1298,8 +1316,12 @@ fn set_stack_active(panel: &ModalPanel, active: &Active) {
         Active::Plugin(_) | Active::WorkspaceEdit(_) => {}
     }
     panel.stack.set_visible_child_name(active.stack_name());
-    let vadj = panel.scroller.vadjustment();
-    vadj.set_value(vadj.lower());
+    let target_changed = panel.scroll_owner.borrow().as_ref() != Some(active);
+    if target_changed {
+        *panel.scroll_owner.borrow_mut() = Some(active.clone());
+        let vadj = panel.scroller.vadjustment();
+        vadj.set_value(vadj.lower());
+    }
 }
 
 /// Thin built-in wrapper over [`set_stack_active`] — the four historical callers
@@ -2211,7 +2233,8 @@ fn set_widget_margin(widget: &impl IsA<gtk::Widget>, edge: LayerEdge, margin: i3
 /// the converging loop [`BarGeometry::available_card_height`] describes. For a
 /// Top/Bottom bar it re-derives the same number, which GTK ignores.
 ///
-/// Also (#516) re-applies any pending Stats-page scroll target here. A fresh
+/// Also (#516) re-applies any pending Stats-page scroll target here — **when
+/// the drawer opened on Stats**, and only then (#1728 review, HIGH 1). A fresh
 /// drawer open runs [`on_page_show`] *before* `window.present()` (see
 /// [`show_panel_active`]), so that first attempt may fire against an
 /// allocation that isn't settled yet; re-triggering it once the window is
@@ -2219,7 +2242,9 @@ fn set_widget_margin(widget: &impl IsA<gtk::Widget>, edge: LayerEdge, margin: i3
 /// same settled-frame guarantee the margin recompute below needs. Both
 /// triggers land on the same idempotent idle-deferred computation
 /// (`panels::stats`'s own `"stats.scroll"` action handler), so firing twice
-/// is harmless.
+/// is harmless. Firing it for any *other* page is not: the drawer's scroller is
+/// shared by every page since #1728, and the hidden Stats page still answers
+/// its old card offset.
 fn wire_recenter_on_map(window: &gtk::Window, key: String) {
     window.connect_map(move |_| {
         let key = key.clone();
@@ -2230,8 +2255,17 @@ fn wire_recenter_on_map(window: &gtk::Window, key: String) {
             let Some(panel) = live_panel(&key) else {
                 return;
             };
+            // Only while Stats is the page on show (#1728 review, HIGH 1). The
+            // Stats page stays built in the stack after the drawer leaves it and
+            // its pending section is never consumed, so firing this on every
+            // map scrolled the drawer — now shared by every page — to that old
+            // offset under whatever page it had just opened.
+            let shows_stats =
+                matches!(&*panel.current.borrow(), Some(Active::Builtin(Page::Stats)));
             apply_card_height_cap(&panel);
-            apply_stats_scroll(&panel);
+            if shows_stats {
+                apply_stats_scroll(&panel);
+            }
             reposition_card(&panel);
         });
     });
@@ -3480,6 +3514,7 @@ mod gtk_tests {
             revealer: gtk::Revealer::new(),
             stack,
             scroller,
+            scroll_owner: RefCell::new(None),
             card: gtk::Overlay::new(),
             current: RefCell::new(None),
             positioner: gtk::Box::new(gtk::Orientation::Vertical, 0),
@@ -5170,29 +5205,40 @@ mod gtk_tests {
     /// [`super::build_drawer_card`] around a stack configured by
     /// [`super::new_pages_stack`], inside [`super::build_revealer`] and
     /// [`super::build_positioner`] — hung in a real window and mounted in
-    /// `PANELS` under `key`, with `install`'s map-time recompute wired. That is
-    /// `install`'s tree minus the layer-shell surface and the click-catcher,
-    /// neither of which the card's size or its scrolling depends on. Unlike
-    /// [`harness_panel`], this one is laid out for real once it opens.
+    /// `PANELS` under `key`, with `install`'s map-time recompute and retract
+    /// handler wired. That is `install`'s tree minus the layer-shell surface and
+    /// the click-catcher, neither of which the card's size or its scrolling
+    /// depends on. Unlike [`harness_panel`], this one is laid out for real once
+    /// it opens. The window is the monitor's size, as the real fullscreen
+    /// drawer surface is, so a card that grows on a swap is not held back by a
+    /// window sized to the page it opened on.
     ///
     /// `budget` is the screen height the drawer should find room for: the
     /// stand-in bar's `offset` is chosen so the live
     /// [`BarGeometry::available_card_height`] comes out at exactly that
-    /// (monitor height − offset − the never-mapped bar's 0 px thickness −
-    /// [`super::CARD_CHROME_VERTICAL`]), so a test can pick a budget well under
-    /// any page it builds whatever height the display has. Each test asserts
-    /// the budget back off `available_card_height` itself rather than trusting
-    /// this arithmetic. The budget has to fit the display: `xvfb-run`'s default
-    /// screen is 640×480, here and in `checks.system-tests`, and a bigger one
-    /// would need a negative offset, i.e. a negative margin on the positioner.
+    /// (monitor height − offset − the bar's thickness, 0 px for the never-mapped
+    /// default one − [`super::CARD_CHROME_VERTICAL`]), so a test can pick a
+    /// budget well under any page it builds whatever height the display has.
+    /// Each test asserts the budget back off `available_card_height` itself
+    /// rather than trusting this arithmetic. The budget has to fit the display:
+    /// `xvfb-run`'s default screen is 640×480, here and in
+    /// `checks.system-tests`, and a bigger one would need a negative offset,
+    /// i.e. a negative margin on the positioner.
     ///
-    /// The revealer's slide and the stack's crossfade and size interpolation
-    /// are off, so the allocations a test reads are settled ones rather than a
-    /// frame of an animation.
+    /// The page stack is the production one, its 140 ms crossfade and size
+    /// interpolation included (#1728 review, MEDIUM 1: a swap test without them
+    /// could not see the deep link clamping against a mid-transition height).
+    /// Only the revealer's slide is off, so a fresh open is laid out at once.
     fn screen_drawer(key: &str, budget: i32) -> Rc<ModalPanel> {
+        screen_drawer_under(key, budget, &gtk::Window::new())
+    }
+
+    /// [`screen_drawer`] hanging off `bar_window`, whose live height is part of
+    /// the budget — for the test that changes the bar under an open drawer.
+    fn screen_drawer_under(key: &str, budget: i32, bar_window: &gtk::Window) -> Rc<ModalPanel> {
         let monitor = test_monitor();
-        let (_, monitor_height) = monitor.size();
-        let offset = monitor_height - super::CARD_CHROME_VERTICAL - budget;
+        let (monitor_width, monitor_height) = monitor.size();
+        let offset = monitor_height - super::CARD_CHROME_VERTICAL - budget - bar_window.height();
         assert!(
             offset >= 0,
             "test setup: a {budget} px budget does not fit this {monitor_height} px display"
@@ -5201,11 +5247,9 @@ mod gtk_tests {
             edge: Edge::Top,
             offset,
             monitor,
-            bar_window: gtk::Window::new(),
+            bar_window: bar_window.clone(),
         };
         let stack = super::new_pages_stack();
-        stack.set_transition_type(gtk::StackTransitionType::None);
-        stack.set_interpolate_size(false);
         let (card, scroller) = super::build_drawer_card(&geometry, &stack);
         let revealer = super::build_revealer(&geometry);
         revealer.set_transition_type(gtk::RevealerTransitionType::None);
@@ -5213,13 +5257,16 @@ mod gtk_tests {
         let positioner = super::build_positioner(&geometry);
         positioner.append(&revealer);
         let window = gtk::Window::new();
+        window.set_default_size(monitor_width, monitor_height);
         window.set_child(Some(&positioner));
         super::wire_recenter_on_map(&window, key.to_owned());
+        super::wire_retract_finish(&revealer, key.to_owned());
         let panel = Rc::new(ModalPanel {
             window,
             revealer,
             stack,
             scroller,
+            scroll_owner: RefCell::new(None),
             card,
             current: RefCell::new(None),
             positioner,
@@ -5935,6 +5982,346 @@ mod gtk_tests {
              it (upper {} over page {})",
             outer.upper(),
             outer.page_size()
+        );
+    }
+
+    // ── #1728 review round ───────────────────────────────────────────────────
+
+    /// A stand-in Stats page — five 200 px cards, through the production
+    /// `panels::stats::finish_stats_page` — mounted in `panel`'s stack under
+    /// `Page::Stats`. Returns its Memory and Disks cards (tops at 200 and 600).
+    fn stats_stand_in(panel: &ModalPanel) -> (gtk::Widget, gtk::Widget) {
+        use crate::components::layout::DRAWER_MAX_WIDTH;
+        use crate::panels::stats::{StatsSection, finish_stats_page};
+
+        let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let sections: Vec<(StatsSection, gtk::Widget)> = [
+            StatsSection::Cpu,
+            StatsSection::Memory,
+            StatsSection::Gpu,
+            StatsSection::Disks,
+            StatsSection::Services,
+        ]
+        .into_iter()
+        .map(|section| {
+            let card = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            card.set_size_request(-1, 200);
+            column.append(&card);
+            (section, card.upcast())
+        })
+        .collect();
+        let (memory, disks) = (sections[1].1.clone(), sections[3].1.clone());
+        let page = finish_stats_page(&column, DRAWER_MAX_WIDTH, sections);
+        panel.stack.add_named(&page, Some(Page::Stats.stack_name()));
+        (memory, disks)
+    }
+
+    /// Whether `card` sits at the top of `panel`'s drawer viewport, with the
+    /// drawer laid out, scrollable and scrolled — the non-vacuous "landed" of
+    /// [`the_stats_deep_link_scrolls_the_drawer_to_its_card`].
+    fn landed(panel: &ModalPanel, card: &gtk::Widget) -> bool {
+        let vadj = panel.scroller.vadjustment();
+        panel.scroller.height() > 0
+            && vadj.upper() > vadj.page_size()
+            && vadj.value() > 0.0
+            && card
+                .compute_bounds(&panel.scroller)
+                .is_some_and(|bounds| bounds.y().abs() < 1.0)
+    }
+
+    /// **#1728 review, HIGH 1, the reviewer's repro.** Deep-link Stats to
+    /// Disks, close the drawer, open a page taller than the screen: it must
+    /// open at its top. It opened 600 px down — Disks' offset — because the map
+    /// handler re-ran the Stats scroll on every map whatever page was showing,
+    /// the pending section is never consumed, and the hidden Stats page still
+    /// answers its old card offset against the drawer's now-shared scroller.
+    ///
+    /// **Falsified** by removing both guards (the map handler's "only while
+    /// Stats is shown" and the scroll's `on_visible_page`): the page opens at
+    /// 600. Either guard alone keeps this scenario green — the second test
+    /// below is the one only `on_visible_page` covers.
+    #[gtk::test]
+    fn a_page_opened_after_a_stats_deep_link_opens_at_its_top() {
+        use crate::panels::stats::{StatsSection, prune_pending_scroll, set_scroll_target};
+
+        const KEY: &str = "test-1728-h1-reopen";
+        if !crate::plugins::host_is_live() {
+            crate::plugins::install_test_handles();
+        }
+        let panel = screen_drawer(KEY, 300);
+        let _mounted = Mounted {
+            keys: &[KEY],
+            panels: vec![panel.clone()],
+        };
+        let (_, disks) = stats_stand_in(&panel);
+        let (network, _) = rows_page(30);
+        panel
+            .stack
+            .add_named(&network, Some(Page::Network.stack_name()));
+
+        set_scroll_target(&test_monitor(), StatsSection::Disks);
+        super::show_panel(&panel, Page::Stats);
+        settle(3000, || landed(&panel, &disks));
+        assert!(landed(&panel, &disks), "premise: the deep link landed");
+
+        super::retract_by_key(KEY);
+        settle(3000, || panel.current.borrow().is_none());
+        assert!(
+            panel.current.borrow().is_none() && !panel.window.is_visible(),
+            "premise: the drawer closed"
+        );
+
+        super::show_panel(&panel, Page::Network);
+        let vadj = panel.scroller.vadjustment();
+        settle(3000, || {
+            network.height() > 0 && vadj.page_size() > 0.0 && vadj.upper() > vadj.page_size()
+        });
+        // Let everything the map queued run.
+        settle(500, || false);
+        let value = vadj.value();
+        prune_pending_scroll(&[]);
+        assert!(
+            network.height() > 0 && vadj.upper() > vadj.page_size(),
+            "premise: Network is laid out and taller than the drawer"
+        );
+        assert!(
+            value < 0.5,
+            "a page opened after a Stats deep link must open at its top, not at {value} \
+             (Disks' old offset is 600)"
+        );
+    }
+
+    /// HIGH 1's other door: a Stats scroll **queued** (here a keep-open re-show
+    /// for Memory) and then overtaken by a swap to another page in the same
+    /// main-loop turn must not move the page that is now on show. The guard is
+    /// checked when the scroll runs, not when it was queued.
+    ///
+    /// **Falsified** by dropping `on_visible_page` from the scroll worker: the
+    /// queued scroll runs against the hidden Stats page and puts Network at
+    /// Memory's 200.
+    #[gtk::test]
+    fn a_stats_scroll_overtaken_by_a_swap_leaves_the_new_page_alone() {
+        use crate::panels::stats::{StatsSection, prune_pending_scroll, set_scroll_target};
+
+        const KEY: &str = "test-1728-h1-swap";
+        if !crate::plugins::host_is_live() {
+            crate::plugins::install_test_handles();
+        }
+        let monitor = test_monitor();
+        let panel = screen_drawer(KEY, 300);
+        let _mounted = Mounted {
+            keys: &[KEY],
+            panels: vec![panel.clone()],
+        };
+        let (_, disks) = stats_stand_in(&panel);
+        let (network, _) = rows_page(30);
+        panel
+            .stack
+            .add_named(&network, Some(Page::Network.stack_name()));
+
+        set_scroll_target(&monitor, StatsSection::Disks);
+        super::show_panel(&panel, Page::Stats);
+        settle(3000, || landed(&panel, &disks));
+        assert!(landed(&panel, &disks), "premise: the deep link landed");
+
+        set_scroll_target(&monitor, StatsSection::Memory);
+        let trigger = panel.window.clone().upcast::<gtk::Widget>();
+        super::toggle_panel(&panel, Active::Builtin(Page::Stats), &trigger, false);
+        super::toggle_panel(&panel, Active::Builtin(Page::Network), &trigger, true);
+        settle(1000, || false);
+        let value = panel.scroller.vadjustment().value();
+        prune_pending_scroll(&[]);
+        assert_eq!(
+            *panel.current.borrow(),
+            Some(Active::Builtin(Page::Network)),
+            "premise: the swap happened"
+        );
+        assert!(
+            value < 0.5,
+            "the page swapped in must stay at its top, not at {value} (Memory's offset is 200)"
+        );
+    }
+
+    /// **#1728 review, MEDIUM 1.** Swapping into Stats in an **open** drawer —
+    /// through the production page stack, 140 ms crossfade and size
+    /// interpolation included — still lands the deep link. During the
+    /// crossfade the stack reports a height between Audio's and Stats', the
+    /// drawer's adjustment is that short, and the scroll clamped to it and was
+    /// never re-applied (the reviewer's repro ended at 0 with Disks at 600).
+    ///
+    /// **Falsified** by dropping the wait for `transition-running` from the
+    /// scroll worker.
+    #[gtk::test]
+    fn swapping_into_stats_in_an_open_drawer_lands_the_deep_link() {
+        use crate::panels::stats::{StatsSection, prune_pending_scroll, set_scroll_target};
+
+        const KEY: &str = "test-1728-m1-swap";
+        if !crate::plugins::host_is_live() {
+            crate::plugins::install_test_handles();
+        }
+        let panel = screen_drawer(KEY, 300);
+        let _mounted = Mounted {
+            keys: &[KEY],
+            panels: vec![panel.clone()],
+        };
+        let (_, disks) = stats_stand_in(&panel);
+        let (audio, _) = rows_page(2);
+        panel
+            .stack
+            .add_named(&audio, Some(Page::Audio.stack_name()));
+        assert!(
+            panel.stack.transition_type() == gtk::StackTransitionType::Crossfade
+                && panel.stack.interpolates_size(),
+            "premise: the production stack configuration"
+        );
+
+        super::show_panel(&panel, Page::Audio);
+        settle(3000, || audio.height() > 0);
+
+        set_scroll_target(&test_monitor(), StatsSection::Disks);
+        let trigger = panel.window.clone().upcast::<gtk::Widget>();
+        super::toggle_panel(&panel, Active::Builtin(Page::Stats), &trigger, true);
+        settle(3000, || landed(&panel, &disks));
+        let vadj = panel.scroller.vadjustment();
+        let report = format!(
+            "Disks at {:?}; drawer value {} upper {} page {}",
+            disks.compute_bounds(&panel.scroller).map(|b| b.y()),
+            vadj.value(),
+            vadj.upper(),
+            vadj.page_size()
+        );
+        prune_pending_scroll(&[]);
+        assert!(
+            landed(&panel, &disks),
+            "a swap into Stats must land the Disks card at the top of the drawer ({report})"
+        );
+    }
+
+    /// **#1728 review, LOW 1.** A bar that changes thickness under an open
+    /// drawer re-bounds the card: `wire_recenter_on_bar_geometry`'s `is_open`
+    /// branch re-pushes the cap from the live geometry.
+    ///
+    /// **Falsified** by deleting that branch's `apply_card_height_cap` call:
+    /// the cap stays at the old budget.
+    #[gtk::test]
+    fn a_bar_that_grows_under_an_open_drawer_re_bounds_the_card() {
+        const KEY: &str = "test-1728-l1-bar";
+        const BUDGET: i32 = 300;
+        const THIN: i32 = 30;
+        const THICK: i32 = 80;
+        if !crate::plugins::host_is_live() {
+            crate::plugins::install_test_handles();
+        }
+        let bar = gtk::Window::new();
+        bar.set_decorated(false);
+        let bar_content = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        bar_content.set_size_request(200, THIN);
+        bar.set_child(Some(&bar_content));
+        bar.present();
+        settle(3000, || bar.height() == THIN);
+        assert_eq!(bar.height(), THIN, "premise: the stand-in bar mapped");
+
+        let panel = screen_drawer_under(KEY, BUDGET, &bar);
+        let _mounted = Mounted {
+            keys: &[KEY],
+            panels: vec![panel.clone()],
+        };
+        super::wire_recenter_on_bar_geometry(&bar, KEY.to_owned());
+        let (network, _) = rows_page(30);
+        panel
+            .stack
+            .add_named(&network, Some(Page::Network.stack_name()));
+        super::show_panel(&panel, Page::Network);
+        settle(3000, || panel.scroller.height() > 0);
+        assert_eq!(
+            panel.scroller.max_content_height(),
+            BUDGET,
+            "premise: opened at the budget"
+        );
+
+        bar_content.set_size_request(200, THICK);
+        settle(3000, || {
+            bar.height() == THICK && panel.scroller.max_content_height() != BUDGET
+        });
+        let cap = panel.scroller.max_content_height();
+        bar.destroy();
+        assert_eq!(
+            cap,
+            BUDGET - (THICK - THIN),
+            "a bar {} px thicker must take that much off the open card's cap",
+            THICK - THIN
+        );
+    }
+
+    /// **#1728 review, LOW 2.** Routes that re-show the page already on screen
+    /// — `open_by_key` (a notification click with Notifications open, the
+    /// Bluetooth prompt, a keybind) and `switch_active`'s in-place deep link —
+    /// keep the reader's place; another target resets it, including another
+    /// plugin's page, which shares the one plugin stack child with the first.
+    ///
+    /// **Falsified** by resetting on every `set_stack_active` call (the
+    /// `open_by_key` assertion reds), and by keying the reset on the stack
+    /// child's name (the plugin-to-plugin assertion reds).
+    #[gtk::test]
+    fn re_showing_the_page_on_screen_keeps_the_readers_place() {
+        const KEY: &str = "test-1728-l2-place";
+        if !crate::plugins::host_is_live() {
+            crate::plugins::install_test_handles();
+        }
+        let panel = screen_drawer(KEY, 300);
+        let _mounted = Mounted {
+            keys: &[KEY],
+            panels: vec![panel.clone()],
+        };
+        let (network, _) = rows_page(30);
+        let (plugin, _) = rows_page(30);
+        panel
+            .stack
+            .add_named(&network, Some(Page::Network.stack_name()));
+        panel
+            .stack
+            .add_named(&plugin, Some(super::PLUGIN_STACK_CHILD));
+        let vadj = panel.scroller.vadjustment();
+        let at = |value: f64| (vadj.value() - value).abs() < 0.5;
+        let scroll_to = |value: f64| {
+            vadj.set_value(value);
+            settle(3000, || at(value));
+        };
+
+        super::show_panel(&panel, Page::Network);
+        settle(3000, || {
+            vadj.page_size() > 0.0 && vadj.upper() > vadj.page_size()
+        });
+        scroll_to(400.0);
+        assert!(at(400.0), "premise: Network scrolled down");
+
+        super::open_by_key(KEY, Page::Network);
+        assert!(
+            at(400.0),
+            "re-opening the page on screen must keep the place (now {})",
+            vadj.value()
+        );
+        super::switch_active(Page::Network);
+        assert!(
+            at(400.0),
+            "a deep link to the page on screen must keep the place (now {})",
+            vadj.value()
+        );
+
+        let trigger = panel.window.clone().upcast::<gtk::Widget>();
+        super::toggle_panel(&panel, Active::Plugin("a".to_owned()), &trigger, true);
+        assert!(at(0.0), "another page opens at its top");
+        settle(3000, || {
+            plugin.height() > 0 && vadj.upper() > vadj.page_size()
+        });
+        scroll_to(300.0);
+        assert!(at(300.0), "premise: plugin a scrolled down");
+        super::toggle_panel(&panel, Active::Plugin("b".to_owned()), &trigger, true);
+        assert!(
+            at(0.0),
+            "another plugin's page opens at its top, though it shares plugin a's stack child \
+             (now {})",
+            vadj.value()
         );
     }
 }

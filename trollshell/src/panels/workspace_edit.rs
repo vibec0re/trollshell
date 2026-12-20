@@ -851,23 +851,24 @@ fn build_form(seed: &Draft, seams: &RowSeams) -> gtk::Widget {
 
     // **The body scrolls; the action row does not** (review MEDIUM 5).
     //
-    // `finish_page_clamped` is an `adw::Clamp` — a *width* cap — and the drawer
-    // surface is as tall as the screen and imposes no height on its child; it
-    // simply clips whatever does not fit. Measured: this form is ~428 px with
+    // `finish_page_clamped` is an `adw::Clamp` — a *width* cap — and when this
+    // was written the drawer imposed no height on its page either: the surface
+    // simply clipped whatever did not fit. Measured: this form is ~428 px with
     // one app and ~69 px per row after that, with `min == natural`, so GTK
     // cannot even squeeze it — Save and Cancel walked off the bottom at six apps
     // on a 768 px panel and ten on 1080p, with no keyboard route out.
     //
     // A scroller around the *whole* page would answer the clipping and still
     // leave Save ten rows down, reachable only by scrolling past the list you
-    // were editing. So the scroller takes the body and the buttons sit under it,
-    // always on screen whatever the app count — which is also just what a form
-    // looks like.
+    // were editing — and since #1728 that is exactly the drawer's own fallback
+    // for a page taller than the screen. So this scroller takes the body and
+    // the buttons sit under it, always on screen whatever the app count — which
+    // is also just what a form looks like.
     //
-    // The cap is what makes the scroller scroll at all: with
-    // `propagate_natural_height` and no `max_content_height` it requests its
-    // whole content height and the drawer grants it, and the clipping is exactly
-    // as it was (the same trap `panels::workspaces::build_column` documents).
+    // The cap bounds the body under the screen on its own terms: with
+    // `propagate_natural_height` and no `max_content_height` the scroller asks
+    // for its whole content height, and the drawer grants it up to the screen
+    // (the same trap `panels::workspaces::build_column` documents).
     let scroller = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
         .vscrollbar_policy(gtk::PolicyType::Automatic)
@@ -2438,11 +2439,13 @@ mod tests {
     /// **Review MEDIUM 5**: Save and Cancel must stay reachable with a long app
     /// list in a drawer-sized window.
     ///
-    /// `finish_page_clamped` is an `adw::Clamp` — a *width* cap — and the drawer
-    /// surface is as tall as the screen and imposes no height on the page; it
-    /// simply clips whatever does not fit. Measured before the fix: ~428 px with
-    /// one app and ~69 px per row after that, with `min == natural`, so Save
-    /// walked off the bottom at six apps on a 768 px panel and ten on 1080p,
+    /// `finish_page_clamped` is an `adw::Clamp` — a *width* cap — and when this
+    /// was written the drawer imposed no height on the page either: the surface
+    /// simply clipped whatever did not fit. (Since #1728 the drawer bounds every
+    /// page at the screen and scrolls one taller than it, which would reach Save
+    /// only by scrolling past the whole list.) Measured before the fix: ~428 px
+    /// with one app and ~69 px per row after that, with `min == natural`, so
+    /// Save walked off the bottom at six apps on a 768 px panel and ten on 1080p,
     /// with no keyboard route out.
     ///
     /// Asserted with `assert_inside_and_hittable`'s discipline — geometry in the

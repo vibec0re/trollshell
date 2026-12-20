@@ -448,12 +448,13 @@ fn stats_width_pin(content: &impl IsA<gtk::Widget>) -> gtk::ScrolledWindow {
 fn install_stats_actions(page: &gtk::Widget, sections: Vec<(StatsSection, gtk::Widget)>) {
     let action_group = gio::SimpleActionGroup::new();
 
+    let wait = TransitionWait::default();
     let scroll_action = gio::SimpleAction::new("scroll", Some(glib::VariantTy::STRING));
     scroll_action.connect_activate(move |_, param| {
         let Some(key) = param.and_then(glib::Variant::str) else {
             return;
         };
-        apply_scroll(&sections, key);
+        apply_scroll(&sections, key, &wait);
     });
     action_group.add_action(&scroll_action);
 
@@ -526,7 +527,11 @@ pub fn panel_stats_services() -> gtk::Widget {
 /// (#212-family lore). No-ops quietly if nothing is pending for that monitor,
 /// the target isn't one of this page's cards, or the page isn't laid out yet
 /// (e.g. the drawer was closed again before the idle tick ran).
-fn apply_scroll(sections: &[(StatsSection, gtk::Widget)], key: &str) {
+///
+/// A new request supersedes one still waiting on a stack transition
+/// ([`TransitionWait`]): the chip clicked last is the card that lands.
+fn apply_scroll(sections: &[(StatsSection, gtk::Widget)], key: &str, wait: &TransitionWait) {
+    cancel_transition_wait(wait);
     let Some(target) = PENDING_SCROLL.with(|m| m.borrow().get(key).copied()) else {
         return;
     };
@@ -539,7 +544,25 @@ fn apply_scroll(sections: &[(StatsSection, gtk::Widget)], key: &str) {
     // `compute_bounds` returns `None` and the scroll silently no-ops. Re-arm one
     // more idle in that case — capped at a single retry so a genuinely off-page
     // target can't spin the main loop forever.
-    scroll_card_to_top_when_ready(card.clone(), 1);
+    scroll_card_to_top_when_ready(card.clone(), wait.clone(), 1);
+}
+
+/// The one scroll a Stats page may have parked on a page-stack transition
+/// (#1728 review, MEDIUM 1): the stack it is waiting on, weakly, and its
+/// `notify::transition-running` handler. At most one per page — a newer
+/// request disconnects it ([`cancel_transition_wait`]), and the handler
+/// disconnects itself the moment it fires, so it is one-shot either way.
+type TransitionWait = Rc<RefCell<Option<(glib::WeakRef<gtk::Stack>, glib::SignalHandlerId)>>>;
+
+/// Disconnect the scroll `wait` holds, if any. The borrow ends before the
+/// disconnect, so a handler running this on itself cannot re-enter it.
+fn cancel_transition_wait(wait: &TransitionWait) {
+    let parked = wait.borrow_mut().take();
+    if let Some((stack, handler)) = parked
+        && let Some(stack) = stack.upgrade()
+    {
+        stack.disconnect(handler);
+    }
 }
 
 /// Deferred scroll worker for [`apply_scroll`]: on the next main-loop idle, land
@@ -551,12 +574,38 @@ fn apply_scroll(sections: &[(StatsSection, gtk::Widget)], key: &str) {
 /// The scroller is looked up at scroll time rather than captured at build
 /// time because since #1728 it is not this page's: it is the drawer's, the
 /// one `ScrolledWindow` its whole page stack is mounted in, and the page is
-/// built before it is mounted anywhere.
-fn scroll_card_to_top_when_ready(card: gtk::Widget, retries: u32) {
+/// built before it is mounted anywhere. Two things follow from that scroller
+/// being **shared by every page** (#1728 review):
+///
+/// * **Only a card on the page the drawer is showing may move it**
+///   ([`on_visible_page`], HIGH 1). A Stats page stays built in the stack after
+///   the drawer leaves it, and a hidden child keeps its last allocation, so
+///   `compute_bounds` still answers its old offset: a scroll that fired for it
+///   — from the drawer's map handler, or queued just before a swap away — put
+///   whatever page *was* showing 600 px down. Checked when the idle runs, not
+///   when it was queued, because the swap can land in between.
+/// * **Not while the page stack is mid-transition** (MEDIUM 1). Swapping into
+///   Stats in an open drawer runs the stack's 140 ms crossfade with
+///   `interpolate_size`, so for its length the stack reports a height between
+///   the old page's and this one's, the drawer's adjustment is that short, and
+///   the offset clamped to it and was never re-applied. The scroll waits for
+///   `transition-running` to go false instead ([`TransitionWait`]), then runs
+///   again with the retries it had left.
+fn scroll_card_to_top_when_ready(card: gtk::Widget, wait: TransitionWait, retries: u32) {
     glib::idle_add_local_once(move || {
+        if !on_visible_page(&card) {
+            if retries > 0 {
+                scroll_card_to_top_when_ready(card, wait, retries - 1);
+            }
+            return;
+        }
+        if let Some(stack) = transitioning_stack(&card) {
+            wait_for_transition(&stack, card, wait, retries);
+            return;
+        }
         let Some((scrolled, top)) = card_top_in_scroller(&card) else {
             if retries > 0 {
-                scroll_card_to_top_when_ready(card, retries - 1);
+                scroll_card_to_top_when_ready(card, wait, retries - 1);
             }
             return;
         };
@@ -565,6 +614,47 @@ fn scroll_card_to_top_when_ready(card: gtk::Widget, retries: u32) {
         let upper = (vadj.upper() - vadj.page_size()).max(lower);
         vadj.set_value(f64::from(top).clamp(lower, upper));
     });
+}
+
+/// Park the scroll for `card` until `stack`'s transition ends, replacing any
+/// scroll already parked — see [`TransitionWait`].
+fn wait_for_transition(stack: &gtk::Stack, card: gtk::Widget, wait: TransitionWait, retries: u32) {
+    cancel_transition_wait(&wait);
+    let wait_in_handler = wait.clone();
+    let handler = stack.connect_transition_running_notify(move |stack| {
+        if stack.is_transition_running() {
+            return;
+        }
+        cancel_transition_wait(&wait_in_handler);
+        scroll_card_to_top_when_ready(card.clone(), wait_in_handler.clone(), retries);
+    });
+    *wait.borrow_mut() = Some((stack.downgrade(), handler));
+}
+
+/// Whether `card` is on the page the drawer is showing: mapped, and on the
+/// visible child of every `GtkStack` above it. Mapped alone is not enough —
+/// during a stack transition the page being left stays mapped to be drawn.
+fn on_visible_page(card: &gtk::Widget) -> bool {
+    if !card.is_mapped() {
+        return false;
+    }
+    let mut child = card.clone();
+    while let Some(parent) = child.parent() {
+        if let Some(stack) = parent.downcast_ref::<gtk::Stack>()
+            && stack.visible_child().as_ref() != Some(&child)
+        {
+            return false;
+        }
+        child = parent;
+    }
+    true
+}
+
+/// The nearest `GtkStack` above `card` that is mid-transition, if any.
+fn transitioning_stack(card: &gtk::Widget) -> Option<gtk::Stack> {
+    std::iter::successors(card.parent(), WidgetExt::parent)
+        .filter_map(|widget| widget.downcast::<gtk::Stack>().ok())
+        .find(gtk::Stack::is_transition_running)
 }
 
 /// The nearest ancestor of `card` that can scroll vertically — the drawer's

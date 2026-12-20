@@ -821,8 +821,11 @@ fn build_column(column: &Column, meta_cache: &MetaCache, context: &Rc<DropContex
     // taller and far more numerous — and the drawer *clips* what does not fit
     // (`modal.rs`: "the fullscreen drawer surface clips whatever still doesn't
     // fit"), which would make a card unreachable with no affordance that it
-    // exists. `Never` horizontally so a long workspace name ellipsizes the way
-    // it already did rather than growing a second scrollbar.
+    // exists. (Since #1728 the drawer scrolls a page that outgrows the screen
+    // instead of clipping it; this scroller stays, so each column scrolls on
+    // its own rather than the whole page.) `Never` horizontally so a long
+    // workspace name ellipsizes the way it already did rather than growing a
+    // second scrollbar.
     //
     // `max_content_height` is what makes any of that happen. With
     // `propagate_natural_height` and no cap, the scroller requests its whole
@@ -831,7 +834,8 @@ fn build_column(column: &Column, meta_cache: &MetaCache, context: &Rc<DropContex
     // cap and passed only because its test supplied a 220 px window, which the
     // drawer never does. `scale()`d and `connections.rs`-shaped: this is an
     // inside-card list scroller, so the cap is meant to grow with the font,
-    // unlike the Stats viewport's real-pixel screen budget (#787).
+    // unlike the drawer's real-pixel screen budget (#787, every page's since
+    // #1728).
     let scroller = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
         .vscrollbar_policy(gtk::PolicyType::Automatic)

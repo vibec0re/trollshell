@@ -748,10 +748,7 @@ mod card_style_tests {
             .first_child()
             .expect("the floor's bin holds the card's scroller");
         let painted = paint(&window, &root);
-        let (old_px, new_px) = (
-            crop(&painted, &plain, &root),
-            crop(&painted, &frame, &root),
-        );
+        let (old_px, new_px) = (crop(&painted, &plain, &root), crop(&painted, &frame, &root));
         window.destroy();
         assert!(
             old.3 > bare_size.3,
@@ -810,7 +807,9 @@ mod card_style_tests {
         widget: &impl IsA<gtk::Widget>,
         root: &gtk::Box,
     ) -> ((usize, usize), Vec<u8>) {
-        let bounds = widget.compute_bounds(root).expect("laid out under the root");
+        let bounds = widget
+            .compute_bounds(root)
+            .expect("laid out under the root");
         let (x, y) = (bounds.x().round() as usize, bounds.y().round() as usize);
         let (width, height) = (
             bounds.width().round() as usize,

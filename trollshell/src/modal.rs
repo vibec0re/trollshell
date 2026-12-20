@@ -1105,7 +1105,7 @@ fn build_drawer_card(
 /// `max_content_height` to the monitor's live
 /// [`BarGeometry::available_card_height`] on every show. Everything else here
 /// is about a page that **fits** measuring exactly what it measured when the
-/// stack sat in the card bare — #701's "scrolling sucks UXwise" rule: the
+/// stack sat in the card bare — #701's "scrolling sucks, UX-wise" rule: the
 /// scrollbar appears only where the content used to be unreachable.
 ///
 /// * `vscrollbar_policy = Automatic` is the fix. It decouples the scroller's
@@ -5182,7 +5182,9 @@ mod gtk_tests {
     /// [`super::CARD_CHROME_VERTICAL`]), so a test can pick a budget well under
     /// any page it builds whatever height the display has. Each test asserts
     /// the budget back off `available_card_height` itself rather than trusting
-    /// this arithmetic.
+    /// this arithmetic. The budget has to fit the display: `xvfb-run`'s default
+    /// screen is 640×480, here and in `checks.system-tests`, and a bigger one
+    /// would need a negative offset, i.e. a negative margin on the positioner.
     ///
     /// The revealer's slide and the stack's crossfade and size interpolation
     /// are off, so the allocations a test reads are settled ones rather than a
@@ -5190,9 +5192,14 @@ mod gtk_tests {
     fn screen_drawer(key: &str, budget: i32) -> Rc<ModalPanel> {
         let monitor = test_monitor();
         let (_, monitor_height) = monitor.size();
+        let offset = monitor_height - super::CARD_CHROME_VERTICAL - budget;
+        assert!(
+            offset >= 0,
+            "test setup: a {budget} px budget does not fit this {monitor_height} px display"
+        );
         let geometry = BarGeometry {
             edge: Edge::Top,
-            offset: monitor_height - super::CARD_CHROME_VERTICAL - budget,
+            offset,
             monitor,
             bar_window: gtk::Window::new(),
         };
@@ -5274,10 +5281,12 @@ mod gtk_tests {
 
         let scroller = &panel.scroller;
         let viewport = f64::from(scroller.height());
-        assert!(
-            ROWS * ROW_HEIGHT > 2 * BUDGET,
-            "test setup: the page must be much taller than the budget"
-        );
+        const {
+            assert!(
+                ROWS * ROW_HEIGHT > 2 * BUDGET,
+                "test setup: the page must be much taller than the budget"
+            );
+        }
         assert!(
             panel.card.height() <= BUDGET,
             "a {} px page must stop the card at the {BUDGET} px the screen has, not grow it \
@@ -5339,7 +5348,7 @@ mod gtk_tests {
     }
 
     /// A page that **fits** measures exactly what it measured before #1728 —
-    /// #701's "scrolling sucks UXwise" rule: the drawer's scroller only ever
+    /// #701's "scrolling sucks, UX-wise" rule: the drawer's scroller only ever
     /// shows up where content used to be unreachable. Before, the stack sat in
     /// the card bare, so the card was the page's natural width plus the flare
     /// inset, and the page's natural height *for the width the card got*.
@@ -5359,7 +5368,7 @@ mod gtk_tests {
     #[gtk::test]
     fn a_page_that_fits_sizes_the_card_exactly_as_before_and_never_scrolls() {
         const KEY: &str = "test-1728-short";
-        const BUDGET: i32 = 800;
+        const BUDGET: i32 = 440;
         if !crate::plugins::host_is_live() {
             crate::plugins::install_test_handles();
         }
@@ -5465,7 +5474,12 @@ mod gtk_tests {
                 assert!(toggle_builtin_under(chip.upcast_ref(), Page::Audio));
             }),
             ("a keep-open re-show", &|| {
-                toggle_panel(&panel, Active::Builtin(Page::Audio), chip.upcast_ref(), false);
+                toggle_panel(
+                    &panel,
+                    Active::Builtin(Page::Audio),
+                    chip.upcast_ref(),
+                    false,
+                );
             }),
             ("a swap to a plugin's page", &|| {
                 assert!(toggle_plugin_under(chip.upcast_ref(), "test-1728"));
@@ -5529,7 +5543,9 @@ mod gtk_tests {
         };
 
         super::show_panel(&panel, Page::Network);
-        settle(3000, || vadj.page_size() > 0.0 && vadj.upper() > vadj.page_size());
+        settle(3000, || {
+            vadj.page_size() > 0.0 && vadj.upper() > vadj.page_size()
+        });
         scroll_to(400.0);
         assert!(at(400.0), "premise: Network scrolled down");
 
@@ -5741,8 +5757,7 @@ mod gtk_tests {
     /// Whether `widget` lies wholly inside `viewport`'s allocation.
     fn inside(widget: &impl IsA<gtk::Widget>, viewport: &gtk::ScrolledWindow) -> bool {
         widget.compute_bounds(viewport).is_some_and(|b| {
-            f64::from(b.y()) >= 0.0
-                && f64::from(b.y() + b.height()) <= f64::from(viewport.height())
+            f64::from(b.y()) >= 0.0 && f64::from(b.y() + b.height()) <= f64::from(viewport.height())
         })
     }
 
@@ -5836,7 +5851,7 @@ mod gtk_tests {
     #[gtk::test]
     fn a_short_interface_list_keeps_its_card_and_page_at_their_natural_height() {
         const KEY: &str = "test-1728-iface-short";
-        const BUDGET: i32 = 800;
+        const BUDGET: i32 = 440;
         if !crate::plugins::host_is_live() {
             crate::plugins::install_test_handles();
         }
@@ -5845,7 +5860,7 @@ mod gtk_tests {
             keys: &[KEY],
             panels: vec![panel.clone()],
         };
-        let net = network_page(&panel, 8, 1);
+        let net = network_page(&panel, 6, 1);
 
         let inner = net.card_scroller.vadjustment();
         assert!(

@@ -188,7 +188,7 @@ pub fn prune_pending_scroll(connectors: &[String]) {
 /// `"max-height"` cap #701 had put on a scroller of this page's own. What the
 /// page still carries is a `"stats"`-prefixed `gio::SimpleActionGroup` with a
 /// `"scroll"` action, inserted on the returned page widget by
-/// [`finish_stats_page`]: it re-applies the [`StatsSection`] pending in
+/// `finish_stats_page`: it re-applies the [`StatsSection`] pending in
 /// `PENDING_SCROLL` for the monitor named by its string parameter (#542).
 /// Routing that through a widget-local action (rather than a cross-module
 /// registry keyed by monitor) is what lets `crate::modal` poke *this specific

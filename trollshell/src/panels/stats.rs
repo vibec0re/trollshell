@@ -20,12 +20,13 @@
 //!
 //! #516 adds scroll-to-section precision to the combined and multicolumn
 //! layouts: each resource chip stashes a [`StatsSection`] via
-//! [`set_scroll_target`] just before it opens/re-shows the drawer, and the page
-//! — wrapped in a `ScrolledWindow` here so stacked cards don't run past screen
-//! height — scrolls its own target card to the top. The mechanism is
-//! `compute_bounds`-based and container-agnostic, so it works against both the
-//! combined page's `gtk::Box` column and the multicolumn `gtk::Grid`. See
-//! [`StatsSection`] for how `crate::modal` triggers the (re)scroll.
+//! [`set_scroll_target`] just before it opens/re-shows the drawer, and the
+//! drawer — whose one `ScrolledWindow` bounds every page at the screen
+//! (`crate::modal`, #1728) — is scrolled so the target card lands at its top.
+//! The mechanism is `compute_bounds`-based and container-agnostic, so it works
+//! against both the combined page's `gtk::Box` column and the multicolumn
+//! `gtk::Grid`. See [`StatsSection`] for how `crate::modal` triggers the
+//! (re)scroll.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
@@ -54,8 +55,8 @@ use crate::components::cast;
 use crate::components::format::{fmt_bytes, fmt_hz, fmt_rate};
 use crate::components::history_row::build_history_row;
 use crate::components::layout::{
-    DRAWER_MAX_WIDTH_WIDE, finish_page, finish_page_clamped, fixed_width_label, page_box,
-    page_grid, slim_row,
+    DRAWER_MAX_WIDTH, DRAWER_MAX_WIDTH_WIDE, finish_page, finish_page_clamped, fixed_width_label,
+    page_box, page_grid, slim_row,
 };
 use crate::components::markup;
 use crate::components::monitor_key::monitor_key;
@@ -181,19 +182,19 @@ pub fn prune_pending_scroll(connectors: &[String]) {
 /// cards stack in one `ts-popup-column`, one click, scroll to see all
 /// (pre-#307 shape).
 ///
-/// Wrapped in a `gtk::ScrolledWindow` (mirroring `connections.rs`/`wifi.rs`'s
-/// #84 pattern) so five stacked cards can't push the drawer past screen
-/// height. A `"stats"`-prefixed `gio::SimpleActionGroup` carrying a `"scroll"`
-/// and a `"max-height"` action is inserted on the returned page widget by
-/// `install_stats_actions`: `"scroll"` re-applies the [`StatsSection`]
-/// pending in `PENDING_SCROLL` for the monitor named by its string parameter
-/// (#542), and `"max-height"` sets the viewport cap from the live per-monitor
-/// budget `crate::modal` measures (#701). Routing both through widget-local
-/// actions (rather than a cross-module registry keyed by monitor) is what lets
-/// `crate::modal` poke *this specific monitor's* built page instance armed with
-/// only the `gtk::Widget` it already gets back from
-/// `gtk::Stack::child_by_name` — this page never needs to know which monitor
-/// it's on, only what it was handed at activation.
+/// Five stacked cards are taller than many screens; the drawer, not this page,
+/// keeps them from running past it — every page sits in the drawer's one
+/// height-capped `ScrolledWindow` since #1728, which retired the Stats-only
+/// `"max-height"` cap #701 had put on a scroller of this page's own. What the
+/// page still carries is a `"stats"`-prefixed `gio::SimpleActionGroup` with a
+/// `"scroll"` action, inserted on the returned page widget by
+/// [`finish_stats_page`]: it re-applies the [`StatsSection`] pending in
+/// `PENDING_SCROLL` for the monitor named by its string parameter (#542).
+/// Routing that through a widget-local action (rather than a cross-module
+/// registry keyed by monitor) is what lets `crate::modal` poke *this specific
+/// monitor's* built page instance armed with only the `gtk::Widget` it already
+/// gets back from `gtk::Stack::child_by_name` — this page never needs to know
+/// which monitor it's on, only what it was handed at activation.
 pub fn panel_stats() -> gtk::Widget {
     let column = page_box();
     column.add_css_class("ts-popup-column");
@@ -215,15 +216,6 @@ pub fn panel_stats() -> gtk::Widget {
     column.append(disks_card.upcast_ref::<gtk::Widget>());
     column.append(services_card.upcast_ref::<gtk::Widget>());
 
-    // No cap here (#701): the viewport ceiling is whatever room this monitor
-    // actually has, pushed in by `crate::modal` on every show via the
-    // `"max-height"` action. The old 560 was a "soft default (flagged for
-    // review)" in the same spirit as the disk-I/O row's own soft-defaults
-    // caveat further down this file — and it was flagged for exactly the right
-    // reason: five stacked cards clear 560 comfortably, so the drawer scrolled
-    // permanently while the bottom half of the screen sat empty.
-    let scrolled = stats_scrolled(&column);
-
     let sections: Vec<(StatsSection, gtk::Widget)> = vec![
         (StatsSection::Cpu, cpu_card.upcast()),
         (StatsSection::Memory, memory_card.upcast()),
@@ -232,14 +224,7 @@ pub fn panel_stats() -> gtk::Widget {
         (StatsSection::Services, services_card.upcast()),
     ];
 
-    let page = finish_page(&scrolled);
-    install_stats_actions(
-        &page,
-        &scrolled,
-        column.upcast_ref::<gtk::Widget>(),
-        sections,
-    );
-    page
+    finish_stats_page(&column, DRAWER_MAX_WIDTH, sections)
 }
 
 /// The multicolumn stats flyout (#508) — the same five cards as [`panel_stats`]
@@ -256,10 +241,10 @@ pub fn panel_stats() -> gtk::Widget {
 /// width instead of squeezing to ~330px inside the global `DRAWER_MAX_WIDTH`
 /// (680) cap — the answer to #508's "the panel got *smaller*" complaint.
 ///
-/// The #516 scroll-to-section deep-links survive: `install_stats_actions`
-/// takes the `gtk::Grid` as its `compute_bounds` coordinate parent (the
-/// mechanism is container-agnostic), so a chip click still lands its card at the
-/// top of the shared `ScrolledWindow`.
+/// The #516 scroll-to-section deep-links survive: the scroll measures a card
+/// against the drawer's scrolled content rather than against its own container
+/// (the mechanism is container-agnostic), so a chip click still lands its card
+/// at the top of the drawer's `ScrolledWindow`.
 pub fn panel_stats_multicolumn() -> gtk::Widget {
     let grid = page_grid();
 
@@ -287,15 +272,10 @@ pub fn panel_stats_multicolumn() -> gtk::Widget {
         disks_card.upcast_ref::<gtk::Widget>(),
     );
 
-    // Same live per-monitor cap as the combined page (#701) — see
-    // [`panel_stats`]. Two columns roughly halve the stacked height, so on any
-    // normal output this layout should now never scroll at all; the cap stays
-    // as the safety net it was always meant to be, for a very tall failed-units
-    // list or a genuinely small panel. The old 560 claimed to be "usually
-    // slack", which was simply false: the CPU card alone eats most of that
-    // budget, and this grid stacks three rows.
-    let scrolled = stats_scrolled(&grid);
-
+    // Two columns roughly halve the stacked height, so on any normal output
+    // this layout never reaches the drawer's screen cap (#1728, the combined
+    // page's #701 budget made the drawer's) and never scrolls; the cap is the
+    // safety net for a very tall failed-units list or a genuinely small panel.
     let sections: Vec<(StatsSection, gtk::Widget)> = vec![
         (StatsSection::Cpu, cpu_card.upcast()),
         (StatsSection::Memory, memory_card.upcast()),
@@ -304,9 +284,7 @@ pub fn panel_stats_multicolumn() -> gtk::Widget {
         (StatsSection::Services, services_card.upcast()),
     ];
 
-    let page = finish_page_clamped(&scrolled, DRAWER_MAX_WIDTH_WIDE);
-    install_stats_actions(&page, &scrolled, grid.upcast_ref::<gtk::Widget>(), sections);
-    page
+    finish_stats_page(&grid, DRAWER_MAX_WIDTH_WIDE, sections)
 }
 
 /// Attach the five Stats cards to the multicolumn grid, in the plain
@@ -394,56 +372,80 @@ fn install_gpu_hidden_reflow(grid: &gtk::Grid, gpu: &gtk::Widget, disks: &gtk::W
     gpu.connect_visible_notify(move |gpu| reflow_disks_column(gpu.is_visible()));
 }
 
-/// The vertically-scrolling wrapper shared by the combined and multicolumn
-/// Stats pages (#508). `propagate_natural_height` lets a short stack report its
-/// own size so the drawer isn't padded out to the cap when it doesn't need to
-/// be.
+/// Finish the combined or multicolumn Stats page around `content` — the
+/// combined page's column `gtk::Box` or the multicolumn `gtk::Grid` — and
+/// install the `"stats"` actions on the result ([`install_stats_actions`]).
 ///
-/// Deliberately built **uncapped** (#701). The viewport ceiling is not a
-/// property of the page — it's a property of the monitor the drawer happens to
-/// be on — so it arrives later, through the `"max-height"` action
-/// [`install_stats_actions`] installs, which `crate::modal` activates from
-/// `on_page_show` with that monitor's live budget. Every route that makes this
-/// page visible runs `on_page_show` synchronously before the surface is
-/// presented, so the cap is in place by the first frame; until then this
-/// behaves like the uncapped `single_card_page`, i.e. content-sized inside a
-/// fullscreen surface.
-fn stats_scrolled(child: &impl IsA<gtk::Widget>) -> gtk::ScrolledWindow {
-    let scrolled = gtk::ScrolledWindow::new();
-    scrolled.set_hscrollbar_policy(gtk::PolicyType::Never);
-    scrolled.set_vscrollbar_policy(gtk::PolicyType::Automatic);
-    scrolled.set_propagate_natural_height(true);
-    scrolled.set_child(Some(child));
-    scrolled
+/// `content` goes through [`stats_width_pin`] and then the usual page clamp at
+/// `max_width`. The page has **no height bound of its own**: since #1728 the
+/// drawer bounds every page at the screen, through one `ScrolledWindow` around
+/// its whole page stack, which is what retired the `"max-height"` action #701
+/// had this page carry.
+///
+/// `pub(crate)` for `crate::modal`'s display tests, which mount a stand-in
+/// Stats page built through this in a real drawer card to pin the #516 deep
+/// link end to end; nothing outside this file calls it otherwise.
+pub(crate) fn finish_stats_page(
+    content: &impl IsA<gtk::Widget>,
+    max_width: i32,
+    sections: Vec<(StatsSection, gtk::Widget)>,
+) -> gtk::Widget {
+    let page = finish_page_clamped(&stats_width_pin(content), max_width);
+    install_stats_actions(&page, sections);
+    page
+}
+
+/// Keep the combined and multicolumn Stats pages at the width they have
+/// always drawn at — their content's **minimum** width — and do nothing else.
+///
+/// Until #1728 both pages sat in a `ScrolledWindow` of their own, the one
+/// #701's per-monitor cap was pushed into, built with `hscrollbar_policy =
+/// Never` and `propagate_natural_width` unset. A scroller built that way
+/// reports its child's minimum width as its natural one
+/// (`gtk_scrolled_window_measure`, GTK 4.24), so that is the width every Stats
+/// layout since (#508, #702, #857) was looked at and tuned at on glass. #1728
+/// moved the page's *height* bound into the drawer, whose scroller does
+/// propagate the natural width — the width every other page has always drawn
+/// at. Dropping this page's scroller outright would therefore have widened
+/// both layouts to their content's natural width, as a side effect of a fix
+/// about height. This keeps that width exactly; changing it is a decision of
+/// its own.
+///
+/// It must not be able to **scroll**, which is why both policies are `Never`.
+/// With the `Automatic` vertical policy it used to have, it would take the
+/// height the drawer's scroller hands it and scroll inside that, and the
+/// drawer's scroller — the one the screen cap and the #516 deep link act on —
+/// would never move: two nested scrollers at the same height. `Never` also
+/// passes the content's minimum height through instead of flooring it at a
+/// scrollbar's, and `hscrollbar_policy = Never` hands the width down when the
+/// page is measured for height, so vertically the page measures exactly what
+/// its bare content measures. Nor does it swallow the wheel: a
+/// `GtkScrolledWindow` with no visible scrollbar propagates scroll events to
+/// its ancestors, i.e. to the drawer.
+fn stats_width_pin(content: &impl IsA<gtk::Widget>) -> gtk::ScrolledWindow {
+    gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vscrollbar_policy(gtk::PolicyType::Never)
+        .propagate_natural_height(true)
+        .child(content)
+        .build()
 }
 
 /// Install the `"stats"`-prefixed `gio::SimpleActionGroup` on `page`, shared by
-/// the combined and multicolumn Stats pages (#508/#516/#542/#701). Two actions,
-/// both driven by `crate::modal` from `on_page_show` because both depend on
-/// *which monitor's* drawer is showing this monitor-agnostically built page:
+/// the combined and multicolumn Stats pages (#508/#516/#542). One action,
+/// driven by `crate::modal` from `on_page_show` because it depends on *which
+/// monitor's* drawer is showing this monitor-agnostically built page:
 ///
 /// - `"scroll"` (string param) — re-apply the [`StatsSection`] pending in
-///   [`PENDING_SCROLL`] for the monitor named by the parameter (#542).
-///   `coord_parent` is the widget the cards' `compute_bounds` is taken
-///   relative to: the combined page's column `gtk::Box`, or the multicolumn
-///   `gtk::Grid`. The deep-link scroll is container-agnostic, so either works.
-/// - `"max-height"` (int32 param) — set the `ScrolledWindow` viewport cap to
-///   the vertical room that monitor actually has (#701).
+///   [`PENDING_SCROLL`] for the monitor named by the parameter (#542), by
+///   scrolling the drawer so that section's card lands at its top
+///   ([`apply_scroll`]).
 ///
-/// The `"max-height"` parameter is applied **verbatim**, with no
-/// `crate::scale::scale` call. It arrives as live logical pixels measured off
-/// `gdk::Monitor::geometry` (see `modal::BarGeometry::available_card_height`),
-/// not as a design-baseline constant, and the page content it caps already
-/// rides the font factor — scaling here would double-count it, which is the
-/// mistake that made the old hardcoded 560 unfixable by tuning.
-fn install_stats_actions(
-    page: &gtk::Widget,
-    scrolled: &gtk::ScrolledWindow,
-    coord_parent: &gtk::Widget,
-    sections: Vec<(StatsSection, gtk::Widget)>,
-) {
-    let scrolled_for_action = scrolled.clone();
-    let parent_for_action = coord_parent.clone();
+/// It had a sibling until #1728: `"max-height"` (int32), which set this page's
+/// own `ScrolledWindow` cap to the vertical room the monitor had (#701). The
+/// drawer applies that budget to every page itself now, so the action and the
+/// page-level cap it fed are gone.
+fn install_stats_actions(page: &gtk::Widget, sections: Vec<(StatsSection, gtk::Widget)>) {
     let action_group = gio::SimpleActionGroup::new();
 
     let scroll_action = gio::SimpleAction::new("scroll", Some(glib::VariantTy::STRING));
@@ -451,19 +453,9 @@ fn install_stats_actions(
         let Some(key) = param.and_then(glib::Variant::str) else {
             return;
         };
-        apply_scroll(&scrolled_for_action, &parent_for_action, &sections, key);
+        apply_scroll(&sections, key);
     });
     action_group.add_action(&scroll_action);
-
-    let scrolled_for_height = scrolled.clone();
-    let height_action = gio::SimpleAction::new("max-height", Some(glib::VariantTy::INT32));
-    height_action.connect_activate(move |_, param| {
-        let Some(height) = param.and_then(glib::Variant::get::<i32>) else {
-            return;
-        };
-        scrolled_for_height.set_max_content_height(height);
-    });
-    action_group.add_action(&height_action);
 
     page.insert_action_group("stats", Some(&action_group));
 }
@@ -472,8 +464,10 @@ fn install_stats_actions(
 /// alongside the combined/multicolumn pages in #508 and selected by
 /// `TROLLSHELL_STATS_LAYOUT=split`. Each per-resource panel is one card in a
 /// `ts-popup-column`, so the icon-per-resource flyouts stay visually identical
-/// to the cards they share with the other two layouts. No `ScrolledWindow` or
-/// scroll action: a single card is short and each chip opens its own page.
+/// to the cards they share with the other two layouts. No width pin or scroll
+/// action: a single card is short and each chip opens its own page. (Like every
+/// page, it is still bounded at the screen by the drawer's own scroller,
+/// #1728.)
 fn single_card_page(card: &gtk::Widget) -> gtk::Widget {
     let column = page_box();
     column.add_css_class("ts-popup-column");
@@ -524,20 +518,15 @@ pub fn panel_stats_services() -> gtk::Widget {
 }
 
 /// Resolve the [`StatsSection`] pending for `key`'s monitor (if any) against
-/// `sections` and scroll `scrolled` so that card's top edge lands at the top of
-/// the viewport. Deferred one main-loop idle tick past this call so a
+/// `sections` and scroll the drawer so that card's top edge lands at the top of
+/// its viewport. Deferred one main-loop idle tick past this call so a
 /// just-mapped or just-swapped-to page's layout is settled before
 /// `compute_bounds` reads it — the same "allocation isn't ready before
 /// map/tick" guarantee `modal.rs`'s own post-map recenter math relies on
 /// (#212-family lore). No-ops quietly if nothing is pending for that monitor,
 /// the target isn't one of this page's cards, or the page isn't laid out yet
 /// (e.g. the drawer was closed again before the idle tick ran).
-fn apply_scroll(
-    scrolled: &gtk::ScrolledWindow,
-    coord_parent: &gtk::Widget,
-    sections: &[(StatsSection, gtk::Widget)],
-    key: &str,
-) {
+fn apply_scroll(sections: &[(StatsSection, gtk::Widget)], key: &str) {
     let Some(target) = PENDING_SCROLL.with(|m| m.borrow().get(key).copied()) else {
         return;
     };
@@ -550,31 +539,62 @@ fn apply_scroll(
     // `compute_bounds` returns `None` and the scroll silently no-ops. Re-arm one
     // more idle in that case — capped at a single retry so a genuinely off-page
     // target can't spin the main loop forever.
-    scroll_card_to_top_when_ready(scrolled.clone(), coord_parent.clone(), card.clone(), 1);
+    scroll_card_to_top_when_ready(card.clone(), 1);
 }
 
 /// Deferred scroll worker for [`apply_scroll`]: on the next main-loop idle, land
-/// `card`'s top edge at the top of `scrolled`'s viewport. If `card`'s bounds
-/// don't resolve yet (`compute_bounds` → `None`, an unsettled allocation),
-/// re-arm up to `retries` more idles before giving up (#542).
-fn scroll_card_to_top_when_ready(
-    scrolled: gtk::ScrolledWindow,
-    coord_parent: gtk::Widget,
-    card: gtk::Widget,
-    retries: u32,
-) {
+/// `card`'s top edge at the top of the viewport of the scroller that scrolls it
+/// ([`card_top_in_scroller`]). If that doesn't resolve yet — the page is not
+/// mounted in a scroller, or `compute_bounds` → `None` on an unsettled
+/// allocation — re-arm up to `retries` more idles before giving up (#542).
+///
+/// The scroller is looked up at scroll time rather than captured at build
+/// time because since #1728 it is not this page's: it is the drawer's, the
+/// one `ScrolledWindow` its whole page stack is mounted in, and the page is
+/// built before it is mounted anywhere.
+fn scroll_card_to_top_when_ready(card: gtk::Widget, retries: u32) {
     glib::idle_add_local_once(move || {
-        let Some(bounds) = card.compute_bounds(&coord_parent) else {
+        let Some((scrolled, top)) = card_top_in_scroller(&card) else {
             if retries > 0 {
-                scroll_card_to_top_when_ready(scrolled, coord_parent, card, retries - 1);
+                scroll_card_to_top_when_ready(card, retries - 1);
             }
             return;
         };
         let vadj = scrolled.vadjustment();
         let lower = vadj.lower();
         let upper = (vadj.upper() - vadj.page_size()).max(lower);
-        vadj.set_value(f64::from(bounds.y()).clamp(lower, upper));
+        vadj.set_value(f64::from(top).clamp(lower, upper));
     });
+}
+
+/// The nearest ancestor of `card` that can scroll vertically — the drawer's
+/// page scroller (#1728) — and `card`'s top edge in that scroller's *content*
+/// coordinates, which is the vertical adjustment value that puts the card at
+/// the top of the viewport. `None` while there is no such ancestor or `card`'s
+/// bounds don't resolve.
+///
+/// "Can scroll" is a `vscrollbar_policy` other than `Never`, which is what
+/// steps over the page's own [`stats_width_pin`]: that is a `ScrolledWindow`
+/// too, the nearest one, but it scrolls nothing, and setting its adjustment
+/// would move nothing on screen.
+///
+/// Content coordinates, not the scroller's own: `gtk_scrolled_window_set_child`
+/// wraps a non-scrollable child (the drawer's page stack) in a `GtkViewport`,
+/// and the adjustment measures that viewport's child. A card's offset within
+/// it does not depend on where the drawer is currently scrolled, so the answer
+/// is right whatever the scroller was left at. A scroller whose child scrolls
+/// itself (a list view) has no such space to measure in, and answers `None`.
+fn card_top_in_scroller(card: &gtk::Widget) -> Option<(gtk::ScrolledWindow, f32)> {
+    let scrolled = std::iter::successors(card.parent(), WidgetExt::parent)
+        .filter_map(|widget| widget.downcast::<gtk::ScrolledWindow>().ok())
+        .find(|scrolled| scrolled.vscrollbar_policy() != gtk::PolicyType::Never)?;
+    let content = scrolled
+        .child()?
+        .downcast::<gtk::Viewport>()
+        .ok()?
+        .child()?;
+    let bounds = card.compute_bounds(&content)?;
+    Some((scrolled, bounds.y()))
 }
 
 /// Wrap a bare full-width widget — a history-sparkline `gtk::Box`, or the
@@ -3568,6 +3588,67 @@ mod width_tests {
         );
         assert_eq!(subtitle_long.tooltip_text().as_deref(), Some(long.as_str()));
         assert_at_or_under_the_floor(nat_long, "the GPU page");
+    }
+
+    /// #1728 took the combined/multicolumn Stats page's height bound away and
+    /// gave it to the drawer, and kept [`super::stats_width_pin`] so the page's
+    /// width did not move with it: the page measures its content's **minimum**
+    /// width as its natural one, as it did inside its old `ScrolledWindow` —
+    /// and, vertically, exactly what the bare content measures, so the drawer's
+    /// scroller (not this one) is what takes the overflow.
+    ///
+    /// The content is a wrapping label, so its natural width exceeds its
+    /// minimum and its height depends on its width. Built through the
+    /// production [`super::finish_stats_page`], the wrapper both Stats layouts
+    /// use.
+    ///
+    /// **Falsified** by dropping the pin from `finish_stats_page` (the width
+    /// assertion reds: the page reports the content's natural width), by giving
+    /// it `vscrollbar_policy(Automatic)` back (the minimum-height assertion
+    /// reds: the page's minimum collapses to a scrollbar's, so it would scroll
+    /// inside the drawer instead of the drawer scrolling), and by
+    /// `hscrollbar_policy(Automatic)` (the width assertion reds: the minimum
+    /// width collapses to a scrollbar's too).
+    #[gtk::test]
+    fn the_stats_page_keeps_its_width_and_hands_its_height_to_the_drawer() {
+        use crate::components::layout::DRAWER_MAX_WIDTH;
+
+        adw::init().expect("libadwaita init");
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let label = gtk::Label::new(Some(&"a stats card's wrapping line ".repeat(10)));
+        label.set_wrap(true);
+        label.set_max_width_chars(40);
+        content.append(&label);
+        let page = super::finish_stats_page(&content, DRAWER_MAX_WIDTH, Vec::new());
+
+        let (content_min_w, content_nat_w, _, _) =
+            content.measure(gtk::Orientation::Horizontal, -1);
+        assert!(
+            content_min_w < content_nat_w,
+            "test setup: the content's minimum width ({content_min_w}) must sit under its \
+             natural one ({content_nat_w})"
+        );
+        let (page_min_w, page_nat_w, _, _) = page.measure(gtk::Orientation::Horizontal, -1);
+        assert_eq!(
+            (page_min_w, page_nat_w),
+            (content_min_w, content_min_w),
+            "the Stats page draws at its content's minimum width, as it did inside its own \
+             scroller before #1728"
+        );
+
+        let width = content_min_w + (content_nat_w - content_min_w) / 2;
+        let (content_min_h, content_nat_h, _, _) =
+            content.measure(gtk::Orientation::Vertical, width);
+        let (page_min_h, page_nat_h, _, _) = page.measure(gtk::Orientation::Vertical, width);
+        assert_eq!(
+            page_min_h, content_min_h,
+            "the page's minimum height is its content's, so the drawer's scroller is the one \
+             that takes the overflow"
+        );
+        assert_eq!(
+            page_nat_h, content_nat_h,
+            "the page's natural height is its content's at the width it is given"
+        );
     }
 }
 

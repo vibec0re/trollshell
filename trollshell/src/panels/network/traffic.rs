@@ -97,6 +97,164 @@ pub(super) fn build_traffic_groups() -> (adw::PreferencesGroup, adw::Preferences
     (iface_group, totals_group)
 }
 
+/// How short the per-interface card may be squeezed before the drawer scrolls
+/// the whole page instead, in CSS px at the design baseline (through
+/// [`crate::scale::scale`]): two interface rows plus the card's padding. A row
+/// is about 68 px — the 1.846em sparkline (`assets/hytte-ui/style.css`), the
+/// history row's 0.615em padding either side, the 2 px gap and the detail line
+/// with its 4 px margin — and `.ts-net-card` pads 0.769em top and bottom, so
+/// 2 × 68 + 23 ≈ 160. Below two rows a scrolling list stops reading as a list.
+const INTERFACES_CARD_FLOOR: i32 = 160;
+
+/// Mount `iface_group` as the Network page's per-interface card, scrolling its
+/// own list instead of growing the page (#1728 item 2.5 — Mara: "make the card
+/// itself scroll"). With a container fleet's worth of `veth*`/`vb-*` rows the
+/// page would otherwise outgrow the screen, and the drawer's own scroller
+/// (`crate::modal`) would scroll the whole page, the left column and the
+/// Total/TCP card with it.
+///
+/// **How it gets the room.** The drawer's page scroller hands a page
+/// `max(viewport height, the page's minimum height)` — its `GtkViewport` keeps
+/// GTK's default `GTK_SCROLL_MINIMUM` vertical policy — not the page's
+/// natural height. This scroller's own minimum is small (its scrollbar's, and
+/// [`INTERFACES_CARD_FLOOR`]), so an overflowing page's minimum drops below
+/// the drawer's cap and the page is allocated exactly the screen budget. The
+/// right column's `GtkBox`, allocated less than it wants, gives every child its
+/// minimum and shares the rest out towards their naturals
+/// (`gtk_distribute_natural_allocation`); the Total/TCP card's minimum *is* its
+/// natural, so this card is the one that takes the shortfall, and scrolls it.
+/// A page that fits is allocated its natural height and nothing changes.
+///
+/// * `vscrollbar_policy = Automatic` is what frees the minimum from the rows;
+///   `hscrollbar_policy = Never` with the natural width propagated keeps the
+///   card exactly as wide as the group it wraps, and the page with it.
+/// * **No `vexpand`.** The shrink above needs none — a box gives an underfed
+///   child the remainder without it — and with it, a page that fits would
+///   stretch this card down to the bottom of a taller left column.
+/// * `.ts-net-card` goes on the **scroller**, not the group: the card's frame
+///   (background, border, rounded corners, padding) stays put and the rows
+///   scroll inside it, where on the group the frame itself would scroll and be
+///   cut off at the viewport's edges. The stylesheet's descendant rules
+///   (`.ts-net-card list.boxed-list` flattening the group's own boxed list onto
+///   the card, keeping its separators) reach the group through the scroller
+///   unchanged.
+/// * The floor is a layout manager, [`floored_height::FlooredHeight`], on a
+///   bin around the scroller, **not** `min_content_height`:
+///   `gtk_scrolled_window_measure` clamps the scroller's *natural* height to
+///   that too, so a one-interface card would have been padded out to the
+///   floor on a page that fits. The layout manager raises only the minimum,
+///   and only up to the card's natural height. Past the floor, the page's
+///   minimum exceeds the drawer's budget and the drawer scrolls the whole
+///   page — its generic fallback for a page with nothing left to shrink.
+pub(super) fn interfaces_card(iface_group: &adw::PreferencesGroup) -> gtk::Widget {
+    let scroller = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vscrollbar_policy(gtk::PolicyType::Automatic)
+        .propagate_natural_width(true)
+        .propagate_natural_height(true)
+        .child(iface_group)
+        .build();
+    scroller.add_css_class("ts-net-card");
+    let card = adw::Bin::new();
+    card.set_child(Some(&scroller));
+    card.set_layout_manager(Some(floored_height::FlooredHeight::new(
+        crate::scale::scale(INTERFACES_CARD_FLOOR),
+    )));
+    card.upcast()
+}
+
+/// A `GtkLayoutManager` that measures and allocates its widget's child exactly
+/// as `GtkBinLayout` does, except that the **minimum height** is raised to a
+/// floor — but never past the child's natural height. The one thing
+/// `gtk_widget_set_size_request` and `min_content_height` cannot express:
+/// both raise the natural height along with the minimum (GTK keeps natural ≥
+/// minimum), so a child shorter than the floor would be padded out to it. Here
+/// a child shorter than the floor keeps its natural height and is simply not
+/// shrinkable, and a taller one shrinks no further than the floor. The shape of
+/// `widgets::mpris`' `FrozenSize`, the shell's other layout manager.
+mod floored_height {
+    use hytte::gtk::glib;
+    use hytte::gtk::subclass::prelude::ObjectSubclassIsExt;
+
+    mod imp {
+        use std::cell::Cell;
+
+        use hytte::gtk::prelude::WidgetExt;
+        use hytte::gtk::subclass::prelude::*;
+        use hytte::gtk::{self, glib};
+
+        #[derive(Default)]
+        pub struct FlooredHeight {
+            pub floor: Cell<i32>,
+        }
+
+        #[glib::object_subclass]
+        impl ObjectSubclass for FlooredHeight {
+            const NAME: &'static str = "TsNetFlooredHeight";
+            type Type = super::FlooredHeight;
+            type ParentType = gtk::LayoutManager;
+        }
+
+        impl ObjectImpl for FlooredHeight {}
+
+        impl LayoutManagerImpl for FlooredHeight {
+            /// `gtk_bin_layout_measure` — the largest of the laid-out
+            /// children's requests — then the floor on the vertical minimum,
+            /// capped at the natural so the request stays well-formed.
+            fn measure(
+                &self,
+                widget: &gtk::Widget,
+                orientation: gtk::Orientation,
+                for_size: i32,
+            ) -> (i32, i32, i32, i32) {
+                let (mut minimum, mut natural) = (0, 0);
+                let mut child = widget.first_child();
+                while let Some(w) = child {
+                    if w.should_layout() {
+                        let (child_min, child_nat, _, _) = w.measure(orientation, for_size);
+                        minimum = minimum.max(child_min);
+                        natural = natural.max(child_nat);
+                    }
+                    child = w.next_sibling();
+                }
+                if orientation == gtk::Orientation::Vertical {
+                    minimum = minimum.max(self.floor.get().min(natural));
+                }
+                (minimum, natural, -1, -1)
+            }
+
+            /// Pass the allocation through untouched, as `gtk_bin_layout_allocate`
+            /// does (`should_layout` guard included).
+            fn allocate(&self, widget: &gtk::Widget, width: i32, height: i32, baseline: i32) {
+                let mut child = widget.first_child();
+                while let Some(w) = child {
+                    if w.should_layout() {
+                        w.allocate(width, height, baseline, None);
+                    }
+                    child = w.next_sibling();
+                }
+            }
+        }
+    }
+
+    glib::wrapper! {
+        /// See the module doc.
+        pub struct FlooredHeight(ObjectSubclass<imp::FlooredHeight>)
+            @extends hytte::gtk::LayoutManager;
+    }
+
+    impl FlooredHeight {
+        /// A layout manager flooring its widget's minimum height at `floor` px
+        /// (or at the child's natural height, if that is less).
+        #[must_use]
+        pub fn new(floor: i32) -> Self {
+            let this: Self = glib::Object::new();
+            this.imp().floor.set(floor);
+            this
+        }
+    }
+}
+
 /// Diff `signal`'s per-interface rates into the two activity buckets:
 /// `iface_group` holds the active rows inline, `idle_expander` collapses the
 /// idle ones. Rows persist in `cache` so a `Sparkline` keeps its history
@@ -443,5 +601,226 @@ mod pin_tests {
             interfaces: vec![active("eth1")],
         });
         pump();
+    }
+}
+
+/// #1728 item 2.5 moved `.ts-net-card` off the per-interface group and onto
+/// the scroller [`interfaces_card`] wraps it in, so the card's frame stays put
+/// while its rows scroll. With the shipped stylesheet in effect, a card that
+/// has nothing to scroll must measure and **paint** exactly what the old one
+/// did — the class on the group, no scroller: the same padding, border and
+/// rounded frame, and the group's own boxed list still flattened onto it by
+/// `.ts-net-card list.boxed-list`, which now reaches it through the scroller.
+/// Compared pixel for pixel, since that flattening is background and shadow
+/// only and moves no size.
+///
+/// Where the sheet cannot be read the test **skips** with a line saying so,
+/// unless `TROLLSHELL_REQUIRE_SHELL_CSS=1` turns that into a failure — the
+/// `plugins::wire_map` render test's convention, and its reason (crane's
+/// source filter keeps no `assets/trollshell/`).
+///
+/// **Falsified** by leaving the class off the scroller (the new card loses
+/// the padding and border), and by scoping the flattening rule to a group
+/// that wears the class itself (`preferencesgroup.ts-net-card list.boxed-list`:
+/// the new card's list keeps libadwaita's own card around it).
+#[cfg(all(test, feature = "system-tests"))]
+mod card_style_tests {
+    use std::time::{Duration, Instant};
+
+    use hytte::adw::{self, prelude::*};
+    use hytte::gtk::{self, gdk};
+
+    use super::interfaces_card;
+
+    /// The library and shell stylesheets, installed on the display for the
+    /// life of the value — `plugins::wire_map`'s render-test shape.
+    struct Styled(Vec<gtk::CssProvider>);
+
+    impl Styled {
+        fn install(shell_css: &str) -> Self {
+            let display = gdk::Display::default().expect("a display");
+            let library = gtk::CssProvider::new();
+            library.load_from_path(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../assets/hytte-ui/style.css"
+            ));
+            gtk::style_context_add_provider_for_display(
+                &display,
+                &library,
+                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            );
+            let shell = gtk::CssProvider::new();
+            shell.load_from_string(shell_css);
+            gtk::style_context_add_provider_for_display(
+                &display,
+                &shell,
+                gtk::STYLE_PROVIDER_PRIORITY_USER,
+            );
+            Self(vec![library, shell])
+        }
+    }
+
+    impl Drop for Styled {
+        fn drop(&mut self) {
+            if let Some(display) = gdk::Display::default() {
+                for provider in &self.0 {
+                    gtk::style_context_remove_provider_for_display(&display, provider);
+                }
+            }
+        }
+    }
+
+    /// A header-less group of three fixed-height rows, as the real card is.
+    fn group() -> adw::PreferencesGroup {
+        let group = adw::PreferencesGroup::new();
+        for _ in 0..3 {
+            let row = gtk::ListBoxRow::new();
+            row.set_activatable(false);
+            row.set_selectable(false);
+            row.set_size_request(200, 40);
+            group.add(&row);
+        }
+        group
+    }
+
+    fn size(widget: &impl IsA<gtk::Widget>) -> (i32, i32, i32, i32) {
+        let (min_w, nat_w, _, _) = widget.measure(gtk::Orientation::Horizontal, -1);
+        let (min_h, nat_h, _, _) = widget.measure(gtk::Orientation::Vertical, nat_w);
+        (min_w, nat_w, min_h, nat_h)
+    }
+
+    #[gtk::test]
+    fn the_scrolling_interface_card_measures_what_the_plain_card_did() {
+        let required =
+            std::env::var_os("TROLLSHELL_REQUIRE_SHELL_CSS").is_some_and(|want| want == "1");
+        let Ok(shell_css) = std::fs::read_to_string(crate::assets::path("style.css")) else {
+            assert!(
+                !required,
+                "TROLLSHELL_REQUIRE_SHELL_CSS=1, but the shell stylesheet is not at {}",
+                crate::assets::path("style.css").display(),
+            );
+            eprintln!(
+                "SKIPPED: no shell stylesheet at {} (set TROLLSHELL_DATA_DIR)",
+                crate::assets::path("style.css").display(),
+            );
+            return;
+        };
+        adw::init().expect("libadwaita init");
+        let _styled = Styled::install(&shell_css);
+
+        let bare = group();
+        let plain = group();
+        plain.add_css_class("ts-net-card");
+        let scrolling = interfaces_card(&group());
+        let column = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        column.append(&bare);
+        column.append(&plain);
+        column.append(&scrolling);
+        // A margin all round, so a frame drawn a fraction of a pixel outside
+        // its allocation is still inside what gets painted.
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        for set in [
+            gtk::Widget::set_margin_top,
+            gtk::Widget::set_margin_bottom,
+            gtk::Widget::set_margin_start,
+            gtk::Widget::set_margin_end,
+        ] {
+            set(column.upcast_ref(), 8);
+        }
+        root.append(&column);
+        let window = gtk::Window::new();
+        window.set_decorated(false);
+        window.set_child(Some(&root));
+        window.present();
+        // A fixed settle, as in the `wire_map` render test: the first
+        // allocation can land before the style pass that sizes the rows.
+        let settled = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < settled {
+            gtk::glib::MainContext::default().iteration(false);
+        }
+
+        let (bare_size, old, new) = (size(&bare), size(&plain), size(&scrolling));
+        // Cropped at the widget wearing the class in each — the group, and the
+        // scroller inside the floor's bin: `.ts-net-card`'s em padding leaves
+        // its frame a fraction of a pixel off the allocation, the same fraction
+        // for both.
+        let frame = scrolling
+            .first_child()
+            .expect("the floor's bin holds the card's scroller");
+        let painted = paint(&window, &root);
+        let (old_px, new_px) = (
+            crop(&painted, &plain, &root),
+            crop(&painted, &frame, &root),
+        );
+        window.destroy();
+        assert!(
+            old.3 > bare_size.3,
+            "sentinel: the shell stylesheet must be in effect — `.ts-net-card` pads the card \
+             (plain {old:?}, bare {bare_size:?})"
+        );
+        assert_eq!(
+            (new.0, new.1, new.3),
+            (old.0, old.1, old.3),
+            "the scrolling card (class on the scroller) measures the minimum and natural \
+             width and the natural height the plain card (class on the group) did \
+             (scrolling {new:?}, plain {old:?})"
+        );
+        assert!(
+            new.2 <= old.2,
+            "…and only its minimum height may be lower — that is what lets it scroll"
+        );
+        assert_eq!(
+            new_px.0, old_px.0,
+            "premise: both cards were painted at the same size"
+        );
+        let differing = old_px
+            .1
+            .chunks(4)
+            .zip(new_px.1.chunks(4))
+            .filter(|(a, b)| a != b)
+            .count();
+        assert_eq!(
+            differing, 0,
+            "the scrolling card must paint pixel for pixel what the plain card did — the same \
+             frame, and the group's list flattened onto it ({differing} pixels differ)"
+        );
+    }
+
+    /// `root` painted, as its row stride and RGBA bytes.
+    fn paint(window: &gtk::Window, root: &gtk::Box) -> (usize, Vec<u8>) {
+        let paintable = gtk::WidgetPaintable::new(Some(root));
+        let snapshot = gtk::Snapshot::new();
+        paintable.snapshot(&snapshot, f64::from(root.width()), f64::from(root.height()));
+        let node = snapshot.to_node().expect("the cards painted something");
+        let texture = window
+            .renderer()
+            .expect("a realized window has a renderer")
+            .render_texture(&node, None);
+        let stride = usize::try_from(texture.width()).expect("width") * 4;
+        let mut bytes = vec![0_u8; stride * usize::try_from(texture.height()).expect("height")];
+        texture.download(&mut bytes, stride);
+        (stride, bytes)
+    }
+
+    /// `widget`'s rectangle out of `painted` (`root` as painted by [`paint`]),
+    /// as `(width, height)` and its RGBA bytes row by row.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn crop(
+        (stride, bytes): &(usize, Vec<u8>),
+        widget: &impl IsA<gtk::Widget>,
+        root: &gtk::Box,
+    ) -> ((usize, usize), Vec<u8>) {
+        let bounds = widget.compute_bounds(root).expect("laid out under the root");
+        let (x, y) = (bounds.x().round() as usize, bounds.y().round() as usize);
+        let (width, height) = (
+            bounds.width().round() as usize,
+            bounds.height().round() as usize,
+        );
+        let mut out = Vec::with_capacity(width * height * 4);
+        for row in y..y + height {
+            let start = row * stride + x * 4;
+            out.extend_from_slice(&bytes[start..start + width * 4]);
+        }
+        ((width, height), out)
     }
 }

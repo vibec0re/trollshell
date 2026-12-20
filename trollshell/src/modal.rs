@@ -5674,4 +5674,252 @@ mod gtk_tests {
         );
         crate::panels::stats::prune_pending_scroll(&[]);
     }
+
+    // ── #1728 item 2.5: the Network page's interface card scrolls itself ─────
+
+    /// Height of one stand-in interface row, the ~68 px a real one measures
+    /// (`panels::network::traffic`'s `INTERFACES_CARD_FLOOR` doc).
+    const INTERFACE_ROW: i32 = 68;
+
+    /// A stand-in card: an `AdwPreferencesGroup` of `rows` non-activatable
+    /// `GtkListBoxRow`s `height` px tall — the shape the real per-interface rows
+    /// have (`traffic::build_iface_traffic_row`) — and its last row.
+    fn group_of(rows: i32, height: i32) -> (adw::PreferencesGroup, gtk::ListBoxRow) {
+        use hytte::adw::prelude::PreferencesGroupExt;
+
+        let group = adw::PreferencesGroup::new();
+        let mut last = None;
+        for _ in 0..rows {
+            let row = gtk::ListBoxRow::new();
+            row.set_activatable(false);
+            row.set_selectable(false);
+            row.set_size_request(-1, height);
+            group.add(&row);
+            last = Some(row);
+        }
+        (group, last.expect("a stand-in card has rows"))
+    }
+
+    /// The Network page as `panels::network::page_layout` lays it out — the
+    /// production layout, around stand-in cards, since the real ones
+    /// `.expect()` four services — shown in `panel`'s drawer and settled.
+    struct NetworkPage {
+        page: gtk::Widget,
+        left: adw::PreferencesGroup,
+        totals: adw::PreferencesGroup,
+        last_interface: gtk::ListBoxRow,
+        /// The nearest `ScrolledWindow` around the interface card's group: the
+        /// card's own, or — with item 2.5 reverted — the drawer's.
+        card_scroller: gtk::ScrolledWindow,
+    }
+
+    fn network_page(panel: &ModalPanel, left_rows: i32, interface_rows: i32) -> NetworkPage {
+        let (left, _) = group_of(left_rows, 50);
+        let (totals, _) = group_of(3, 50);
+        let (interfaces, last_interface) = group_of(interface_rows, INTERFACE_ROW);
+        let page = crate::panels::network::page_layout(&[&left], &totals, &interfaces);
+        panel
+            .stack
+            .add_named(&page, Some(Page::Network.stack_name()));
+        let card_scroller = interfaces
+            .ancestor(gtk::ScrolledWindow::static_type())
+            .and_then(|w| w.downcast::<gtk::ScrolledWindow>().ok())
+            .expect("the interface card is inside some scroller");
+        super::show_panel(panel, Page::Network);
+        settle(3000, || {
+            panel.scroller.height() > 0 && card_scroller.height() > 0 && page.height() > 0
+        });
+        NetworkPage {
+            page,
+            left,
+            totals,
+            last_interface,
+            card_scroller,
+        }
+    }
+
+    /// Whether `widget` lies wholly inside `viewport`'s allocation.
+    fn inside(widget: &impl IsA<gtk::Widget>, viewport: &gtk::ScrolledWindow) -> bool {
+        widget.compute_bounds(viewport).is_some_and(|b| {
+            f64::from(b.y()) >= 0.0
+                && f64::from(b.y() + b.height()) <= f64::from(viewport.height())
+        })
+    }
+
+    /// **#1728 item 2.5, Mara's ask**: a long interface list scrolls **inside
+    /// its own card**. The page stops at the screen without the drawer
+    /// scrolling at all — so the left column and the Total/TCP card stay put —
+    /// and the card's last row is reached by scrolling the card.
+    ///
+    /// This also pins the mechanism `traffic::interfaces_card` relies on,
+    /// measured rather than assumed: the drawer's `GtkViewport` hands the page
+    /// its *minimum* height, not its natural one, when that is under the
+    /// viewport, so a page whose minimum the card's scroller has lowered is
+    /// allocated exactly the budget.
+    ///
+    /// **Falsified** by mounting the group bare again (`interfaces_card`
+    /// returning `iface_group` itself): the drawer scrolls the whole page and
+    /// the first assertion reds.
+    #[gtk::test]
+    fn a_long_interface_list_scrolls_in_its_own_card_and_the_page_stays_put() {
+        const KEY: &str = "test-1728-iface-long";
+        const BUDGET: i32 = 400;
+        if !crate::plugins::host_is_live() {
+            crate::plugins::install_test_handles();
+        }
+        let panel = screen_drawer(KEY, BUDGET);
+        let _mounted = Mounted {
+            keys: &[KEY],
+            panels: vec![panel.clone()],
+        };
+        let net = network_page(&panel, 2, 20);
+
+        let outer = panel.scroller.vadjustment();
+        assert!(
+            outer.page_size() > 0.0 && outer.upper() <= outer.page_size() + 0.5,
+            "the drawer itself must not scroll — the interface card takes the overflow \
+             (drawer upper {} over page {})",
+            outer.upper(),
+            outer.page_size()
+        );
+        assert_eq!(
+            panel.card.height(),
+            BUDGET,
+            "the page fills the screen budget exactly"
+        );
+        assert!(
+            inside(&net.totals, &panel.scroller) && inside(&net.left, &panel.scroller),
+            "the Total/TCP card and the left column stay inside the drawer's viewport"
+        );
+
+        assert_ne!(
+            net.card_scroller, panel.scroller,
+            "premise: the interface card has a scroller of its own"
+        );
+        let inner = net.card_scroller.vadjustment();
+        assert!(
+            inner.upper() > inner.page_size(),
+            "the interface card's own list scrolls (upper {} over page {})",
+            inner.upper(),
+            inner.page_size()
+        );
+        assert!(
+            !inside(&net.last_interface, &net.card_scroller),
+            "premise: before scrolling, the last interface lies outside the card's viewport"
+        );
+        inner.set_value(inner.upper());
+        settle(3000, || inside(&net.last_interface, &net.card_scroller));
+        assert!(
+            inside(&net.last_interface, &net.card_scroller),
+            "scrolled to its end, the card shows its last interface (bounds {:?} in a {} px \
+             viewport)",
+            net.last_interface
+                .compute_bounds(&net.card_scroller)
+                .map(|b| (b.y(), b.height())),
+            net.card_scroller.height()
+        );
+        assert!(
+            inside(&net.totals, &panel.scroller),
+            "…and scrolling the card moved nothing else"
+        );
+    }
+
+    /// A short interface list on a page that fits changes nothing: the card
+    /// shows no scrollbar, is exactly as tall as its rows, and the page is its
+    /// natural height — including when the left column is the taller one, and
+    /// when the card is shorter than its own floor.
+    ///
+    /// **Falsified** by `vexpand(true)` on the card (it stretches down to the
+    /// bottom of the taller left column), and by flooring it with the
+    /// scroller's `min_content_height` instead of the layout manager (the
+    /// one-row card is padded out to the floor).
+    #[gtk::test]
+    fn a_short_interface_list_keeps_its_card_and_page_at_their_natural_height() {
+        const KEY: &str = "test-1728-iface-short";
+        const BUDGET: i32 = 800;
+        if !crate::plugins::host_is_live() {
+            crate::plugins::install_test_handles();
+        }
+        let panel = screen_drawer(KEY, BUDGET);
+        let _mounted = Mounted {
+            keys: &[KEY],
+            panels: vec![panel.clone()],
+        };
+        let net = network_page(&panel, 8, 1);
+
+        let inner = net.card_scroller.vadjustment();
+        assert!(
+            inner.page_size() > 0.0 && inner.upper() <= inner.page_size() + 0.5,
+            "a short list shows no scrollbar (upper {} over page {})",
+            inner.upper(),
+            inner.page_size()
+        );
+        let group = net
+            .card_scroller
+            .child()
+            .and_then(|viewport| viewport.downcast::<gtk::Viewport>().ok())
+            .and_then(|viewport| viewport.child())
+            .expect("the card scroller wraps the group in a viewport");
+        let (_, rows_need, _, _) =
+            group.measure(gtk::Orientation::Vertical, net.card_scroller.width());
+        assert!(
+            net.left.height() > rows_need,
+            "test setup: the left column must be the taller one"
+        );
+        assert_eq!(
+            net.card_scroller.height(),
+            rows_need,
+            "the card is exactly as tall as its rows — not stretched to the left column, \
+             not padded to a floor"
+        );
+        let (_, page_need, _, _) = net
+            .page
+            .measure(gtk::Orientation::Vertical, net.page.width());
+        assert_eq!(
+            panel.card.height(),
+            page_need,
+            "the page is its natural height"
+        );
+        let outer = panel.scroller.vadjustment();
+        assert!(
+            outer.upper() <= outer.page_size() + 0.5,
+            "…and the drawer does not scroll"
+        );
+    }
+
+    /// Below its floor the interface card stops shrinking and the drawer
+    /// scrolls the whole page instead — #1728's generic fallback — rather than
+    /// squeezing the list to a sliver under one row.
+    ///
+    /// **Falsified** by dropping the floor (`interfaces_card` without its
+    /// `FlooredHeight`): the card shrinks to its scrollbar's minimum, the page
+    /// fits, and both assertions red.
+    #[gtk::test]
+    fn the_interface_card_stops_at_its_floor_and_the_drawer_scrolls_past_it() {
+        const KEY: &str = "test-1728-iface-floor";
+        const BUDGET: i32 = 240;
+        if !crate::plugins::host_is_live() {
+            crate::plugins::install_test_handles();
+        }
+        let panel = screen_drawer(KEY, BUDGET);
+        let _mounted = Mounted {
+            keys: &[KEY],
+            panels: vec![panel.clone()],
+        };
+        let net = network_page(&panel, 2, 20);
+
+        assert!(
+            net.card_scroller.height() >= 2 * INTERFACE_ROW,
+            "the card keeps at least two interface rows ({} px)",
+            net.card_scroller.height()
+        );
+        let outer = panel.scroller.vadjustment();
+        assert!(
+            outer.upper() > outer.page_size(),
+            "with the card at its floor the page outgrows the screen, and the drawer scrolls \
+             it (upper {} over page {})",
+            outer.upper(),
+            outer.page_size()
+        );
+    }
 }

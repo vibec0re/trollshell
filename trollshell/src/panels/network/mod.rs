@@ -1,8 +1,9 @@
 //! Network drawer panel — two-column layout of flat per-card sections
 //! (left: Connection + Wi-Fi + Wired cards; right: Total/TCP card — which ends
 //! with an "Active connections" drill-down row — plus a per-interface graph
-//! card). Backed by `networkd`, `resolved`, `sensors`, `wifi`, and `netconn`
-//! services.
+//! card, which scrolls its own list rather than letting the page outgrow the
+//! screen, #1728). Backed by `networkd`, `resolved`, `sensors`, `wifi`, and
+//! `netconn` services.
 
 mod connection;
 mod traffic;
@@ -13,7 +14,7 @@ mod wired;
 /// `connection::link_status_text`'s doc comment for why.
 pub(crate) use connection::link_status_text;
 
-use hytte::adw::prelude::*;
+use hytte::adw::{self, prelude::*};
 use hytte::gtk;
 use hytte::prelude::*;
 use hytte::services::netconn;
@@ -36,30 +37,11 @@ fn card_column() -> gtk::Box {
 }
 
 pub fn panel_network() -> gtk::Widget {
-    // Outer container holds the two-column grid up top, then a drill-down
-    // row to the Connections page.
-    let outer = page_box();
-    outer.add_css_class("ts-popup-column");
-    outer.set_spacing(CARD_SPACING);
-
-    let grid = page_grid();
-    // The outer `page_box` already contributes `ts-modal-page` padding; strip
-    // the duplicate from the grid so the columns align with the cards outside
-    // the grid (e.g. the "Active connections" row below it).
-    grid.remove_css_class("ts-modal-page");
-
-    // Left column: Connection card, then Wi-Fi card — each its own top-level
-    // card (no parent "Configuration" wrapper). `.ts-net-card` makes the whole
-    // PreferencesGroup one card with its header (title/description/suffix)
-    // INSIDE the card surface, rather than libadwaita's default floating title
-    // above a separately-carded boxed-list.
-    let left = card_column();
+    // Left column: Connection card, then Wi-Fi card, then Wired — each its own
+    // top-level card (no parent "Configuration" wrapper).
     let conn = connection::build_connection_group();
-    conn.add_css_class("ts-net-card");
-    left.append(&conn);
 
     let wifi_group = wifi::build_wifi_group();
-    wifi_group.add_css_class("ts-net-card");
     // Hide the Wi-Fi card entirely when no adapter is present (e.g. a
     // desktop machine with no wireless hardware).
     bind(
@@ -67,32 +49,21 @@ pub fn panel_network() -> gtk::Widget {
         &wifi_group,
         gtk::prelude::WidgetExt::set_visible,
     );
-    left.append(&wifi_group);
 
     // Wired (ethernet) card, after Wi-Fi. Hidden entirely when there are no
     // saved ethernet profiles (the common laptop case) so it never shows an
     // empty card.
     let wired_group = wired::build_wired_group();
-    wired_group.add_css_class("ts-net-card");
     bind(
         wifi_svc::wired_profiles().map(|p| !p.is_empty()),
         &wired_group,
         gtk::prelude::WidgetExt::set_visible,
     );
-    left.append(&wired_group);
-
-    grid.attach(&left, 0, 0, 1, 1);
 
     // Right column: live traffic — Total/TCP card on TOP, per-interface
     // graph card below. Each its own top-level card (no parent "Live"
-    // wrapper).
-    let right = card_column();
+    // wrapper), and both header-less (no "Traffic" title — rejected earlier).
     let (iface_group, totals_group) = traffic::build_traffic_groups();
-    // Same uniform card surface as the left column. These two stay header-less
-    // (no "Traffic" title — rejected earlier); they only inherit the card
-    // background/border so all four cards read consistently.
-    iface_group.add_css_class("ts-net-card");
-    totals_group.add_css_class("ts-net-card");
 
     // "Active connections" drill-down now lives as the last row of the
     // Total/TCP card rather than its own separate card below the grid
@@ -118,8 +89,53 @@ pub fn panel_network() -> gtk::Widget {
     );
     totals_group.add(&drill);
 
-    right.append(&totals_group);
-    right.append(&iface_group);
+    page_layout(
+        &[&conn, &wifi_group, &wired_group],
+        &totals_group,
+        &iface_group,
+    )
+}
+
+/// Lay the Network page out around its cards: `left_cards` stacked in the left
+/// column, `totals` over the per-interface card (`interfaces`, mounted through
+/// [`traffic::interfaces_card`]) in the right one, all in the shared two-column
+/// grid inside the standard page clamp.
+///
+/// Every card wears `.ts-net-card`, which makes a whole `PreferencesGroup` one
+/// card with its header (title/description/suffix) *inside* the card surface,
+/// rather than libadwaita's default floating title above a separately-carded
+/// boxed-list — the per-interface card on the scroller it scrolls in, see
+/// [`traffic::interfaces_card`].
+///
+/// Split out of [`panel_network`] so the drawer's display tests can mount this
+/// exact layout with stand-in cards: the real ones `.expect()` the networkd,
+/// Wi-Fi, netconn and sensors services, which a `#[gtk::test]` has no booted
+/// `App` to provide. `pub(crate)` for that reason alone.
+pub(crate) fn page_layout(
+    left_cards: &[&adw::PreferencesGroup],
+    totals: &adw::PreferencesGroup,
+    interfaces: &adw::PreferencesGroup,
+) -> gtk::Widget {
+    let outer = page_box();
+    outer.add_css_class("ts-popup-column");
+    outer.set_spacing(CARD_SPACING);
+
+    let grid = page_grid();
+    // The outer `page_box` already contributes `ts-modal-page` padding; strip
+    // the duplicate from the grid so the columns align with the page edge.
+    grid.remove_css_class("ts-modal-page");
+
+    let left = card_column();
+    for card in left_cards {
+        card.add_css_class("ts-net-card");
+        left.append(*card);
+    }
+    grid.attach(&left, 0, 0, 1, 1);
+
+    let right = card_column();
+    totals.add_css_class("ts-net-card");
+    right.append(totals);
+    right.append(&traffic::interfaces_card(interfaces));
     grid.attach(&right, 1, 0, 1, 1);
 
     outer.append(&grid);

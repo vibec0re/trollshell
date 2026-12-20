@@ -45,6 +45,8 @@ fn bucket_for(ticks_since_nonzero: u32) -> Bucket {
 pub(super) fn build_traffic_groups() -> (adw::PreferencesGroup, adw::PreferencesGroup) {
     // ── Per-interface sparkline group ──────────────────────────────────────
     let iface_group = adw::PreferencesGroup::new();
+    // #1730: no rows yet, so no card; `bind_iface_rows` shows it with the first.
+    iface_group.set_visible(false);
 
     // Idle interfaces collapse behind this single expander, which is added to
     // / removed from `iface_group` as the idle set becomes non-empty / empty
@@ -160,6 +162,13 @@ pub(super) fn interfaces_card(iface_group: &adw::PreferencesGroup) -> gtk::Widge
     card.set_layout_manager(Some(floored_height::FlooredHeight::new(
         crate::scale::scale(INTERFACES_CARD_FLOOR),
     )));
+    // #1730: the card follows its group's visibility, which `bind_iface_rows`
+    // keeps in step with the group having rows. A GObject property binding holds
+    // both ends weakly, so neither widget pins the other.
+    iface_group
+        .bind_property("visible", &card, "visible")
+        .sync_create()
+        .build();
     card.upcast()
 }
 
@@ -357,6 +366,12 @@ fn bind_iface_rows<S>(
         if structure_changed {
             relayout(iface_group, &idle_expander_for_bind, &mut cache_mut);
         }
+
+        // #1730: a group with no rows (the idle expander is only ever present
+        // alongside a cached row) hides, and `interfaces_card` hides the whole
+        // card with it — an empty scroller would otherwise report its
+        // scrollbar's own minimum as the card's height.
+        iface_group.set_visible(!cache_mut.is_empty());
     });
 }
 
@@ -503,7 +518,7 @@ mod pin_tests {
     use hytte::gtk;
     use hytte::services::sensors::{NetInterface, NetIo};
 
-    use super::{IfaceRow, bind_iface_rows};
+    use super::{IfaceRow, bind_iface_rows, interfaces_card};
 
     /// Run the GTK main loop until it has nothing left to dispatch.
     fn pump() {
@@ -556,6 +571,48 @@ mod pin_tests {
             row.container.parent().is_some(),
             "relayout must actually parent the row — `cache` is written before it runs"
         );
+    }
+
+    /// #1730: with no non-loopback interface the card is hidden and takes no
+    /// height (its empty scroller would otherwise report its scrollbar's own
+    /// minimum); the first interface shows it, and losing the last hides it.
+    ///
+    /// **Falsified** by dropping the `set_visible` in `bind_iface_rows`: the
+    /// card stays visible and measures the scrollbar's minimum.
+    #[gtk::test]
+    fn the_interfaces_card_is_hidden_while_the_group_has_no_rows() {
+        adw::init().expect("libadwaita init");
+        let iface_group = adw::PreferencesGroup::new();
+        let idle_expander = adw::ExpanderRow::new();
+        let cache: Rc<RefCell<HashMap<String, IfaceRow>>> = Rc::new(RefCell::new(HashMap::new()));
+        let net: Mutable<NetIo> = Mutable::new(NetIo::default());
+        iface_group.set_visible(false);
+        let card = interfaces_card(&iface_group);
+        bind_iface_rows(&iface_group, &idle_expander, net.signal_cloned(), &cache);
+        pump();
+
+        // Loopback alone is still zero interfaces.
+        net.set(NetIo {
+            interfaces: vec![active("lo")],
+        });
+        pump();
+        assert!(!card.is_visible(), "no interfaces: the card is hidden");
+        let (min, nat, _, _) = card.measure(gtk::Orientation::Vertical, 300);
+        assert_eq!((min, nat), (0, 0), "a hidden card takes no height");
+
+        net.set(NetIo {
+            interfaces: vec![active("lo"), active("eth0")],
+        });
+        pump();
+        assert!(card.is_visible(), "an interface appeared: the card shows");
+        assert!(
+            card.measure(gtk::Orientation::Vertical, 300).1 > 0,
+            "and takes height"
+        );
+
+        net.set(NetIo::default());
+        pump();
+        assert!(!card.is_visible(), "the last interface left: hidden again");
     }
 
     /// Falsified by reintroducing the `iface_group_for_bind` strong clone the

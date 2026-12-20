@@ -77,12 +77,17 @@
 //!   behind an inner scrollbar inside a surface that already scrolls.
 //!   [`MAX_ROWS`] stays as belt and braces — see its own docs for what it is
 //!   actually bounding now.
-//! - **The drawer panel does bound itself**, with [`Node::Scrolled`] (#966/#969)
+//! - **The drawer panel bounds its roster list**, with [`Node::Scrolled`] (#966/#969)
 //!   capped at [`PANEL_VIEWPORT_PX`]. The plugin drawer child is a plain
-//!   `gtk::Box` with no scroller of its own (`trollshell/src/plugins/region.rs`,
-//!   `build_panel_child`), so before this a panel taller than the drawer simply
-//!   ran off the bottom — and the overview carries a roster, which is exactly
-//!   the content that gets long. Its own row cap is [`PANEL_MAX_ROWS`], which
+//!   `gtk::Box` (`trollshell/src/plugins/region.rs`, `build_panel_child`), and
+//!   until #1728 nothing above it bounded it, so a panel taller than the drawer
+//!   simply ran off the bottom — and the overview carries a roster, which is
+//!   exactly the content that gets long. Since #1728 the drawer bounds every
+//!   page at the live screen budget in one scroller of its own, so this
+//!   viewport is an **inner list bound** inside it, not the panel's only one.
+//!   Like every in-card scroller with a small minimum it shrinks into the
+//!   drawer's budget when the page would overflow, rather than the page
+//!   scrolling. Its own row cap is [`PANEL_MAX_ROWS`], which
 //!   bounds the **frame** rather than the pixels; [`MAX_ROWS`] bounds the card. `Scrolled` is a negotiated
 //!   variant, so the negotiation happens once in `plugin.rs` and arrives here as
 //!   [`PanelContext::viewport_px`] (`0` = the pre-#969 unbounded shape).
@@ -202,8 +207,13 @@ pub const MAX_ROWS: usize = 20;
 
 /// The drawer panel's viewport cap, in pixels.
 ///
-/// The plugin drawer child has no scroller of its own, so this is the panel's
-/// only bound. A child shorter than the cap is not stretched, so the number
+/// Since #1728 the drawer bounds every page, plugin pages included, at the live
+/// screen budget, so this is an **inner list bound** inside the drawer's own
+/// scroller, not the panel's only one. Like every in-card scroller with a small
+/// minimum, it shrinks into the drawer's budget when the page would overflow,
+/// rather than the page scrolling (a page whose non-scrolling content alone
+/// exceeds the budget leaves it at its scrollbar's minimum, and the drawer
+/// scrolls). A child shorter than the cap is not stretched, so the number
 /// only ever matters for a panel that would otherwise overflow — which, with
 /// the full roster on the overview, is any hive past a handful of agents.
 ///

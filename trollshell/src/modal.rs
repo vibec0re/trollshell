@@ -6197,6 +6197,72 @@ mod gtk_tests {
         );
     }
 
+    /// **#1730.** A scroll parked on the page stack's `transition-running` is
+    /// disconnected by a newer request, not left to fire later. The newer
+    /// request here has no pending section (it is the case where
+    /// `apply_scroll` returns right after its cancel), so nothing else can
+    /// replace the parked handler: if the old one survived, it would land the
+    /// Disks card when the crossfade ends.
+    ///
+    /// **Falsified** by dropping `cancel_transition_wait` from the top of
+    /// `apply_scroll`: Disks lands after the transition.
+    #[gtk::test]
+    fn a_newer_stats_request_disconnects_the_scroll_parked_on_a_transition() {
+        use crate::panels::stats::{StatsSection, prune_pending_scroll, set_scroll_target};
+
+        const KEY: &str = "test-1730-parked-wait";
+        if !crate::plugins::host_is_live() {
+            crate::plugins::install_test_handles();
+        }
+        let panel = screen_drawer(KEY, 300);
+        let _mounted = Mounted {
+            keys: &[KEY],
+            panels: vec![panel.clone()],
+        };
+        let (_, disks) = stats_stand_in(&panel);
+        let (audio, _) = rows_page(2);
+        panel
+            .stack
+            .add_named(&audio, Some(Page::Audio.stack_name()));
+        super::show_panel(&panel, Page::Audio);
+        settle(3000, || audio.height() > 0);
+
+        set_scroll_target(&test_monitor(), StatsSection::Disks);
+        let trigger = panel.window.clone().upcast::<gtk::Widget>();
+        super::toggle_panel(&panel, Active::Builtin(Page::Stats), &trigger, true);
+        // Run the idle that queues the scroll; it finds the crossfade running
+        // and parks on it.
+        for _ in 0..3 {
+            glib::MainContext::default().iteration(false);
+        }
+        assert!(
+            panel.stack.is_transition_running(),
+            "premise: the scroll was queued while the crossfade is still running"
+        );
+
+        // A newer request with nothing pending: it can only cancel.
+        prune_pending_scroll(&[]);
+        super::apply_stats_scroll(&panel);
+
+        settle(3000, || !panel.stack.is_transition_running());
+        assert!(
+            !panel.stack.is_transition_running(),
+            "premise: the crossfade ended"
+        );
+        settle(500, || false);
+        let vadj = panel.scroller.vadjustment();
+        assert!(
+            vadj.upper() > vadj.page_size() && panel.scroller.height() > 0,
+            "premise: Stats is laid out taller than the drawer, so Disks could land"
+        );
+        assert!(
+            !landed(&panel, &disks) && vadj.value() < 0.5,
+            "the parked scroll was cancelled by the newer request, so it must not fire when \
+             the transition ends (drawer value {})",
+            vadj.value()
+        );
+    }
+
     /// **#1728 review, LOW 1.** A bar that changes thickness under an open
     /// drawer re-bounds the card: `wire_recenter_on_bar_geometry`'s `is_open`
     /// branch re-pushes the cap from the live geometry.

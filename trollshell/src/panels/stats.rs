@@ -600,7 +600,7 @@ fn scroll_card_to_top_when_ready(card: gtk::Widget, wait: TransitionWait, retrie
             return;
         }
         if let Some(stack) = transitioning_stack(&card) {
-            wait_for_transition(&stack, card, wait, retries);
+            wait_for_transition(&stack, card, &wait, retries);
             return;
         }
         let Some((scrolled, top)) = card_top_in_scroller(&card) else {
@@ -618,8 +618,8 @@ fn scroll_card_to_top_when_ready(card: gtk::Widget, wait: TransitionWait, retrie
 
 /// Park the scroll for `card` until `stack`'s transition ends, replacing any
 /// scroll already parked — see [`TransitionWait`].
-fn wait_for_transition(stack: &gtk::Stack, card: gtk::Widget, wait: TransitionWait, retries: u32) {
-    cancel_transition_wait(&wait);
+fn wait_for_transition(stack: &gtk::Stack, card: gtk::Widget, wait: &TransitionWait, retries: u32) {
+    cancel_transition_wait(wait);
     let wait_in_handler = wait.clone();
     let handler = stack.connect_transition_running_notify(move |stack| {
         if stack.is_transition_running() {

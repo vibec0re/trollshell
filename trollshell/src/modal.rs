@@ -6232,9 +6232,9 @@ mod gtk_tests {
         super::toggle_panel(&panel, Active::Builtin(Page::Stats), &trigger, true);
         // Run the idle that queues the scroll; it finds the crossfade running
         // and parks on it.
-        for _ in 0..3 {
-            glib::MainContext::default().iteration(false);
-        }
+        // Everything already pending, not a guessed count, so the idles the
+        // show queued have all run and parked.
+        while glib::MainContext::default().iteration(false) {}
         assert!(
             panel.stack.is_transition_running(),
             "premise: the scroll was queued while the crossfade is still running"

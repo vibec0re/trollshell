@@ -12,6 +12,11 @@
 binds {
     // Volume — repeat while held so the user can ramp; -l 1.5 caps the boost
     // at 150 % to keep the speaker driver out of distortion / damage range.
+    // KEEP THE -l. wpctl and PipeWire impose no ceiling of their own, and
+    // trollshell only bounds what it writes itself, so a raise bind without
+    // -l ramps as far as the key is held: one reached ~45000 % and left a
+    // laptop's audio broken until a CMOS reset (#1668). If you write your
+    // own raise bind, give it a -l too.
     // Not allow-when-locked: surprise volume jumps through a locked screen
     // are unfriendly.
     XF86AudioRaiseVolume { spawn "wpctl" "set-volume" "@DEFAULT_AUDIO_SINK@" "5%+" "-l" "1.5"; }

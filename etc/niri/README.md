@@ -12,6 +12,20 @@ these bindings shell out to `wpctl` (wireplumber), `brightnessctl`, and
 listen on `pactl subscribe` and the backlight sysfs path, so external
 mutations show up in the bar and OSD without further wiring.
 
+## Volume ceiling
+
+**Keep the `-l 1.5` on the raise-volume bind.** `wpctl` and PipeWire put no
+upper limit on a sink's volume, so a `wpctl set-volume … 5%+` without `-l`
+keeps going for as long as the key is held. One such bind reached about
+45000 %, and the laptop's audio stayed broken until a CMOS reset (#1668).
+
+trollshell can't catch this for you. The keys never pass through the shell:
+niri runs `wpctl` directly. The shell only bounds the volume it writes itself
+(the drawer slider, the bar chip's scroll and plugin effects). And no nix
+module generates these binds, so whatever you copy into `config.kdl` is the
+only guard there is. If you write your own raise bind, or adapt one from
+another config, give it a `-l` too.
+
 ## Required packages
 
 - `wireplumber` — provides `wpctl`, the volume / mute control used here.
@@ -123,9 +137,9 @@ outright, drop them from the affected lines and re-load.
 
 - The 5 % step on volume / brightness is conservative; bump to `10%+` if
   your hardware buttons feel sluggish.
-- `wpctl set-volume … -l 1.5` caps the boost at 150 %. Drop the `-l 1.5`
-  if you want to allow the full pipewire range, or lower it (e.g. `-l 1.0`)
-  to forbid any boost above 100 %.
+- `wpctl set-volume … -l 1.5` caps the boost at 150 %. Lower it (e.g.
+  `-l 1.0`) to forbid any boost above 100 %. Don't remove it: see
+  [Volume ceiling](#volume-ceiling).
 - For multi-MPRIS setups where `playerctl` picks the wrong player, add
   `--player=mpv,firefox,spotify` (priority order) to the playerctl spawns.
 

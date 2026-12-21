@@ -2444,6 +2444,29 @@ title` in the stderr tail — worth a deliberate look on first run, since
       event at 02:30 on a fall-back day shows at 02:30 **CEST**, not missing,
       and a floating daily 02:30 series keeps going past that night. On the
       spring-forward day the 02:30 occurrence shows at 03:30 CEST.
+- [ ] **(#1717)** Sidebar tasks: the due-date picker and the due labels follow
+      the system zone and the day. These steps change the system time zone, so
+      switch back afterwards.
+  1. **Picker, date-only.** Open the sidebar with a date-only task due
+     tomorrow (`DUE;VALUE=DATE:…`, for example one made in GNOME To Do or
+     Evolution without a time). Keep the sidebar open and run
+     `timedatectl set-timezone America/New_York` at an hour when Berlin and
+     New York are on different dates (18:00–24:00 New York). Then open the
+     task's edit popover before the next tasks pass. It opens on **Tomorrow**,
+     and saving it unchanged writes that date's New York midnight
+     (`DUE:…T050000Z`), not the day before. Switch back.
+  2. **Picker, timed (review LOW).** Do the same with a timed task due at 06:00
+     Berlin tomorrow. The popover opens on **Tomorrow**, and saving it
+     unchanged keeps the date.
+  3. **Midnight (#1719).** Leave the sidebar open across midnight, with tasks
+     due today and tomorrow and no task changing. Within about a second of
+     00:00 the labels read **Overdue · Yesterday** and **Today**, with no
+     sidebar reopen.
+  4. **Zone change without a pass (#1719 + #1716).** At 18:00–24:00 New York
+     time, Berlin is already on the next date. Start in Berlin with a
+     date-only task due on Berlin's date, which reads **Today**. Switch to New
+     York and wait a minute without opening anything. The day tick redraws the
+     rows from the Berlin list, and that task reads **Tomorrow**.
 
 ## Displays / compositor geometry & overlays
 
@@ -3354,6 +3377,56 @@ node is negotiated, so an older shell gets `Progress` bars instead of lines
      The headset must end up default, and if the switch was sent before the
      metadata bound the journal shows
      `writing a default parked before the metadata bound`.
+
+- [ ] **(#1692)** A hot-plugged default sink shows no volume OSD, and its first
+      key step shows its real level. Needs a real PipeWire + WirePlumber
+      session and a USB audio device or a Bluetooth headset.
+  1. Run the shell with a working default sink, and close the drawer.
+  2. Plug in the USB audio device, or connect the Bluetooth headset, so that it
+     becomes the default sink (by WirePlumber's priority, or by
+     `bluetooth_audio`'s auto-switch).
+  3. Expect **no volume OSD**.
+  4. Press a volume key. Expect the OSD on the new sink, at its real level plus
+     or minus one step.
+  5. Unplug or disconnect it. Expect no OSD; the default switching back seeds
+     silently, as before.
+
+  If step 3 still shows an OSD, run `pw-mon` alongside and check whether the
+  new node posted two `Props`: one before WirePlumber restored its saved
+  volume, then the restored value. If so, it is the case below, not this one.
+
+  **Not covered:** if the session manager restores a saved volume in a
+  _second_ `Props` after the node has already reported and become the default,
+  the OSD shows that as a change on the same sink. From the backend's view it
+  is a real volume change. Telling it apart from a key press needs a different
+  signal, and #1692 does not claim it. It is tracked in #1700.
+
+- [ ] **(#1704, Refs #1700 item 1)** The mic OSD stays quiet on a default-source
+      switch and on a hot-plug, and shows a change on the same mic. Needs two
+      microphones at different levels and a real PipeWire + WirePlumber
+      session.
+  1. Run the shell with a working default mic, and close the drawer.
+  2. **Switch:** with the drawer closed, run
+     `wpctl set-default <other source id>` to move between two present mics at
+     different levels (`wpctl status` lists the ids). Don't use the Audio page
+     for this: the OSD is suppressed while it is open. Expect **no mic OSD**.
+     Switch back: expect none.
+  3. **Change on the same mic:** with the drawer closed, run
+     `wpctl set-volume @DEFAULT_AUDIO_SOURCE@ 5%+`, then
+     `wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle`. Expect the mic OSD both
+     times, at the new level and then "Muted".
+  4. **Hot-plug:** plug in a USB mic or connect a Bluetooth headset that
+     becomes the default source. Expect **no mic OSD**, neither at 0 % nor at
+     its real level. Then step its volume as in step 3: expect the OSD at its
+     real level plus one step.
+  5. **Unrelated list change:** plug in a mic that does _not_ become the
+     default. Expect no OSD.
+  6. **Startup:** restart the shell. Expect no mic OSD.
+
+  If step 4 still shows an OSD at the real level, run `pw-mon` alongside and
+  check whether the new node posted two `Props` with layouts: one before the
+  session manager restored its saved volume, and then the restored value. That
+  would be the mic twin of #1700 item 2, not this fix.
 
 ## Preem raster kit (`hytte-plugin::preem`)
 
@@ -4881,6 +4954,31 @@ control-center's Plugins tab).
   9. `journalctl --user -u trollshell -b` shows no new D-Bus warnings, and
      still shows zbus's own events at debug level with `RUST_LOG=zbus=debug`.
 
+- [ ] **(#1729, #1728)** Every drawer page stops at the screen bottom, and a
+      page scrolls only when it would otherwise run off the screen. **Needs a
+      real Niri session** (CI has none); check after the next
+      `nix flake update trollshell` and rebuild.
+  1. **Network with many interfaces** (a container fleet, or many `veth`s):
+     the drawer stops at the screen bottom; the per-interface card scrolls
+     inside its frame; Connection/Wi-Fi/Wired and Total/TCP don't move; the
+     drawer itself shows no scrollbar.
+  2. **A page taller than the screen with nothing shrinkable** (e.g. a long
+     plugin page): the drawer stops at the screen bottom and the page
+     scrolls.
+  3. **Stats bar-chip deep links** (CPU/Memory/GPU/Disks/Services) still land
+     their section, on a fresh open and with Stats already open. Stats should
+     look exactly as wide as before.
+  4. **Short pages** (Bluetooth, Audio, Power, Calendar) look exactly as
+     before, with no scrollbar.
+  5. **Switching pages:** after scrolling one page and switching to another,
+     the new page starts at its top.
+  6. **Scrolled page, re-shown:** clicking a notification toast while the
+     Notifications page is open and scrolled keeps the place.
+  7. **Stats deep link, then another page:** deep-link Stats to Disks, close
+     the drawer, then open Network. Network opens at its top.
+  8. **Swap into Stats:** with another page open, click a Stats resource chip.
+     Stats lands on that section after the crossfade.
+
 ## Stats drawer
 
 - [ ] **(#518)** The five-card Stats drawer (CPU/Memory/Disks/GPU/Services) is
@@ -5793,9 +5891,55 @@ color-scheme` → `'prefer-light'`), open the Settings drawer: the "Dark
      the link list from it from now on", and the panel's links are
      networkd's, `lv1688` among them. The list never empties on the way.
 
+  2. (#1724 item 1, #1725, #1727.) A networkd that stops managing its only
+     link hands the list back to NetworkManager. Remove the `.network` file
+     and reload networkd, which does not restart it:
+
+     ```sh
+     sudo rm /run/systemd/network/50-lv1688.network
+     sudo networkctl reload
+     ```
+
+     Within 5 s of the reload the journal says "networkd: systemd-networkd
+     manages none of its links (or has left one undecided through every
+     re-read); reading NetworkManager to take its place", and the panel's
+     links are NetworkManager's. This step's `rm` is also the first command of
+     the restore below; run once here, skip it there.
+
   **Restore**, in this order: `sudo rm /run/systemd/network/50-lv1688.network`;
   then the previous item's restore steps 1 to 3 (stop networkd with all
   four of its sockets, delete the dummy, revert the config).
+
+- [ ] **(#1718, optional, can take an NM-only box offline for about a minute)**
+      NetworkManager starting beside an idle networkd takes the link list.
+      **Run this only on a box where losing the network for a minute is
+      fine.** It needs NetworkManager stopped across a shell restart, and
+      stopping NetworkManager can take the box off the network: Wi-Fi it
+      drives through the supplicant, its internal DHCP client's renewals, and
+      its VPNs. That is why it is not a default step, and why #1713's own
+      no-NM case is pinned by `networkd::real_bus`'s n9 instead. #1718's n15 to
+      n18 pin the path through the production `run` against a real broker.
+      With `journalctl --user -fu trollshell` open:
+  1. Enable networkd with no `.network` files, plus #1713's
+     `services.resolved.enable = false` and `ManageForeign…` settings.
+  2. Stop NetworkManager, then `systemctl --user restart trollshell`. The
+     panel shows networkd's links.
+  3. `sudo systemctl start NetworkManager`. Within a second the journal says
+     "networkd: NetworkManager has started; reading systemd-networkd's links to
+     see whether it manages one", then "networkd: systemd-networkd manages none
+     of its links (or has left one undecided through every re-read); reading
+     NetworkManager to take its place", then "networkd: systemd-networkd
+     manages none of its links and NetworkManager answers; sourcing the link
+     list from NetworkManager until systemd-networkd manages a link". The
+     panel's links are NetworkManager's and never empty on the way.
+  4. (Review round.) `sudo systemctl stop NetworkManager` to restore the box.
+     The journal says "networkd: NetworkManager has no bus name; reading
+     systemd-networkd in place of it unless it is back within the grace
+     period", and 10 s later "networkd: NetworkManager has stayed without its
+     bus name for the grace period; sourcing the link list from systemd-networkd
+     as soon as it answers". The panel's links are networkd's again, labelled
+     as answered. On `a6cdf904` they stayed NM's last links, marked
+     unanswered.
 
 ## Wi-Fi (NetworkManager)
 

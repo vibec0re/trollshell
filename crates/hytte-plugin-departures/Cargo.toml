@@ -27,7 +27,7 @@ tokio = { workspace = true, default-features = false, features = [
   "sync",
 ] }
 # The HAFAS/transport.rest client — the same blocking `ureq` + `spawn_blocking`
-# idiom as the native `hytte-services::departures` fetcher; `rustls` for HTTPS.
+# idiom as the other HTTP plugins (weather, caw); `rustls` for HTTPS.
 ureq = { workspace = true, features = ["rustls"] }
 serde.workspace = true
 serde_json.workspace = true

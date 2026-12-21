@@ -56,17 +56,18 @@ use crate::{BoardMsg, Cmd};
 /// no-op while closed).
 pub(crate) const REFRESH_WHILE_OPEN: Duration = Duration::from_secs(30);
 
-// Also duplicated in `hytte-services/src/departures.rs` (matches these
-// values) and `hytte-plugin-caw/src/ingredients.rs` (differs on purpose:
-// 20 / 5s / 15s). Three independent implementations of the same BVG
-// fetch, because the plugin crates can't link `hytte-services` — that
-// would drag libpipewire + evolution-data-server into a plugin. #826
+// Also duplicated in `hytte-plugin-caw/src/ingredients.rs` (differs on
+// purpose: 20 / 5s / 15s). Two independent implementations of the same BVG
+// fetch (the native `hytte-services` one was retired in #1709). Duplicated
+// rather than shared because this crate is `[[bin]]`-only: it has no library
+// target for caw to depend on. #826
 
 /// How many departures to request. Larger than the display count so a
-/// direction/line filter still has enough rows to fill the list. Native
-/// `FETCH_COUNT`.
+/// direction/line filter still has enough rows to fill the list. (Was the
+/// retired native service's `FETCH_COUNT`.)
 const FETCH_COUNT: usize = 30;
-/// How many departures to display after filtering. Native `DISPLAY_COUNT`.
+/// How many departures to display after filtering. (Was the retired native
+/// service's `DISPLAY_COUNT`.)
 const DISPLAY_COUNT: usize = 8;
 
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -188,8 +189,8 @@ fn into_row(row: ApiDeparture, now_unix: i64) -> Option<Row> {
     }
 
     let planned_raw = row.planned_when.as_deref()?;
-    // Require a parseable plannedWhen (the native filter did the same until
-    // P3d/e, #1697, moves it onto jiff too, so the two agree again then).
+    // Require a parseable plannedWhen: a row whose timestamp does not parse
+    // cannot be placed on the board (the retired native filter did the same).
     if planned_raw.parse::<jiff::Timestamp>().is_err() {
         return None;
     }
@@ -256,11 +257,10 @@ fn parse_response(body: &str, now_unix: i64) -> Result<Vec<Row>, String> {
 // A single, whole-shell `[departures].endpoint` key — not per-place, since
 // which transport.rest backend answers is a property of which transit network
 // you live in. Mirrors `hytte_config::places::DEPARTURES_ENDPOINT_NAMES` /
-// `resolve_departures_endpoint`, duplicated rather than linked: this plugin
-// can't pull in the shell's config crate without weighing whether that
-// belongs in a plugin binary at all (see the module doc's "three independent
-// implementations" note), and the mapping is one string literal per name —
-// easy to keep the two copies in sync by eye.
+// `resolve_departures_endpoint`. The mapping is kept as a local copy rather
+// than called through `hytte-config` (which this crate does link, for the
+// `[[place]]` schema): it is one string literal per name, easy to keep in sync
+// by eye.
 
 /// Short names transport.rest answers for out of the box.
 const ENDPOINT_NAMES: [&str; 3] = ["bvg", "vbb", "db"];
@@ -651,6 +651,61 @@ mod tests {
     #[test]
     fn into_row_drops_already_departed() {
         assert!(into_row(nth_wire_row(0), now_after()).is_none());
+    }
+
+    /// A wire row for a suburban S9 whose only timestamp is `when`.
+    fn row_planned(when: &str) -> ApiDeparture {
+        let mut wire = nth_wire_row(0);
+        wire.when = None;
+        wire.planned_when = Some(when.to_owned());
+        wire
+    }
+
+    /// The `plannedWhen` strings the board keeps, as unix seconds, and the ones
+    /// it refuses. Ported from the retired native
+    /// `parse_local_accepts_exactly_the_plugins_strings`: it is the only test
+    /// pinning which feed timestamps `into_row` accepts.
+    #[test]
+    fn into_row_accepts_exactly_these_timestamp_strings() {
+        let accepted = [
+            ("2030-01-01T17:00:00+01:00", 1_893_513_600),
+            ("2030-01-01T16:00:00Z", 1_893_513_600),
+            ("2030-01-01T16:00:00z", 1_893_513_600),
+            ("2030-01-01t16:00:00Z", 1_893_513_600),
+            ("2030-01-01 16:00:00Z", 1_893_513_600),
+            ("2030-01-01T16:00:00+00:00", 1_893_513_600),
+            ("2030-01-01T16:00:00.123456789Z", 1_893_513_600),
+            ("2030-01-01T16:00:00.5Z", 1_893_513_600),
+            ("2030-01-01T16:00:00+0100", 1_893_513_600 - 3600),
+            ("2030-01-01T16:00:00+01", 1_893_513_600 - 3600),
+            ("2030-01-01T16:00:00-03:30", 1_893_513_600 + 12_600),
+        ];
+        let now = ts("2030-01-01T15:00:00Z");
+        for (raw, unix) in accepted {
+            let r = into_row(row_planned(raw), now).unwrap_or_else(|| panic!("{raw} must be kept"));
+            assert_eq!(r.actual_unix, unix, "{raw}");
+        }
+        for raw in [
+            "",
+            "2030-01-01T16:00:00",
+            "2030-01-01T16:00:00\u{2212}03:30",
+            "2030-01-01",
+            "not a time",
+        ] {
+            assert!(
+                into_row(row_planned(raw), now).is_none(),
+                "{raw:?} must be dropped"
+            );
+        }
+    }
+
+    /// A space-separated `plannedWhen` is kept; a zoneless one is dropped
+    /// (ported from the native `into_departure_keeps_a_space_separated_row…`).
+    #[test]
+    fn into_row_keeps_a_space_separated_row_and_drops_a_zoneless_one() {
+        let now = ts("2030-01-01T15:00:00Z");
+        assert!(into_row(row_planned("2030-01-01 17:00:00+01:00"), now).is_some());
+        assert!(into_row(row_planned("2030-01-01T17:00:00"), now).is_none());
     }
 
     #[test]

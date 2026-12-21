@@ -2,7 +2,7 @@
 //!
 //! A *place* is somewhere you frequent (home, office): coordinates, a Wi-Fi
 //! fingerprint (the set of network SSIDs you see there), and optional transit
-//! config (a station + line/direction filter for [`crate::departures`]).
+//! config (a station + line/direction filter for the departures plugin).
 //! Places load from `~/.config/trollshell/places.toml`; a documented default
 //! is written on first run. The file's mtime is polled, so saved edits are
 //! picked up live — the resolver re-resolves on change, no restart needed.
@@ -15,11 +15,12 @@
 //!      SSID is deployed at all of them.
 //!   2. **`GeoClue2` / `beaconDB`** raw fix — nearest place within `radius_km`.
 //!   3. **Away** — no place matches; weather uses the raw `GeoClue` fix and
-//!      departures shows the nearest station. Before the first fix at startup
-//!      the first `[[place]]` is used as a provisional home.
+//!      no station is resolved (a nearest-station lookup is #1712). Before the
+//!      first fix at startup the first `[[place]]` is used as a provisional
+//!      home.
 //!
-//! Publishes [`current_place`] (for departures: station + filter + coords) and
-//! [`current`] (for weather: place coords + name when matched, else the raw
+//! Publishes [`current_place`] (the resolved place: station + filter + coords)
+//! and [`current`] (for weather: place coords + name when matched, else the raw
 //! `GeoClue` passthrough), each with a cross-thread shared handle. Requires
 //! `wifiscan::service()` and `geoclue::service()` registered first.
 //!
@@ -36,7 +37,7 @@
 //! write the whole set back to `places.toml` **atomically** (scratch file in
 //! the same directory + `rename(2)`, so an interrupted save can never truncate
 //! the config), and then publish the new set on the same handle the live
-//! reload uses — so departures, weather and place detection pick the edit up
+//! reload uses — so weather and place detection pick the edit up
 //! immediately, with no shell restart and no wait for the mtime poll. Nothing
 //! on this path panics on bad input; every rejection is a [`PlacesError`].
 //!
@@ -211,8 +212,7 @@ fn resolve(
             if let Some(p) = nearest_place(places, snap.lat, snap.lon) {
                 (Some(p.resolved()), place_location(p))
             } else {
-                // 3. Away: keep the raw fix for weather; departures looks up
-                //    the nearest station for these coordinates.
+                // 3. Away: keep the raw fix for weather; no station.
                 let away = ResolvedPlace {
                     name: snap
                         .label_hint
@@ -228,7 +228,7 @@ fn resolve(
                 (Some(away), LocationState::Resolved(snap.clone()))
             }
         }
-        // No fix yet (or none available): give departures a provisional home
+        // No fix yet (or none available): give consumers a provisional home
         // (first place), but pass the raw GeoClue state THROUGH for weather —
         // so it still shows "loading" while resolving and the actionable
         // "enable GeoClue / set $TROLLSHELL_WEATHER_CITY" error when GeoClue is
@@ -252,8 +252,8 @@ pub struct PlacesHandles {
     pub(crate) configured: Mutable<Arc<Vec<Place>>>,
 }
 
-// Cross-thread shared handles for the tokio-side consumers (departures,
-// weather), mirroring the geoclue pattern.
+// Cross-thread shared handles for the tokio-side consumers (weather),
+// mirroring the geoclue pattern.
 struct Shared {
     place: Mutable<Option<ResolvedPlace>>,
     location: Mutable<LocationState>,
@@ -307,7 +307,7 @@ pub fn service() -> PlacesService {
     PlacesService
 }
 
-/// Signal of the resolved current place (for departures). `None` only before
+/// Signal of the resolved current place. `None` only before
 /// the first resolution.
 pub fn current_place() -> impl Signal<Item = Option<ResolvedPlace>> {
     registry::with(|r| {
@@ -437,7 +437,7 @@ static EDIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Order then matters. The file is written **first**, so a failed write leaves
 /// the in-memory set untouched and the two still agree. Publishing second is
 /// what makes an edit visible immediately: `resolve_loop` subscribes to this
-/// very handle, so departures/weather/place-detection re-resolve on the spot
+/// very handle, so weather/place-detection re-resolve on the spot
 /// rather than waiting up to [`BATTERY_CONFIG_POLL_INTERVAL`] for the mtime
 /// poll to notice our own write. That poll still runs, and finds nothing to do
 /// — it content-compares the reparse against what we published, and
@@ -871,7 +871,7 @@ mine = true
             place("Home", 52.0, 13.0, &["aa"], 1),
             place("Office", 48.0, 11.0, &["bb"], 1),
         ];
-        // Departures gets provisional home; weather sees the raw GeoClue state
+        // The resolved place gets a provisional home; weather sees the raw GeoClue state
         // (loading while resolving, the actionable error when unavailable) —
         // never a faked fix at the home coordinates.
         for geoloc in [LocationState::Resolving, LocationState::Unavailable] {
@@ -1047,7 +1047,7 @@ mine = true
 
     /// The requirement that makes the write path usable from a running shell:
     /// after an edit the published handle and the file on disk agree, so
-    /// `resolve_loop` (and through it departures/weather) sees the new set
+    /// `resolve_loop` (and through it weather) sees the new set
     /// immediately and the mtime watcher finds nothing to churn.
     #[test]
     fn editing_api_writes_the_file_and_republishes_the_set() {

@@ -1716,6 +1716,10 @@ async fn beside<T>(
 /// unanswered, which said nothing either way, every read asks first,
 /// whatever woke the watch (#1710, the #1725 re-check; networkd's own owner
 /// change and the end of a grace period since the #1738 review, NIT-1).
+/// Where the read at the end of a grace period asks, `NetworkManager` is
+/// taken, and said, to be gone only once the question has found no owner
+/// (#1739): one back inside the grace period is said back within it, not
+/// gone and then back.
 /// And since #1710 the question is asked wherever the watch is, not only
 /// while it takes `NetworkManager` to hold its name: an owner is a
 /// `NetworkManager` back whose owner change went missing, which ends its
@@ -1809,10 +1813,10 @@ where
             let sign = match due {
                 Some(due) => match timeout_at(due, sign).await {
                     Ok(sign) => sign,
+                    // The grace period is out. `NetworkManager` steps to
+                    // `Gone` at the read below, after the question that read
+                    // asks, if it asks (#1739).
                     Err(_) if nm.due().is_some_and(|until| until <= Instant::now()) => {
-                        let was = nm;
-                        nm = NmName::Gone;
-                        say_nm_step(was, nm, grace);
                         break Woken::NmGone;
                     }
                     Err(_) if timer.is_none_or(|at| at <= Instant::now()) => break Woken::Timer,
@@ -1878,6 +1882,18 @@ where
             let asks = woken == Woken::Hole || unanswered || !owner_rule.is_installed();
             if asks && from == LinkBackend::NetworkManager {
                 ask_about_nm(&nm_has_owner, &mut nm, &mut unanswered, grace).await;
+            }
+            // At the end of a grace period, `NetworkManager` is gone unless
+            // that question found it back, and is said gone only then: a
+            // `NetworkManager` back inside the grace period whose return
+            // reached nobody is said back within it, where until #1739 it
+            // was said gone first and back a line later. With the rule in
+            // and the last question answered nothing asks here, so the step
+            // and its line come where they always did, before the read.
+            if woken == Woken::NmGone && matches!(nm, NmName::Lost { .. }) {
+                let was = nm;
+                nm = NmName::Gone;
+                say_nm_step(was, nm, grace);
             }
             match read_beside_nm(&read, &owner_rule, &mut items, &mut nm, grace).await {
                 Ok(reading) => break reading,
@@ -2022,8 +2038,9 @@ enum Woken {
     /// The re-check timer of an undecided, failed or idle reading, or, while
     /// the rule is not in, the one of a reading that has none (#1710).
     Timer,
-    /// `NetworkManager` has stayed without its name for the grace period
-    /// ([`NmName::Gone`]).
+    /// `NetworkManager` has stayed without its name for the grace period:
+    /// [`NmName::Gone`] from the read this wakes, once the question that
+    /// read asks, if it asks, has found no owner (#1739).
     NmGone,
 }
 
@@ -2547,11 +2564,16 @@ enum Handover {
 ///   the poll's verdict, which only a networkd that is back sends, as
 ///   `Running` does (the #1738 review, LOW-1; before it this step followed
 ///   nothing until the rule was back, where a lost rule that still read as
-///   in left the watch in `Running`, moved by that verdict). The loss of the
-///   rule asks nothing itself, and moves no step: only the waits of
-///   `Running` and `NmAbsent` change, to their timers
-///   ([`OwnerSign::RuleOut`]). ([`OwnerRule`] says what a watch can and
-///   cannot see without the rule.)
+///   in left the watch in `Running`, moved by that verdict). So does each
+///   step a question on the timer leads to: the grace period, the wait
+///   after a failed read of `NetworkManager`, and the one after a question
+///   the bus left unanswered (#1739; until then a networkd back managing
+///   nothing beside a running `NetworkManager` waited there for the step's
+///   timer, up to 10 s). The loss of the rule asks nothing itself, and
+///   moves no step: only the waits of `Running` and `NmAbsent` change, to
+///   their timers ([`OwnerSign::RuleOut`]), and the three steps pick their
+///   wait when they start ([`sign_or_verdict`]). ([`OwnerRule`] says what a
+///   watch can and cannot see without the rule.)
 ///
 /// Only one call is in flight at a time: each read races the next sign, and
 /// a sign that ends it drops the read before anything else is sent (#1657).
@@ -2612,6 +2634,7 @@ where
     // nothing new is not a step worth an `info!` line.
     let mut verdict_check = false;
     say_fallback_step(first, state, None, grace, starting, verdict_check);
+    mark_verdict_seen_on_stop(&mut verdict, first, state);
     // A running `NetworkManager` that keeps failing to answer is read again
     // every 10 s, and said once, not every time (#1713 review), on a latch
     // per read (#1718 review).
@@ -2659,14 +2682,22 @@ where
             }
             Fallback::Running => wait_running(&mut items, &owner_rule, &mut verdict, state).await,
             Fallback::NmAbsent => Moved::Sign(next_sign(&mut items, &owner_rule, state).await),
+            // These three wait on a timer of their own, and while the rule
+            // is not in, they take `listen`'s verdict too (#1739,
+            // `sign_or_verdict`): a networkd that is back answers the poll
+            // before anything else says so. (`Stopped` is entered with the
+            // verdict marked seen, so only one sent after the question or
+            // read that found networkd gone moves it, #1740 review.)
             Fallback::Unsure => {
-                timeout(NETWORKD_RECHECK, next_sign(&mut items, &owner_rule, state))
+                let wait = sign_or_verdict(&mut items, &owner_rule, &mut verdict, state);
+                timeout(NETWORKD_RECHECK, wait)
                     .await
-                    .map_or(Moved::To(Fallback::Ask), Moved::Sign)
+                    .unwrap_or(Moved::To(Fallback::Ask))
             }
             Fallback::Stopped { until } | Fallback::NmFailed { until } => {
-                match timeout_at(until, next_sign(&mut items, &owner_rule, state)).await {
-                    Ok(sign) => Moved::Sign(sign),
+                let wait = sign_or_verdict(&mut items, &owner_rule, &mut verdict, state);
+                match timeout_at(until, wait).await {
+                    Ok(moved) => moved,
                     // No rule, so a networkd back meanwhile reached nobody:
                     // ask before `NetworkManager` is read in its place, so
                     // that a restart a question on the timer caught in its
@@ -2724,6 +2755,7 @@ where
             nm_failing = NmFailing::new();
         }
         say_fallback_step(state, next, sign, grace, starting, verdict_check);
+        mark_verdict_seen_on_stop(&mut verdict, state, next);
         state = next;
     }
 }
@@ -2769,19 +2801,28 @@ where
 }
 
 /// [`fallback_reading`]'s wait at `state`: while networkd runs
-/// ([`Fallback::Running`]), and while neither daemon runs on a bus without
-/// the watch's rule ([`Fallback::NmAbsent`], the #1738 review, LOW-1): for
-/// the next sign, or for `listen`'s poll to find networkd managing no link
-/// ([`Moved::Verdict`], #1726), whichever comes first. A sign ready beside
-/// the verdict is taken first: networkd losing its name, or a hole, says
-/// more than the poll, and the verdict stays unseen for the next wait.
+/// ([`Fallback::Running`]), and, on a bus without the watch's rule, while
+/// neither daemon runs ([`Fallback::NmAbsent`], the #1738 review, LOW-1)
+/// and at the three steps a question on the timer leads to
+/// ([`sign_or_verdict`], #1739): for the next sign, or for `listen`'s poll
+/// to find networkd managing no link ([`Moved::Verdict`], #1726), whichever
+/// comes first. A sign ready beside the verdict is taken first: networkd
+/// losing its name, or a hole, says more than the poll, and the verdict
+/// stays unseen for the next wait.
 ///
-/// From `NmAbsent` a verdict is a networkd that is back: the poll sends
-/// one only on a reading networkd answered. Without the rule, nothing else
-/// says so but the step's timer, so the verdict moves the watch there as it
-/// moves `Running`, and no later than it moved a `Running` that never saw
-/// networkd go (the review's R1: until #1710 a lost rule still read as in,
-/// so the watch stayed in `Running`, and this verdict handed the list over).
+/// From `NmAbsent`, [`Fallback::Stopped`] or [`Fallback::NmFailed`] a
+/// verdict is a networkd that answered the poll, and from
+/// [`Fallback::Unsure`] one that runs: the poll sends one only on a reading
+/// networkd answered. It need not still be so: a verdict that changed
+/// before a check's read found networkd gone is marked seen on the step
+/// into `Stopped`, but one sent during the step's own wait can be a
+/// networkd that has gone again, and the question and the check it leads to
+/// are what decide (#1740 review).
+/// Without the rule, nothing else says so but the step's timer, so the
+/// verdict moves the watch there as it moves `Running`, and no later than
+/// it moved a `Running` that never saw networkd go (the review's R1, and
+/// #1739's R5 to R7: until #1710 a lost rule still read as in, so the watch
+/// stayed in `Running`, and this verdict handed the list over).
 ///
 /// Nothing here is a call, so nothing is in flight while it waits (#1657):
 /// the subscription is a stream and the verdict a channel `listen` fills.
@@ -2799,6 +2840,47 @@ where
         biased;
         sign = next_sign(items, rule, state) => Moved::Sign(sign),
         () = stops_managing(verdict) => Moved::Verdict,
+    }
+}
+
+/// [`fallback_reading`]'s wait at a step with a timer of its own: [`Fallback::Stopped`] and
+/// [`Fallback::NmFailed`], once a question or a read finds networkd gone, and
+/// [`Fallback::Unsure`], once the bus leaves one unanswered (#1739). The
+/// caller runs the timer. A verdict is only news if it was sent after what
+/// led to the step: `Stopped` is entered with the verdict marked seen
+/// (#1740 review).
+///
+/// - **With the rule in** it waits for the next sign alone, as these steps
+///   always have: networkd coming back is its owner change, so the verdict
+///   waits for the step to end, unseen ([`stops_managing`]).
+/// - **Without it** it is [`wait_running`]: a networkd back in a restart
+///   gap that the question caught reaches nobody, but it answers the poll,
+///   so a verdict that it manages no link moves the watch as it moves
+///   [`Fallback::NmAbsent`]. Until #1739 these steps took no verdict
+///   without the rule, so a networkd back managing nothing beside a running
+///   `NetworkManager` waited for the step's timer: the end of the grace
+///   period, or the 10 s after a failed read or an unanswered question,
+///   up to 10 s later than before #1738, where a lost rule still read as
+///   in, the watch never left `Running`, and that verdict handed the list
+///   over at once.
+///
+/// Which of the two is decided when the wait starts. A rule that goes
+/// while the step waits changes nothing until the step's timer ends it,
+/// which is when the step ended before #1738 too.
+async fn sign_or_verdict<H, S>(
+    items: &mut S,
+    rule: &OwnerRule<H>,
+    verdict: &mut tokio::sync::watch::Receiver<Manages>,
+    state: Fallback,
+) -> Moved
+where
+    H: RuleWatch,
+    S: Stream<Item = SignalItem> + Unpin,
+{
+    if rule.is_installed() {
+        Moved::Sign(next_sign(items, rule, state).await)
+    } else {
+        wait_running(items, rule, verdict, state).await
     }
 }
 
@@ -2969,7 +3051,8 @@ enum Fallback {
     /// re-review: a read answers whether networkd has an owner too.)
     Ask,
     /// The bus did not answer that: ask again after [`NETWORKD_RECHECK`], or
-    /// on the next sign.
+    /// on the next sign, or, while the watch's rule is not in, on `listen`'s
+    /// verdict ([`sign_or_verdict`], #1739).
     Unsure,
     /// networkd has its name: wait for it to lose it, for `NetworkManager`
     /// to take its own, or for `listen`'s poll to find it managing no link
@@ -2993,7 +3076,9 @@ enum Fallback {
     /// which takes the list if it answers.
     ReadNmForIdle,
     /// networkd has no owner: wait for it to come back until `until`, the end
-    /// of the grace period, and read `NetworkManager` then.
+    /// of the grace period, and read `NetworkManager` then. While the
+    /// watch's rule is not in, `listen`'s verdict is networkd back too
+    /// ([`sign_or_verdict`], #1739).
     Stopped { until: tokio::time::Instant },
     /// networkd has stayed away for the grace period: read `NetworkManager`.
     ReadNm,
@@ -3004,7 +3089,8 @@ enum Fallback {
     /// #1738 review, LOW-1).
     NmAbsent,
     /// `NetworkManager` is running and failed to answer: read it again at
-    /// `until`, or on the next sign.
+    /// `until`, or on the next sign, or, while the watch's rule is not in,
+    /// on `listen`'s verdict ([`sign_or_verdict`], #1739).
     NmFailed { until: tokio::time::Instant },
 }
 
@@ -3034,13 +3120,14 @@ impl Fallback {
 
     /// Where the bus's answer to whether `NetworkManager`'s name has an
     /// owner, asked on a verdict that networkd no longer manages a link
-    /// ([`Moved::Verdict`], #1726), leaves [`Self::Running`], or
-    /// [`Self::NmAbsent`] on a bus without the watch's rule, where the
-    /// verdict is a networkd back that no owner change announced (the #1738
-    /// review, LOW-1): no owner leaves networkd the source, unread, since
-    /// there is nothing to hand the list to; an owner checks networkd, as a
-    /// `NetworkManager` that starts does. So does an answer the bus could not
-    /// give: wrongly so, that costs a read of each, and the one of
+    /// ([`Moved::Verdict`], #1726), leaves [`Self::Running`], or, on a bus
+    /// without the watch's rule, [`Self::NmAbsent`], [`Self::Stopped`],
+    /// [`Self::NmFailed`] or [`Self::Unsure`], where the verdict is a
+    /// networkd back, or running, that no owner change announced (the #1738
+    /// review, LOW-1; #1739): no owner leaves networkd the source, unread,
+    /// since there is nothing to hand the list to; an owner checks networkd,
+    /// as a `NetworkManager` that starts does. So does an answer the bus
+    /// could not give: wrongly so, that costs a read of each, and the one of
     /// `NetworkManager` finds it not running; taken the other way, it would
     /// leave #1724 in place.
     fn after_the_verdict(answer: &Result<bool, hytte_bus::BusError>) -> Self {
@@ -3257,6 +3344,41 @@ impl Fallback {
     }
 }
 
+/// Mark the poll's verdict seen on a step into [`Fallback::Stopped`] (#1740
+/// review, LOW-1): that step was ended by a question or a read that has just
+/// found networkd gone, so a verdict the poll sent before it says nothing
+/// about it, and only one sent after it moves the step.
+fn mark_verdict_seen_on_stop(
+    verdict: &mut tokio::sync::watch::Receiver<Manages>,
+    from: Fallback,
+    to: Fallback,
+) {
+    if matches!(to, Fallback::Stopped { .. }) && !matches!(from, Fallback::Stopped { .. }) {
+        verdict.mark_unchanged();
+    }
+}
+
+/// Say networkd's return by the poll's verdict, with no sign, from a step
+/// that waits for it without the rule (#1740 review, NIT-1), at `info!` as
+/// the rule-in path says the same move. Whether it was one.
+fn say_back_by_verdict(from: Fallback, to: Fallback, sign: Option<OwnerSign>) -> bool {
+    let one = matches!(
+        (from, to, sign),
+        (
+            Fallback::Stopped { .. } | Fallback::NmFailed { .. } | Fallback::NmAbsent,
+            Fallback::Running,
+            None
+        )
+    );
+    if one {
+        tracing::info!(
+            "networkd: systemd-networkd answers again and NetworkManager is not running; \
+             keeping systemd-networkd as the link source"
+        );
+    }
+    one
+}
+
 /// Say one step of [`fallback_reading`] that is worth saying: from `from` to
 /// `to`, moved by `sign` if a sign moved it, `starting` while neither a sign
 /// nor a verdict has moved the watch yet ([`say_start_up_step`]), and
@@ -3270,6 +3392,9 @@ fn say_fallback_step(
     verdict_check: bool,
 ) {
     if starting && say_start_up_step(from, to) {
+        return;
+    }
+    if say_back_by_verdict(from, to, sign) {
         return;
     }
     match (from, to, sign) {
@@ -10550,6 +10675,465 @@ mod tests {
                 "read nm @40s",
             ]
         );
+    }
+
+    // --- the #1738 re-check (#1739) ---
+
+    /// **The #1738 re-check's R5 to R7 (#1739, item 1).** The stop watch's
+    /// rule is lost at 30 s for good, and networkd comes back managing no
+    /// link beside a running `NetworkManager`, which `listen`'s poll says.
+    /// Each case is at a step that only a question on the timer leads to
+    /// while the rule is out, and the verdict moves it as it moves `Running`:
+    /// the watch asks about `NetworkManager`, checks networkd, and hands the
+    /// list over at the verdict.
+    ///
+    /// - The grace period (`Stopped`): the question at 40 s catches networkd
+    ///   in a restart gap, and the verdict comes at 41 s.
+    /// - `Unsure`: the question at 40 s goes unanswered, and the verdict
+    ///   comes at 41 s.
+    /// - The wait after a failed read (`NmFailed`): networkd is gone at 40 s
+    ///   and still away at the end of its grace period (50 s),
+    ///   `NetworkManager` fails the read there, and the verdict comes at
+    ///   52 s.
+    ///
+    /// `main` before #1738 (`794c38bb`), where the lost rule still read as
+    /// in and the watch never left `Running`, hands over at the same
+    /// verdicts, with the same four entries after them. #1738 took no verdict
+    /// at these steps without the rule, and handed over at their timers: at
+    /// 50 s, 50 s and 60 s.
+    ///
+    /// **Falsification:** take no verdict at one of the three steps without
+    /// the rule (`sign_or_verdict` waiting for a sign alone there) and that
+    /// case hands over at its timer instead.
+    #[tokio::test(start_paused = true)]
+    async fn without_its_rule_the_polls_verdict_moves_each_step_a_question_leads_to() {
+        for (case, owner, verdict_at, nm, before_it) in [
+            (
+                "the grace period",
+                vec![Ok(false), Ok(true)],
+                41,
+                vec![nm_links()],
+                vec!["has owner @40s"],
+            ),
+            (
+                "an unanswered question",
+                vec![Err(timed_out()), Ok(true)],
+                41,
+                vec![nm_links()],
+                vec!["has owner @40s"],
+            ),
+            (
+                "the wait after a failed read",
+                vec![Ok(false), Ok(false), Ok(true)],
+                52,
+                vec![(Duration::ZERO, Err(timed_out())), nm_links()],
+                vec!["has owner @40s", "has owner @50s", "read nm @50s"],
+            ),
+        ] {
+            let script = StopScript {
+                rule: RuleIn::Script(&[(0, true), (30, false)]),
+                items: Vec::new(),
+                start: Ok(managing()),
+                owner,
+                verdicts: vec![(verdict_at, Manages::No)],
+                nm_owner: vec![Ok(true)],
+                networkd: Some(vec![Ok(idle())]),
+                nm,
+            };
+            let (ended, log) = drive_fallback_beside(script, NETWORKD_IDLE_RECHECK * 10).await;
+            assert_eq!(
+                ended,
+                Some((
+                    Handover::ManagesNothing,
+                    vec!["nm0".to_owned()],
+                    Duration::from_secs(verdict_at)
+                )),
+                "{case}: {log:?}"
+            );
+            let mut want: Vec<String> = [
+                "subscribe",
+                "rule installed @0s",
+                "first read of networkd @0s",
+                "rule out @30s",
+            ]
+            .into_iter()
+            .chain(before_it)
+            .map(String::from)
+            .collect();
+            want.extend([
+                format!("verdict No @{verdict_at}s"),
+                format!("nm has owner @{verdict_at}s"),
+                format!("read networkd @{verdict_at}s"),
+                format!("read nm @{verdict_at}s"),
+            ]);
+            assert_eq!(log, want, "{case}");
+        }
+    }
+
+    /// **A verdict sent before the step began is stale (#1740 review,
+    /// LOW-1).** The rule is lost at 30 s for good. The question at 40 s
+    /// finds networkd gone, at 50 s it is back but undecided (so the watch
+    /// re-checks it), and the poll says `No` at 53 s, during a re-check that
+    /// does not watch the verdict. The re-read at 60 s finds networkd gone
+    /// again, `NetworkManager` has no owner at that moment and has started
+    /// by 70 s. That verdict was sent before the read that found networkd
+    /// gone, so it says nothing about it: the grace period that begins at
+    /// 60 s ignores it and is read at its end, 70 s, as before #1739. Taken
+    /// at once, it asked about `NetworkManager`, went on to `Running` and
+    /// handed the list over at 80 s.
+    ///
+    /// **Falsification:** do not mark the verdict seen on a step into
+    /// `Stopped` and the list is handed over at 80 s, after two more
+    /// questions.
+    #[tokio::test(start_paused = true)]
+    async fn a_verdict_sent_before_the_grace_period_began_does_not_end_it() {
+        let script = StopScript {
+            rule: RuleIn::Script(&[(0, true), (30, false)]),
+            items: Vec::new(),
+            start: Ok(managing()),
+            owner: vec![Ok(false), Ok(true), Ok(false), Ok(false), Ok(false)],
+            verdicts: vec![(53, Manages::No)],
+            nm_owner: vec![Ok(false)],
+            networkd: Some(vec![Ok(undecided()), not_running()]),
+            nm: vec![nm_links()],
+        };
+        let (ended, log) = drive_fallback_beside(script, Duration::from_secs(120)).await;
+        assert_eq!(
+            ended,
+            Some((
+                Handover::Stopped,
+                vec!["nm0".to_owned()],
+                Duration::from_secs(70)
+            )),
+            "{log:?}"
+        );
+        assert_eq!(
+            log,
+            [
+                "subscribe",
+                "rule installed @0s",
+                "first read of networkd @0s",
+                "rule out @30s",
+                "has owner @40s",
+                "has owner @50s",
+                "read networkd @50s",
+                "verdict No @53s",
+                "read networkd @60s",
+                "has owner @70s",
+                "read nm @70s",
+            ]
+        );
+    }
+
+    /// With the rule in, the grace period and the wait after a failed read
+    /// of `NetworkManager` take no verdict, as before #1739 (its healthy-bus
+    /// half): a networkd that comes back there is its owner change, so a
+    /// verdict sent during the grace period (35 s), or during the wait
+    /// after a read that failed at 40 s (45 s), stays unseen, and the step
+    /// ends on its timer, reading `NetworkManager` at 40 s or at 50 s, which
+    /// takes the list. Nothing is asked. The records are those of `main`
+    /// before #1739 (`ec05911b`), entry for entry. (`Unsure` is reached only
+    /// from a question on the timer, which only a watch without its rule
+    /// asks.)
+    ///
+    /// **Falsification:** take the verdict at those steps whatever the rule
+    /// (`sign_or_verdict` without its `is_installed` test) and the verdict
+    /// asks about `NetworkManager` at 35 s or 45 s, which has no owner, so
+    /// networkd is the source again and neither case ends.
+    #[tokio::test(start_paused = true)]
+    async fn with_its_rule_a_verdict_inside_a_step_on_a_timer_waits_for_its_end() {
+        for (case, verdict_at, nm, ends_at, after_the_loss) in [
+            (
+                "the grace period",
+                35,
+                vec![nm_links()],
+                40,
+                vec!["verdict No @35s", "read nm @40s"],
+            ),
+            (
+                "the wait after a failed read",
+                45,
+                vec![(Duration::ZERO, Err(timed_out())), nm_links()],
+                50,
+                vec!["read nm @40s", "verdict No @45s", "read nm @50s"],
+            ),
+        ] {
+            let script = StopScript {
+                rule: RuleIn::Now,
+                items: vec![sign(30, LOST)],
+                start: Ok(managing()),
+                owner: Vec::new(),
+                verdicts: vec![(verdict_at, Manages::No)],
+                nm_owner: Vec::new(),
+                networkd: Some(Vec::new()),
+                nm,
+            };
+            let (ended, log) = drive_fallback_beside(script, NETWORKD_IDLE_RECHECK * 10).await;
+            assert_eq!(
+                ended,
+                Some((
+                    Handover::Stopped,
+                    vec!["nm0".to_owned()],
+                    Duration::from_secs(ends_at)
+                )),
+                "{case}: {log:?}"
+            );
+            let mut want = vec![
+                "subscribe",
+                "rule installed",
+                "first read of networkd @0s",
+                "org.freedesktop.network1 lost",
+            ];
+            want.extend(after_the_loss);
+            assert_eq!(log, want, "{case}");
+        }
+    }
+
+    /// Without its rule, a verdict beside a `NetworkManager` that has no
+    /// owner makes networkd the source again, unread
+    /// (`Fallback::after_the_verdict`): the poll sends one only on a reading
+    /// networkd answered, so networkd is back, and there is nothing to hand
+    /// the list to. From then on the watch is `Running` on its timer, whose
+    /// question finds networkd's owner and, beside a networkd the poll found
+    /// managing nothing, goes on to `NetworkManager`'s (10 s on). In both
+    /// cases the rule is lost at 30 s for good, and the question at 40 s
+    /// finds networkd gone:
+    ///
+    /// - with neither daemon running (`NmAbsent`, from 50 s), the verdict at
+    ///   55 s (the #1738 re-check's Y05, #1739);
+    /// - inside the grace period (`Stopped`), the verdict at 45 s (#1739).
+    ///
+    /// **Falsification:** leave the watch at `NmAbsent` on such a verdict
+    /// and the first case's question at 65 s finds networkd back and reads
+    /// it; take no verdict in the grace period without the rule and the
+    /// second's question at 50 s does.
+    #[tokio::test(start_paused = true)]
+    async fn without_its_rule_a_verdict_beside_no_networkmanager_makes_networkd_the_source() {
+        let not_at_nm_absent = [
+            "subscribe",
+            "rule installed @0s",
+            "first read of networkd @0s",
+            "rule out @30s",
+            "has owner @40s",
+        ];
+        for (case, owner, verdict_at, budget, log_want) in [
+            (
+                "neither daemon",
+                vec![Ok(false), Ok(false), Ok(true)],
+                55,
+                70,
+                [
+                    to_nm_absent_without_the_rule(),
+                    vec![
+                        "verdict No @55s",
+                        "nm has owner @55s",
+                        "has owner @65s",
+                        "nm has owner @65s",
+                    ],
+                ]
+                .concat(),
+            ),
+            (
+                "the grace period",
+                vec![Ok(false), Ok(true)],
+                45,
+                58,
+                [
+                    not_at_nm_absent.to_vec(),
+                    vec![
+                        "verdict No @45s",
+                        "nm has owner @45s",
+                        "has owner @55s",
+                        "nm has owner @55s",
+                    ],
+                ]
+                .concat(),
+            ),
+        ] {
+            let script = StopScript {
+                rule: RuleIn::Script(&[(0, true), (30, false)]),
+                items: Vec::new(),
+                start: Ok(managing()),
+                owner,
+                verdicts: vec![(verdict_at, Manages::No)],
+                nm_owner: Vec::new(),
+                networkd: Some(vec![Ok(idle())]),
+                nm: vec![nm_not_running(), nm_not_running()],
+            };
+            let (ended, log) = drive_fallback_beside(script, Duration::from_secs(budget)).await;
+            assert_eq!(ended, None, "{case}: {log:?}");
+            assert_eq!(log, log_want, "{case}");
+        }
+    }
+
+    /// Without its rule, a question about `NetworkManager` that the bus
+    /// leaves unanswered says nothing, and is not taken as an owner
+    /// (`ask_whether_back`; the #1738 re-check's Y07, #1739): with neither
+    /// daemon running, the tick at 60 s finds networkd away and gets no
+    /// answer about `NetworkManager`, so `NetworkManager` is not read then.
+    /// The tick at 70 s asks both again, finds `NetworkManager` running, and
+    /// reads it, and it takes the list.
+    ///
+    /// **Falsification:** take an unanswered question about
+    /// `NetworkManager` as an owner and the watch reads it at 60 s, and
+    /// ends there.
+    #[tokio::test(start_paused = true)]
+    async fn without_its_rule_an_unanswered_question_about_networkmanager_is_no_owner() {
+        let script = StopScript {
+            rule: RuleIn::Script(&[(0, true), (30, false)]),
+            items: Vec::new(),
+            start: Ok(managing()),
+            owner: vec![Ok(false), Ok(false), Ok(false), Ok(false)],
+            verdicts: Vec::new(),
+            nm_owner: vec![Err(timed_out()), Ok(true)],
+            networkd: Some(Vec::new()),
+            nm: vec![nm_not_running(), nm_links()],
+        };
+        let (ended, log) = drive_fallback_beside(script, NETWORKD_IDLE_RECHECK * 10).await;
+        assert_eq!(
+            ended,
+            Some((
+                Handover::Stopped,
+                vec!["nm0".to_owned()],
+                Duration::from_secs(70)
+            )),
+            "{log:?}"
+        );
+        let mut want = to_nm_absent_without_the_rule();
+        want.extend([
+            "has owner @60s",
+            "nm has owner @60s",
+            "has owner @70s",
+            "nm has owner @70s",
+            "read nm @70s",
+        ]);
+        assert_eq!(log, want);
+    }
+
+    /// What one of the takeover watch's lines about `NetworkManager`'s name
+    /// says ([`say_nm_step`]), as a short tag; any other line as it is.
+    fn nm_step_said(message: String) -> String {
+        [
+            ("has no bus name", "lost"),
+            (
+                "is back within the grace period",
+                "back within the grace period",
+            ),
+            ("has stayed without its bus name", "gone"),
+            ("NetworkManager is back;", "back"),
+        ]
+        .into_iter()
+        .find(|(says, _)| message.contains(says))
+        .map_or(message, |(_, tag)| tag.to_owned())
+    }
+
+    /// The takeover watch says `NetworkManager` gone only once the question
+    /// at the end of its grace period, if one is asked there, has found no
+    /// owner (#1739, item 2; the #1738 re-check's NIT-A). From
+    /// `NetworkManager` beside an idle networkd, `NetworkManager` loses its
+    /// name and its grace period runs:
+    ///
+    /// - without the rule (lost at 30 s for good), the question at 40 s
+    ///   lands in a restart gap and the one at 50 s finds it back: it is said
+    ///   back within the grace period, and the list stays;
+    /// - with the rule, its loss seen at 30 s and its return unseen inside a
+    ///   hole at 35 s whose question the bus leaves unanswered: the question
+    ///   at 40 s finds it back, and the same is said;
+    /// - without the rule and still away at 50 s: it is said gone after that
+    ///   question, and networkd takes the list;
+    /// - with the rule, gone for good from 30 s: nothing asks, and it is said
+    ///   gone at 40 s, as before #1739.
+    ///
+    /// The calls are the same in every case as before #1739. Until then the
+    /// first two said it gone at the end of the grace period, and back a
+    /// line later.
+    ///
+    /// **Falsification:** step to `Gone`, and say it, as the grace period
+    /// runs out, before the read's question (#1738), and the first two cases
+    /// say it gone and then back.
+    #[tokio::test(start_paused = true)]
+    async fn networkmanager_is_said_gone_only_once_the_question_has_found_no_owner() {
+        let rule_out = RuleIn::Script(&[(0, true), (30, false)]);
+        let asked_without_the_rule = vec![
+            "subscribe",
+            "rule installed @0s",
+            "read",
+            "nm has owner",
+            "rule out @30s",
+            "nm has owner",
+            "nm has owner",
+            "read",
+        ];
+        let with_the_rule = ["subscribe", "rule installed", "read", "nm has owner"];
+        let nm_lost = "org.freedesktop.NetworkManager lost";
+        let taken = Some(names(&idle()));
+        for (case, rule, nm, items, budget, taken_want, log_want, said_want) in [
+            (
+                "back, without the rule",
+                rule_out,
+                vec![Ok(true), Ok(false), Ok(true)],
+                Vec::new(),
+                55,
+                None,
+                asked_without_the_rule.clone(),
+                ["lost", "back within the grace period"],
+            ),
+            (
+                "back, after an unanswered question",
+                RuleIn::Now,
+                vec![Ok(true), Err(timed_out()), Ok(true)],
+                vec![sign(30, NM_LOST), (35, SignalItem::Resubscribed)],
+                50,
+                None,
+                [
+                    with_the_rule.to_vec(),
+                    vec![nm_lost, "marker", "nm has owner", "read"],
+                    vec!["nm has owner", "read"],
+                ]
+                .concat(),
+                ["lost", "back within the grace period"],
+            ),
+            (
+                "gone, without the rule",
+                rule_out,
+                vec![Ok(true), Ok(false), Ok(false)],
+                Vec::new(),
+                55,
+                taken.clone(),
+                asked_without_the_rule.clone(),
+                ["lost", "gone"],
+            ),
+            (
+                "gone, with the rule",
+                RuleIn::Now,
+                vec![Ok(true)],
+                vec![sign(30, NM_LOST)],
+                50,
+                taken.clone(),
+                [with_the_rule.to_vec(), vec![nm_lost, "read"]].concat(),
+                ["lost", "gone"],
+            ),
+        ] {
+            let (captured, guard) = hytte_config::test_support::capture();
+            let (taken, log) = drive_takeover_ruled(
+                rule,
+                LinkBackend::NetworkManager,
+                nm,
+                at_seconds(items),
+                (0..10).map(|_| Ok(idle())).collect(),
+                Duration::from_secs(budget),
+            )
+            .await;
+            drop(guard);
+            assert_eq!(taken, taken_want, "{case}: {log:?}");
+            assert_eq!(log, log_want, "{case}");
+            let said: Vec<String> = [tracing::Level::INFO, tracing::Level::WARN]
+                .into_iter()
+                .flat_map(|level| captured.messages_at(level))
+                .map(nm_step_said)
+                .collect();
+            assert_eq!(said, said_want, "{case}");
+        }
     }
 }
 

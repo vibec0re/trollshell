@@ -3425,11 +3425,18 @@ mod registration_tests {
     /// the marker's registration and nothing from the timer; a second loss
     /// after it is re-checked as the first would have been.
     ///
+    /// The passes are read off the loop's `debug!` line as well as the
+    /// registrations off the stand-in. A repeat on the rule's return goes
+    /// out beside the marker's registration, and whichever the in-flight
+    /// wait polls first decides whether the repeat reaches the stand-in
+    /// before the marker cuts it short. Its `debug!` line is there either
+    /// way.
+    ///
     /// **Falsification:** let the rule's return repeat the registration
-    /// after a loss (ignore `rule_lost`), and the ordinary reconnect costs
-    /// two registrations; stop waiting for the rule to go after a first loss
-    /// (arm the loss arm only while `!rule_lost`), and the second loss is
-    /// never re-checked.
+    /// after a loss (ignore `rule_lost`), and a pass too many goes out (and,
+    /// when the repeat is polled first, a registration too many); stop
+    /// waiting for the rule to go after a first loss (arm the loss arm only
+    /// while `!rule_lost`), and the second loss is never re-checked.
     #[tokio::test(start_paused = true)]
     async fn a_rule_that_comes_back_is_watched_for_going_again() {
         let start = tokio::time::Instant::now();
@@ -3437,6 +3444,7 @@ mod registration_tests {
         let (installed_tx, installed_rx) = tokio::sync::watch::channel(true);
         let rule = Counted::new(installed_rx);
         let (tx, mut items) = futures_channel::mpsc::unbounded::<SignalItem>();
+        let (captured, guard) = hytte_config::test_support::capture();
         let first = RULE_RECHECK.first;
         let (lost, back, lost_again) = (
             Duration::from_secs(1),
@@ -3469,6 +3477,7 @@ mod registration_tests {
             () = looping => panic!("the loop never ends while its stream is open"),
             () = check => {}
         }
+        drop(guard);
         assert_eq!(
             *made.borrow(),
             [
@@ -3478,6 +3487,11 @@ mod registration_tests {
                 lost_again + first * 2,
                 lost_again + first * 3,
             ],
+            "the start-up registration, the marker's, and the second loss's re-checks"
+        );
+        assert_eq!(
+            passes(&captured),
+            ["Owed", "Owed", "Owed", "Repeat", "Repeat"],
             "the start-up registration, the marker's, and the second loss's re-checks"
         );
     }

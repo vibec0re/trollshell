@@ -77,9 +77,11 @@ pub(crate) trait RuleWatch: Handshake {
     /// [`SignalSubscription::unsubscribed`].
     ///
     /// Level-triggered: it resolves at once for as long as the rule is out,
-    /// so a loop that has seen it resolve does not arm it again until it has
-    /// seen [`Handshake::subscribed`] resolve, or it spins for the whole
-    /// outage (that method's "In a loop" section).
+    /// so a loop that has seen it resolve does not arm it again until the
+    /// rule is back ([`Handshake::subscribed`] resolved, or
+    /// [`Self::is_subscribed`] reads `true`), or it spins for the whole
+    /// outage (the "In a loop" section of
+    /// [`SignalSubscription::unsubscribed`]).
     fn unsubscribed(&self) -> impl Future<Output = ()>;
 
     /// Whether the match rule is installed now, read without waiting. See

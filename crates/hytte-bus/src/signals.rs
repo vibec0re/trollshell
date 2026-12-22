@@ -1057,7 +1057,10 @@ mod tests {
             matches!(first, Err(TryRecvError::Empty)),
             "the first subscription queued a marker: {first:?}"
         );
-        assert!(*live.borrow(), "the first install did not count as subscribed");
+        assert!(
+            *live.borrow(),
+            "the first install did not count as subscribed"
+        );
         rule.publish_torn_down();
 
         let (marker, parked) = std::thread::scope(|scope| {

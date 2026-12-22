@@ -1671,8 +1671,10 @@ const NM_ALREADY_REGISTERED_MESSAGE: &str =
 /// needed), a stale registration from this process's previous unique name
 /// that NM has not dropped yet (the window right after a bus reconnect), or a
 /// different process entirely (a second shell for the same user). A check
-/// ([`check_nm_agent_registered_via`]) reads it as held instead, which is why
-/// the `wifi` registrar classifies it too.
+/// ([`check_nm_agent_registered_via`]) never escalates it: the `wifi`
+/// registrar classifies it too, as held, and reads it as this shell's only
+/// once this connection has registered, and as another holder's to keep
+/// checking for before that.
 pub(crate) fn is_already_registered(err: &hytte_bus::BusError) -> bool {
     matches!(
         err,
@@ -1741,6 +1743,8 @@ async fn register_nm_agent_via(
 /// - **The holder is another process** (a second shell for this user). Same
 ///   as above, except it never clears: the registrar keeps retrying at its
 ///   capped backoff, quietly, and takes over the moment the other one exits.
+///   A check that finds it so before this connection has registered does
+///   the same without the `Unregister` (#1746 review, LOW-1).
 ///
 /// `manager` is the seam [`register_nm_agent_via`] describes, and is called
 /// once per D-Bus call made, because a [`hytte_bus::CallBuilder`] is consumed

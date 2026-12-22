@@ -318,6 +318,12 @@ impl NmAgentLive {
     fn ask(&self, how: nm_registrar::Ask) {
         self.wake.ask(how);
     }
+
+    /// Tell the registrar that NM may hold none of its registration now,
+    /// waking nothing: see `nm_registrar::Wake::lost`.
+    fn lost(&self) {
+        self.wake.lost();
+    }
 }
 
 impl Drop for LiveBackend {
@@ -904,6 +910,25 @@ async fn renew_nm_registration(ctx: &BackendCtx, how: nm_registrar::Ask) {
     }
 }
 
+/// Tell the committed backend's NM secret-agent registrar, if it has one,
+/// that NM may hold none of its registration now
+/// (`nm_registrar::Wake::lost`): [`follow_daemon_changes`] does when it sees
+/// its rule go. Wakes nothing. A no-op on the iwd and no-daemon backends, and
+/// reaches the wake as [`renew_nm_registration`] does, so a loss told during
+/// a switch reaches whichever backend the switch commits (a new NM backend's
+/// registrar knows nothing yet anyway).
+async fn nm_registration_lost(ctx: &BackendCtx) {
+    if let Some(agent) = ctx
+        .live
+        .lock()
+        .await
+        .as_ref()
+        .and_then(|live| live.nm_agent.as_ref())
+    {
+        agent.lost();
+    }
+}
+
 /// What one item on the `NameOwnerChanged` stream means for the Wi-Fi service.
 ///
 /// Two separate questions ride the one subscription, and this is where they are
@@ -1028,12 +1053,13 @@ async fn watch_for_daemon_changes(ctx: &BackendCtx) {
 }
 
 /// [`follow_daemon_changes`] waking the registrar of `ctx`'s committed
-/// backend ([`renew_nm_registration`]) the way the loop asks, with `reprobe`
-/// as the settle and the re-probe ([`recheck`] in production). The
-/// production loop's wiring, split out so a system test can run it over a
-/// committed NM backend of its own with the re-probe left out, which needs
-/// the host's bus: every hop from the loop's choice of [`nm_registrar::Ask`]
-/// to the registrar's attempt is then the production one.
+/// backend ([`renew_nm_registration`]) the way the loop asks, and telling it
+/// of a loss ([`nm_registration_lost`]), with `reprobe` as the settle and the
+/// re-probe ([`recheck`] in production). The production loop's wiring, split
+/// out so a system test can run it over a committed NM backend of its own
+/// with the re-probe left out, which needs the host's bus: every hop from the
+/// loop's choice of [`nm_registrar::Ask`] to the registrar's attempt is then
+/// the production one.
 async fn follow_committed<W, S, Q, QF, P, PF>(
     ctx: &BackendCtx,
     rule: &W,
@@ -1048,9 +1074,14 @@ async fn follow_committed<W, S, Q, QF, P, PF>(
     P: Fn(DaemonChange) -> PF,
     PF: Future<Output = bool>,
 {
-    follow_daemon_changes(rule, items, nm_owner, reprobe, |how| {
-        renew_nm_registration(ctx, how)
-    })
+    follow_daemon_changes(
+        rule,
+        items,
+        nm_owner,
+        reprobe,
+        |how| renew_nm_registration(ctx, how),
+        || nm_registration_lost(ctx),
+    )
     .await;
 }
 
@@ -1201,12 +1232,14 @@ impl RuleOut {
 
 /// [`watch_for_daemon_changes`]' loop over `rule` (the subscription) and
 /// `items` (its receiver), with the bus question, the re-probe and the
-/// registrar's wake injected so a test can drive it under paused time.
+/// registrar's two hooks injected so a test can drive it under paused time.
 /// `reprobe` is the settle and the re-probe one [`DaemonChange`] costs,
 /// answering whether it committed a new backend; `ask` wakes the registrar,
 /// which a change that [renews](DaemonChange::renews_nm_registration) does
-/// unless the re-probe switched backend, and which every re-check does.
-/// Returns when `items` ends.
+/// unless the re-probe switched backend, and which every re-check does;
+/// `lost` tells the registrar its registration may be gone
+/// ([`nm_registrar::Wake::lost`]), which the rule's going does. Returns when
+/// `items` ends.
 ///
 /// # While the rule is out (#1710)
 ///
@@ -1223,12 +1256,23 @@ impl RuleOut {
 /// So the loop waits for the rule to go beside its items
 /// ([`RuleWatch::unsubscribed`](crate::handshake::RuleWatch::unsubscribed)),
 /// and while it is out re-checks on a timer
-/// ([`RULE_RECHECK`]: every 10 s three times, then every minute):
+/// ([`RULE_RECHECK`]: every 10 s three times, then every minute).
+///
+/// The rule's going is handled at the first pass that finds it out, whether
+/// that wait saw it go or it went while the loop was handling a change (the
+/// re-probe's settle alone is a second): the hole is owed, and the registrar
+/// is told its registration may be gone (`lost`), since the reconnect that
+/// costs the rule brings a unique name NM holds nothing for. Until it
+/// registers again, the registrar reads NM's "already registered" as another
+/// holder's (#1746 review, LOW-1; see `nm_registrar`).
+///
+/// While it is out:
 ///
 /// - **Every re-check asks the registrar for a check**
 ///   ([`nm_registrar::Ask::Check`], #1743): one registration attempt, with
-///   "already registered" read as held, so it never withdraws a registration
-///   NM holds. That is the question that matters for the agent, and it
+///   "already registered" never escalated, so it never withdraws a
+///   registration NM holds. That is the question that matters for the agent,
+///   and it
 ///   covers what the owner question below cannot see: a second reconnect of
 ///   the shell's own connection while the rule is still out (nothing in this
 ///   API reports this process's unique name changing), and an NM that
@@ -1259,9 +1303,12 @@ impl RuleOut {
 ///   moment, and a renewal's retry ramp is what waits that out.
 /// - **A re-check since the rule went**, an outage longer than 10 s: a check.
 ///   A re-check has already registered from the new name by then, so NM
-///   holds it, and a renewal would withdraw it (#1742 review, LOW-2). The
-///   marker cannot be skipped instead, since a second reconnect during the
-///   outage would have left nothing to register the agent but it.
+///   holds it, and a renewal would withdraw it (#1742 review, LOW-2). If NM
+///   holds another process's registration under our identifier instead, the
+///   registrar is still checking on its ramp, and goes on until it can
+///   register (#1746 review, LOW-1). The marker cannot be skipped instead,
+///   since a second reconnect during the outage would have left nothing to
+///   register the agent but it.
 ///
 /// The rule landing for the first time comes with no marker. After re-checks
 /// have run (the bus refused it at first) the landing stands for one: the
@@ -1279,12 +1326,13 @@ impl RuleOut {
 /// [`SignalSubscription::unsubscribed`](hytte_bus::SignalSubscription::unsubscribed)).
 /// With the rule in, no timer is armed, no question is asked and no check is
 /// sent.
-async fn follow_daemon_changes<W, S, Q, QF, P, PF, A, AF>(
+async fn follow_daemon_changes<W, S, Q, QF, P, PF, A, AF, L, LF>(
     rule: &W,
     items: &mut S,
     nm_owner: Q,
     reprobe: P,
     ask: A,
+    lost: L,
 ) where
     W: crate::handshake::RuleWatch,
     S: futures_util::Stream<Item = SignalItem> + Unpin,
@@ -1294,6 +1342,8 @@ async fn follow_daemon_changes<W, S, Q, QF, P, PF, A, AF>(
     PF: Future<Output = bool>,
     A: Fn(nm_registrar::Ask) -> AF,
     AF: Future<Output = ()>,
+    L: Fn() -> LF,
+    LF: Future<Output = ()>,
 {
     use nm_registrar::Ask;
 
@@ -1321,27 +1371,35 @@ async fn follow_daemon_changes<W, S, Q, QF, P, PF, A, AF>(
     // back"). Kept outside `out`, which is reset as soon as the rule reads
     // as in, usually before its marker is read.
     let mut hole_asks = Ask::Renew;
+    // Whether the rule read as in at the last pass, so the first pass that
+    // finds it out handles its going: whether the wait below saw it go, or it
+    // went while this loop was handling a change.
+    let mut was_in = false;
     loop {
         let item = if rule.is_subscribed() {
             ever_in = true;
+            was_in = true;
             out = RuleOut::default();
             tokio::select! {
                 // The loss first, so an item still queued from before it is
                 // taken with the rule out.
                 biased;
-                () = rule.unsubscribed() => {
-                    tracing::debug!(
-                        every = ?RULE_RECHECK.first,
-                        "wifi: the bus has lost the NameOwnerChanged rule; re-checking \
-                         NetworkManager and the NM agent on a timer until it is back"
-                    );
-                    out.hole_owed = true;
-                    hole_asks = Ask::Renew;
-                    continue;
-                }
+                () = rule.unsubscribed() => continue,
                 item = items.next() => item,
             }
         } else {
+            if std::mem::take(&mut was_in) {
+                tracing::debug!(
+                    every = ?RULE_RECHECK.first,
+                    "wifi: the bus has lost the NameOwnerChanged rule; re-checking \
+                     NetworkManager and the NM agent on a timer until it is back"
+                );
+                out.hole_owed = true;
+                hole_asks = Ask::Renew;
+                // The reconnect that costs the rule brings a unique name NM
+                // holds nothing for (#1746 review, LOW-1).
+                lost().await;
+            }
             let due = *out.due.get_or_insert_with(|| {
                 tokio::time::Instant::now() + RULE_RECHECK.after(out.rechecks)
             });
@@ -2358,6 +2416,9 @@ mod tests {
         asked: Vec<u64>,
         /// Each time it woke the registrar, and how (#1743).
         woke: Vec<(u64, Ask)>,
+        /// Each time it told the registrar its registration may be gone
+        /// (#1746 review, LOW-1).
+        lost: Vec<u64>,
     }
 
     /// One scripted answer of the bus's to `GetNameOwner(NetworkManager)`,
@@ -2436,6 +2497,20 @@ mod tests {
         budget: u64,
         switched: impl Fn(u64) -> bool,
     ) -> (Seen, u32) {
+        follow_with(rule_in, script, owners, budget, switched, Duration::ZERO).await
+    }
+
+    /// [`follow_switching`], with each re-probe taking `takes`, as the
+    /// production one's settle and probe do. A change is recorded as handled
+    /// when its re-probe starts.
+    async fn follow_with(
+        rule_in: bool,
+        script: Vec<Step>,
+        owners: Vec<Reply>,
+        budget: u64,
+        switched: impl Fn(u64) -> bool,
+        takes: Duration,
+    ) -> (Seen, u32) {
         let started = tokio::time::Instant::now();
         let at = || started.elapsed().as_secs();
         let (rule_tx, rule_rx) = tokio::sync::watch::channel(rule_in);
@@ -2467,10 +2542,19 @@ mod tests {
             |change| {
                 seen.borrow_mut().handled.push((at(), change));
                 let committed = switched(at());
-                async move { committed }
+                async move {
+                    if !takes.is_zero() {
+                        tokio::time::sleep(takes).await;
+                    }
+                    committed
+                }
             },
             |how| {
                 seen.borrow_mut().woke.push((at(), how));
+                async {}
+            },
+            || {
+                seen.borrow_mut().lost.push(at());
                 async {}
             },
         );
@@ -2519,6 +2603,7 @@ mod tests {
         assert_eq!(seen.handled, [(5, NM_OWNED)]);
         assert_eq!(seen.woke, [(5, Ask::Renew)]);
         assert!(seen.asked.is_empty(), "{:?}", seen.asked);
+        assert!(seen.lost.is_empty(), "{:?}", seen.lost);
         assert_eq!(armed, 2, "one wait per pass with the rule in");
     }
 
@@ -2552,6 +2637,7 @@ mod tests {
         assert_eq!(seen.asked, asked);
         let checks: Vec<_> = asked.iter().map(|&at| (at, Ask::Check)).collect();
         assert_eq!(seen.woke, checks);
+        assert_eq!(seen.lost, [5], "the registrar is told once, at the loss");
         assert_eq!(armed, 1);
     }
 
@@ -2645,6 +2731,7 @@ mod tests {
         assert_eq!(seen.handled, [(6, DaemonChange::Hole)]);
         assert_eq!(seen.woke, [(6, Ask::Renew)]);
         assert!(seen.asked.is_empty(), "{:?}", seen.asked);
+        assert_eq!(seen.lost, [5]);
     }
 
     /// **#1743, the #1742 review's LOW-2.** An outage longer than 10 s: the
@@ -2692,6 +2779,7 @@ mod tests {
             ]
         );
         assert_eq!(seen.asked, [15, 25]);
+        assert_eq!(seen.lost, [5, 100], "each loss, and nothing else");
     }
 
     /// The same, with the marker read before the rule reads as in: queued
@@ -2816,6 +2904,11 @@ mod tests {
             seen.woke,
             [(10, Ask::Check), (20, Ask::Check), (25, Ask::Check)]
         );
+        assert!(
+            seen.lost.is_empty(),
+            "a rule that was never in was not lost: {:?}",
+            seen.lost
+        );
     }
 
     /// The late first landing checks even when no question was answered,
@@ -2883,6 +2976,41 @@ mod tests {
         .await;
         assert_eq!(seen.handled, [(5, NM_OWNED), (20, DaemonChange::Hole)]);
         assert_eq!(seen.woke, [(30, Ask::Check)]);
+    }
+
+    /// **#1746 review, LOW-1: a loss is seen however busy the loop was.**
+    /// The rule goes at 6 s, while the loop is re-probing an owner change
+    /// read at 5 s (the production re-probe's settle alone is a second), so
+    /// the wait for the rule to go is never polled with it gone. The first
+    /// pass after the change finds the rule out and handles its going as the
+    /// wait would have: the registrar is told its registration may be gone,
+    /// which is what lets it read another holder's registration as one, and
+    /// the hole is owed, so the first re-check re-probes.
+    ///
+    /// **Falsification:** handle the loss only where the wait for it
+    /// resolves (`#1742`'s shape) and the registrar is never told, and the
+    /// 18 s hole is missing.
+    #[tokio::test(start_paused = true)]
+    async fn a_loss_while_a_change_is_handled_is_seen_once_it_is_done() {
+        let (seen, _) = follow_with(
+            true,
+            vec![
+                Step::Item(5, owner_changed(NM_BUS_NAME, "", ":1.9")),
+                Step::Rule(6, false),
+            ],
+            vec![Reply::Owner(":1.9")],
+            35,
+            |_| false,
+            Duration::from_secs(3),
+        )
+        .await;
+        assert_eq!(seen.handled, [(5, NM_OWNED), (18, DaemonChange::Hole)]);
+        assert_eq!(seen.lost, [8], "told once the owner change was handled");
+        assert_eq!(
+            seen.woke,
+            [(8, Ask::Renew), (21, Ask::Check), (31, Ask::Check)]
+        );
+        assert_eq!(seen.asked, [18, 31]);
     }
 
     /// **#1742 review, NIT-2.** A second outage in one session starts the
@@ -2968,20 +3096,24 @@ mod tests {
         );
     }
 
-    /// **#1743, the loop and the registrar together.** The loop's wakes
-    /// through the real [`super::nm_registrar::Wake`] into the real
-    /// [`super::nm_registrar::run_registrar`], whose attempts are answered
-    /// as the bus would and read by the production `answer`. The rule goes
-    /// at 5 s and stays out. The first re-check's check is unanswered (a
-    /// reconnect slower than 10 s): it is not retried on the ramp, and the
-    /// next re-check's check registers fresh. Every later one is refused as
-    /// held and does nothing more. After the start-up registration nothing
-    /// renews, so nothing could send `Unregister`.
+    /// **#1743, the loop and the registrar together.** The loop's wakes and
+    /// its loss through the real [`super::nm_registrar::Wake`] into the real
+    /// [`super::nm_registrar::run_registrar`], on the shipped ramp, whose
+    /// attempts are answered as the bus would and read by the production
+    /// `answer`. The rule goes at 5 s and stays out, and the loss tells the
+    /// registrar its registration may be gone. The first re-check's check is
+    /// unanswered (a reconnect slower than 10 s), and so is its retry: with
+    /// nothing known of the registration, they are retried on the ramp
+    /// (#1746 review, NIT-1), still as checks, until one registers fresh.
+    /// Every later re-check's check is refused as held and parks. After the
+    /// start-up registration nothing renews, so nothing could send
+    /// `Unregister`.
     ///
-    /// **Falsification:** read a timeout as NM gone and the ramp retries
-    /// it at 15.5 s; renew at a re-check and the attempts say so.
+    /// **Falsification:** park an unanswered check whatever is known and the
+    /// 15.5 s retry waits for the 25 s re-check; never tell the registrar of
+    /// the loss and the same; renew at a re-check and the attempts say so.
     #[tokio::test(start_paused = true)]
-    async fn an_unanswered_check_is_retried_at_the_next_recheck() {
+    async fn an_unanswered_check_after_a_loss_is_retried_on_the_ramp() {
         use super::nm_registrar::{Wake, answer, run_registrar};
         let started = tokio::time::Instant::now();
         let at_ms = || {
@@ -2995,7 +3127,7 @@ mod tests {
         let mut items = futures_util::stream::pending::<SignalItem>();
         let wake = std::sync::Arc::new(Wake::default());
         let attempts = RefCell::new(Vec::new());
-        let checks = RefCell::new(VecDeque::from([Err(timed_out()), Ok(())]));
+        let checks = RefCell::new(VecDeque::from([Err(timed_out()), Err(transient()), Ok(())]));
         let registrar = run_registrar(
             wake.clone(),
             |how| {
@@ -3021,6 +3153,10 @@ mod tests {
                 wake.ask(how);
                 std::future::ready(())
             },
+            || {
+                wake.lost();
+                std::future::ready(())
+            },
         );
         let play = async {
             tokio::time::sleep(Duration::from_secs(5)).await;
@@ -3032,15 +3168,145 @@ mod tests {
             futures_util::future::join3(registrar, following, play),
         )
         .await;
+        // The shipped ramp's 500 ms then 1 s, each after the 10 ms settle.
         assert_eq!(
             attempts.into_inner(),
             [
                 (10, Ask::Renew),
                 (15_010, Ask::Check),
+                (15_520, Ask::Check),
+                (16_530, Ask::Check),
                 (25_010, Ask::Check),
                 (35_010, Ask::Check),
                 (95_010, Ask::Check)
             ]
+        );
+    }
+
+    /// Who holds our identifier at the scripted NM of
+    /// `another_holder_during_an_outage_is_taken_over_once_it_leaves`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Holder {
+        Nobody,
+        /// This shell.
+        Us,
+        /// Another process for the same user: a second trollshell.
+        Other,
+    }
+
+    /// **#1746 review, LOW-1, the loop and the registrar together.** Every
+    /// trollshell registers under one identifier, and NM refuses by
+    /// identifier and uid, not by sender. The rule goes at 5 s with a
+    /// reconnect, and NM drops this shell's agent as the old name leaves the
+    /// bus. A second shell takes the identifier at 6 s, so every re-check's
+    /// check, and the marker's at 30 s, is refused as already registered.
+    /// Since this connection has not registered since the loss, the registrar
+    /// reads that as another holder's and keeps checking on the shipped
+    /// ramp, past the marker, though nothing re-checks once the rule is in.
+    /// The other shell exits at 100 s, and this one registers within the
+    /// ramp's ceiling, by a check, and then parks. Nothing renews after the
+    /// start-up registration, so nothing could send `Unregister`.
+    ///
+    /// **Falsification:** read every "already registered" as this shell's
+    /// (the PR's first shape) and the registrar parks at the marker for good;
+    /// never tell it of the loss and the same.
+    #[tokio::test(start_paused = true)]
+    async fn another_holder_during_an_outage_is_taken_over_once_it_leaves() {
+        use super::nm_registrar::{REGISTER_RETRY, Wake, answer, run_registrar};
+        const SETTLE: Duration = Duration::from_millis(10);
+        let started = tokio::time::Instant::now();
+        let at_ms = || {
+            u64::try_from(started.elapsed().as_millis()).expect("a test runs for less than an age")
+        };
+        let (rule_tx, rule_rx) = tokio::sync::watch::channel(true);
+        let rule = Rule {
+            installed: rule_rx,
+            armed: Cell::new(0),
+        };
+        let (item_tx, item_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut items = futures_util::stream::unfold(item_rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        })
+        .boxed_local();
+        let wake = std::sync::Arc::new(Wake::default());
+        let holder = Cell::new(Holder::Nobody);
+        let attempts = RefCell::new(Vec::new());
+        // NM's rules: one agent per identifier, a repeat refused, and a
+        // renewal's `Unregister` removing only this shell's.
+        let registrar = run_registrar(
+            wake.clone(),
+            |how| {
+                attempts.borrow_mut().push((at_ms(), how));
+                let outcome = match (holder.get(), how) {
+                    (Holder::Nobody, _) | (Holder::Us, Ask::Renew) => {
+                        holder.set(Holder::Us);
+                        Ok(())
+                    }
+                    (Holder::Us, Ask::Check) | (Holder::Other, _) => Err(already_registered()),
+                };
+                std::future::ready(answer(how, outcome))
+            },
+            REGISTER_RETRY,
+            SETTLE,
+        );
+        let following = follow_daemon_changes(
+            &rule,
+            &mut items,
+            || std::future::ready(Ok(Some(":1.5".to_owned()))),
+            |_| std::future::ready(false),
+            |how| {
+                wake.ask(how);
+                std::future::ready(())
+            },
+            || {
+                wake.lost();
+                std::future::ready(())
+            },
+        );
+        let play = async {
+            let at = |secs| tokio::time::sleep_until(started + Duration::from_secs(secs));
+            at(5).await;
+            rule_tx.send_replace(false);
+            holder.set(Holder::Nobody);
+            at(6).await;
+            holder.set(Holder::Other);
+            at(30).await;
+            item_tx
+                .send(SignalItem::Resubscribed)
+                .expect("the loop reads its items");
+            rule_tx.send_replace(true);
+            at(100).await;
+            holder.set(Holder::Nobody);
+            std::future::pending::<()>().await;
+        };
+        let _ = tokio::time::timeout(
+            Duration::from_secs(300),
+            futures_util::future::join3(registrar, following, play),
+        )
+        .await;
+
+        let attempts = attempts.into_inner();
+        assert_eq!(holder.get(), Holder::Us, "{attempts:?}");
+        assert_eq!(
+            attempts
+                .iter()
+                .filter(|(_, how)| *how == Ask::Renew)
+                .count(),
+            1,
+            "only the start-up registration renews: {attempts:?}"
+        );
+        assert!(
+            attempts.iter().any(|&(at, _)| at > 30_010 && at < 100_000),
+            "nothing checked between the marker and the other shell's exit: {attempts:?}"
+        );
+        let &(registered_at, how) = attempts.last().expect("the start-up registration");
+        assert_eq!(how, Ask::Check);
+        let ceiling = u64::try_from((REGISTER_RETRY.max_backoff + SETTLE).as_millis())
+            .expect("a ceiling of seconds");
+        assert!(
+            registered_at > 100_000 && registered_at <= 100_000 + ceiling,
+            "registered at {registered_at} ms, not within the ramp's ceiling of the other \
+             shell's exit at 100 s: {attempts:?}"
         );
     }
 
@@ -3818,5 +4084,120 @@ mod rule_lost_real_bus {
             1,
             "the control: a renewal starts NM ({renewal:?})"
         );
+    }
+
+    /// **#1746 review, LOW-1, on a real broker.** NM refuses a second agent
+    /// by identifier and uid, not by sender, and every trollshell registers
+    /// under one identifier. A reconnect the broker refuses the rule on costs
+    /// this shell its registration, and before its first re-check a second
+    /// shell for the same user registers under the identifier. The re-check's
+    /// check is refused as already registered, and since this connection has
+    /// not registered since the loss, the registrar reads that as another
+    /// holder's and checks again on its ramp rather than parking. When the
+    /// other shell exits, NM drops its agent and the ramp registers this one,
+    /// well before the next re-check would have. Nothing sends `Unregister`.
+    ///
+    /// Every hop is the production one, as in
+    /// `a_rule_lost_on_a_reconnect_and_refused_checks_from_the_new_connection`:
+    /// the loop's loss reaches the registrar through `follow_committed`,
+    /// `nm_registration_lost` and `NmAgentLive::lost`.
+    ///
+    /// **Falsification:** read every "already registered" as this shell's,
+    /// or drop any hop of the loss, and the registrar parks at the first
+    /// refusal: no check follows on the ramp.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn another_holder_during_an_outage_is_taken_over_once_it_leaves() {
+        let bus = broker(1).await;
+        let (_nm_conn, nm) = fake_nm(&bus.address).await;
+        let first = hytte_bus::test_support::connect(&bus.address)
+            .await
+            .expect("connect the shell");
+        let old_name = first.unique_name().expect("a unique name").to_string();
+        let old = first.clone();
+        let shared = SharedConnection::for_test_system(first);
+        let sub = hytte_bus::signals_with(&shared, "org.freedesktop.DBus")
+            .at_path("/org/freedesktop/DBus")
+            .iface("org.freedesktop.DBus")
+            .signal("NameOwnerChanged")
+            .start();
+        tokio::time::timeout(BUDGET, sub.subscribed())
+            .await
+            .expect("the broker installs the rule on the first connection");
+
+        let started = Instant::now();
+        let ctx = nm_committed(&shared);
+        let (following, _reprobed) = spawn_following(&sub, &shared, &ctx);
+        until("the start-up registration", BUDGET, || {
+            nm.count_since(&NmCall::Took(old_name.clone()), started) == 1
+        })
+        .await;
+
+        let (new_name, _filler, swapped) =
+            reconnect_without_room(&bus, &shared, &sub, old, &nm).await;
+
+        // A second shell for this user takes the identifier while this one
+        // holds none.
+        let other = hytte_bus::test_support::connect(&bus.address)
+            .await
+            .expect("connect the other shell");
+        let other_name = other.unique_name().expect("a unique name").to_string();
+        other
+            .call_method(
+                Some(NM_BUS_NAME),
+                "/org/freedesktop/NetworkManager/AgentManager",
+                Some("org.freedesktop.NetworkManager.AgentManager"),
+                "RegisterWithCapabilities",
+                &(crate::wifi_nm::NM_AGENT_IDENTIFIER, 1_u32),
+            )
+            .await
+            .expect("the other shell registers");
+        assert_eq!(nm.holder().as_deref(), Some(other_name.as_str()));
+        assert!(
+            swapped.elapsed() < RULE_RECHECK.first,
+            "the other shell registered after the first re-check, so this test shows nothing"
+        );
+
+        // The first re-check's check is refused as already registered, and
+        // checked again on the ramp, not parked.
+        let refused = NmCall::Refused(new_name.clone());
+        until(
+            "the first re-check's check, refused as already registered",
+            RULE_RECHECK.first + BUDGET,
+            || nm.count_since(&refused, started) >= 1,
+        )
+        .await;
+        until(
+            "a check on the ramp after the refusal",
+            Duration::from_secs(5),
+            || nm.count_since(&refused, started) >= 2,
+        )
+        .await;
+
+        // The other shell exits: NM drops its agent, and this one registers
+        // from the ramp, well before the second re-check.
+        other.close().await.expect("close the other shell");
+        let fresh = NmCall::Took(new_name.clone());
+        until(
+            "a registration from this shell once the other left",
+            Duration::from_secs(5),
+            || nm.count_since(&fresh, started) == 1,
+        )
+        .await;
+        assert!(
+            swapped.elapsed() < RULE_RECHECK.first * 2,
+            "registered {:?} after the reconnect: at the second re-check, not on the ramp",
+            swapped.elapsed()
+        );
+        assert!(
+            !sub.is_subscribed(),
+            "the broker installed the rule on the new connection, so this test shows nothing"
+        );
+        assert_eq!(
+            nm.unregisters(),
+            [],
+            "a check withdrew a registration, or something renewed"
+        );
+        assert_eq!(nm.holder().as_deref(), Some(new_name.as_str()));
+        following.abort();
     }
 }

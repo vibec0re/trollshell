@@ -6187,6 +6187,72 @@ color-scheme` → `'prefer-light'`), open the Settings drawer: the "Dark
      on D-Bus activation by the shell's first call now has no Wi-Fi in the
      panel until something else starts iwd; that is intended (#1687).
 
+- [ ] **(#1742)** The iwd watcher and the NetworkManager secret-agent renewal
+      fall back to a timer when a reconnect of the shell's own system
+      connection costs them their match rules and the bus refuses them on the
+      new connection (#1736, #1710 PR 4). Without the rule, no owner change
+      and no `Resubscribed` marker arrive, so iwd or NM would keep no agent
+      for the shell and a network that needs a passphrase would fail with no
+      prompt. **The rule-refused path needs a system bus at its match-rule
+      quota, or a policy that refuses the rule, after the shell's own
+      connection reconnects; a normal desktop cannot reach it.** The
+      real-bus tests W13a and W13b (`wifi/watcher/real_bus.rs`) and
+      `rule_lost_real_bus` (`wifi/mod.rs`) stand in for it. What a real box
+      can check is that a healthy bus regressed nothing. Run with
+      `RUST_LOG=hytte_services=debug` and `journalctl --user -fu trollshell`:
+  1. Healthy bus, iwd host: `sudo systemctl restart iwd`. The journal shows
+     "hytte iwd agent registered" as before. No line mentions "match rule" or
+     "re-check", and a network that needs a passphrase still prompts.
+  2. Healthy bus, NM host: `sudo systemctl restart NetworkManager`. The
+     journal shows "wifi_nm: secret agent registered with NM" once, as
+     before, and joining a secured network still prompts. Stopping, starting
+     or handing over either daemon adds no line beyond what it logged
+     before.
+  3. No new periodic work: leave the shell idle for a few minutes. No "wifi:
+     the bus has lost …" line appears, and
+     `sudo dbus-monitor --system "member='GetNameOwner'"` shows no
+     `GetNameOwner(org.freedesktop.NetworkManager)` from the shell every
+     10 s. With every rule in, neither watch arms a timer or asks the bus
+     anything.
+  4. A system connection that is slow to come up (over 5 s, with every rule
+     in once it does) rediscovers once, not in a loop. The journal has one
+     WARN "wifi: the bus has not installed every one of the iwd watcher's
+     match rules in time; discovering without the missing one. …", then one
+     more snapshot, then an INFO "wifi: the bus has installed every one of
+     the iwd watcher's rules again". It does not repeat while the bus stays
+     healthy. Before #1742 a partial refusal stalled discovery with no
+     snapshot and no agent.
+  5. A reconnect that takes longer than 10 s runs the first re-check against
+     no connection, so its call fails. Expect, once: for iwd, a WARN "iwd
+     RegisterAgent failed on a re-check while the bus has lost one of the iwd
+     watcher's match rules — iwd may not be able to ask this shell for a
+     passphrase. …"; for NM, the first re-check is the hole, so it re-probes
+     the backend and logs an ERROR "wifi_backend: probe inconclusive — this
+     is NOT the same as 'no Wi-Fi daemon is present'; …" while the
+     connection is down, then the registrar's existing WARN "wifi_nm: secret
+     agent registration failed — …". The next re-check, or the marker,
+     recovers. Those lines are expected here, not a bug. Before #1742 a long
+     outage was silent until the marker.
+  6. VM only (a low `max_match_rules_per_connection` on the system
+     `dbus-daemon`, after a reconnect of the shell's connection): the debug
+     lines "wifi: the bus has lost an iwd match rule; re-checking iwd's
+     agent on a timer until it is back" (iwd) and "wifi: the bus has lost
+     the NameOwnerChanged rule; re-checking NetworkManager and the NM agent
+     on a timer until it is back" (NM) show. Then, every 10 s three times and
+     every minute after, iwd's `RegisterAgent` from the new unique name and
+     NM's `GetNameOwner(org.freedesktop.NetworkManager)` appear in
+     `dbus-monitor`. A passphrase prompt still works, which shows the agent
+     registered from the new name. A `systemctl restart NetworkManager`
+     during the outage is seen at the next re-check, as the INFO "wifi:
+     NetworkManager changed hands while the bus has no NameOwnerChanged rule
+     for this shell; reacting as to its owner change". When the quota is
+     freed, iwd logs the debug "wifi: the bus has installed the iwd match
+     rules again; rediscovering".
+  7. Known cost, not a defect (tracked in #1743): after an NM outage longer
+     than 10 s, the rule's return renews the NM agent once more, which can
+     close a passphrase prompt that is open at that moment. `main` had no
+     agent at all in that window.
+
 ## Bluetooth
 
 - [ ] **(#1491)** Pair gets BlueZ's own deadline (Connect's own is #1551's,

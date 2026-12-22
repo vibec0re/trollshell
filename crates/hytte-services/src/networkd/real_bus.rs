@@ -3183,8 +3183,7 @@ const SLACK: Duration = Duration::from_secs(5);
 /// read the rule as in once it has landed, and the list stays networkd's.
 #[tokio::test(flavor = "multi_thread")]
 async fn n23_a_networkd_that_stops_after_the_rule_is_lost_on_a_reconnect_falls_back() {
-    const TEST: &str =
-        "n23_a_networkd_that_stops_after_the_rule_is_lost_on_a_reconnect_falls_back";
+    const TEST: &str = "n23_a_networkd_that_stops_after_the_rule_is_lost_on_a_reconnect_falls_back";
     let Some(address) = in_child(TEST) else {
         return run_in_child_with_quota(TEST, 1).await;
     };
@@ -3324,8 +3323,7 @@ async fn n24_a_networkd_that_starts_after_the_rule_is_lost_on_a_reconnect_takes_
 /// `nm0`.
 #[tokio::test(flavor = "multi_thread")]
 async fn n25_a_networkmanager_that_stops_after_the_rule_is_lost_gives_the_list_back() {
-    const TEST: &str =
-        "n25_a_networkmanager_that_stops_after_the_rule_is_lost_gives_the_list_back";
+    const TEST: &str = "n25_a_networkmanager_that_stops_after_the_rule_is_lost_gives_the_list_back";
     const QUOTA: u32 = 16;
     let Some(address) = in_child(TEST) else {
         return run_in_child_with_quota(TEST, QUOTA).await;

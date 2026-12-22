@@ -5941,6 +5941,74 @@ color-scheme` → `'prefer-light'`), open the Settings drawer: the "Dark
      as answered. On `a6cdf904` they stayed NM's last links, marked
      unanswered.
 
+- [ ] **(#1738)** networkd's stop and takeover watches fall back to a timer or
+      a question when their `NameOwnerChanged` rule is lost on a reconnect
+      (#1710 PR 3). **The rule-out path cannot be reached on a normal
+      desktop:** it needs a system bus whose match-rule quota is spent, or a
+      policy that refuses the rule, after the shell's own connection
+      reconnects, and a healthy bus never refuses it. The real-bus tests n23
+      to n25 stand in for it. What a real box can check is that a healthy
+      bus regressed nothing. Run with
+      `RUST_LOG=hytte_services::networkd=debug`, beside
+      `sudo busctl monitor --system --match "type='method_call',interface='org.freedesktop.DBus',member='NameHasOwner'"`:
+  1. Healthy session, networkd the link source, NetworkManager running:
+     leave it idle for a few minutes. busctl shows no
+     `NameHasOwner org.freedesktop.network1` every 10 s (the stop watch asks
+     nothing while its rule is in), and the journal has no "the bus has lost
+     the NameOwnerChanged rule" line.
+  2. networkd to NetworkManager: `sudo systemctl stop systemd-networkd`.
+     After the 10 s grace period the journal says "networkd:
+     systemd-networkd has no bus name; reading NetworkManager in place of it
+     unless it is back within the grace period", then "networkd:
+     systemd-networkd has stopped and NetworkManager answers; sourcing the
+     link list from NetworkManager". The list moves as before, and the 10 s
+     `NameHasOwner` pattern does not appear.
+  3. NetworkManager to networkd: `sudo systemctl start systemd-networkd`,
+     then, beside a networkd that manages nothing,
+     `sudo systemctl stop NetworkManager`. The list moves after the grace
+     period, as before.
+  4. The rule-out path itself, only on a VM whose system `dbus-daemon` has a
+     low `max_match_rules_per_connection`, after a broker reconnect:
+     - `hytte-bus`'s one "bus subscription could not be established;
+       retrying" `warn!`;
+     - the watch's debug line "networkd: the bus has lost the
+       NameOwnerChanged rule; the watch falls back to its timers until it is
+       back";
+     - in busctl, `NameHasOwner` 10 s apart: `network1` from the stop
+       watch, `NetworkManager` from the takeover watch. With both daemons
+       stopped, `network1` and then `NetworkManager` from the stop watch
+       every 10 s;
+     - beside an idle networkd, its links read a minute apart, not every
+       10 s (`ListLinks` in a `busctl monitor` on `org.freedesktop.network1`).
+
+- [ ] **(#1740, with #1738)** While the rule is out, the stop watch takes the
+      poll's verdict in every step (`Stopped`, `Unsure` and `NmFailed` too),
+      and the takeover watch says NetworkManager is gone only after the
+      end-of-grace question has found no owner. **Same caveat as #1738:** the
+      rule-out half needs a bus at its match-rule quota or a policy refusal,
+      which a desktop does not hit (`networkd`'s unit tests pin the hand-over
+      times, 41 s, 41 s and 52 s instead of 50 s, 50 s and 60 s). This PR
+      body has no steps of its own, so these are derived from its
+      description. What a real box can check, with
+      `RUST_LOG=hytte_services::networkd=debug`:
+  1. Healthy bus, nothing new: the steps of the #1738 entry above show the
+     same calls, timers and lines as before, and an idle shell logs nothing
+     new.
+  2. The takeover watch's lines, with the rule in. Beside a running networkd
+     that manages a link, `sudo systemctl stop NetworkManager`: the journal
+     says "networkd: NetworkManager has no bus name; reading systemd-networkd
+     in place of it unless it is back within the grace period", and 10 s
+     later "networkd: NetworkManager has stayed without its bus name for the
+     grace period; sourcing the link list from systemd-networkd as soon as it
+     answers", with the list handed to networkd as before. Restarting
+     NetworkManager instead (`sudo systemctl restart NetworkManager`), the
+     second line is "networkd: NetworkManager is back within the grace
+     period; keeping it as the link source" and the list stays NetworkManager's.
+  3. Rule out, VM only (the quota recipe of #1738 step 4): with networkd
+     stopped beside a running NetworkManager, restart networkd managing
+     nothing. The list is handed over at the poll's verdict, not up to 10 s
+     after it (the unit tests' R5 to R7 hold the times).
+
 ## Wi-Fi (NetworkManager)
 
 - [ ] **(#579)** Join a **never-before-seen WPA2 network** from the Wi-Fi
@@ -6182,6 +6250,82 @@ color-scheme` → `'prefer-light'`), open the Settings drawer: the "Dark
      While bluetoothd is stopped the power switch has no adapter path to
      address (`set_powered` logs "set_powered: no adapter path known"), so a
      click cannot start it either. That is unchanged.
+
+- [ ] **(#1737)** The BlueZ pairing agent falls back to its re-check timer
+      when its owner rule is lost (#1710 PR 2), and a new bluetoothd's first
+      registration logs at info. **The rule-refused path cannot be reached
+      on a normal desktop:** it takes a system bus at its match-rule quota,
+      or a policy that refuses the rule, after the shell's own connection
+      reconnects (a real `dbus-daemon` with the quota recipe is what
+      `a_rule_lost_on_a_reconnect_and_refused_is_rechecked_from_the_new_connection`
+      drives). What a real box can check is that nothing regressed. Run with
+      `RUST_LOG=hytte_services=debug` and `journalctl --user -fu trollshell`
+      open:
+  1. Start-up: "bluetooth pairing agent registered" at INFO, exactly once.
+     At DEBUG, "bluetooth agent: registering with bluetoothd" (`pass=Owed`)
+     shows; if the rule landed after it, a `pass=Repeat` follows with
+     "bluetoothd already holds this connection's agent" and "bluetooth
+     pairing agent registered again". Then nothing more: no "bluetooth
+     agent: the owner rule went; re-checking", and no "registering again to
+     re-check bluetoothd" once the rule is in.
+  2. The agent stays registered across a restart. In a second terminal:
+     `sudo busctl monitor --system --match "type='method_call',interface='org.bluez.AgentManager1'"`.
+     Run `sudo systemctl restart bluetooth`. The journal says WARN
+     "org.bluez lost — will re-register agent on restart", then INFO
+     "bluetooth pairing agent registered" (a new bluetoothd's first
+     registration is INFO whatever the pass). busctl shows `RegisterAgent`
+     and then `RequestDefaultAgent`, both from the shell's system-bus unique
+     name. Pairing a device that asks for a confirmation raises the prompt.
+  3. A reconnect of the shell's own system-bus connection cannot be provoked
+     cleanly (it takes a broker restart, which takes the session with it).
+     If one happens anyway:
+     - the rule comes back: the DEBUG line "bluetooth agent: the owner rule
+       went; re-checking" may show, then one `pass=Owed` registration within
+       a second or so and INFO "bluetooth pairing agent registered"; no
+       "registering again to re-check bluetoothd" line and no more
+       registrations after that;
+     - a reconnect that takes more than 10 s runs one re-check against no
+       connection, so the registration WARN ("bluetooth agent registration
+       failed — bluetoothd cannot ask this shell to confirm a pairing until
+       it succeeds…") can appear once. That is expected, not a failure;
+     - the refused-rule case (VM only): `hytte-bus`'s WARN "bus subscription
+       could not be established; retrying" names `org.freedesktop.DBus`.
+       About 10 s after the loss the DEBUG line "bluetooth agent: the bus
+       has not installed the owner rule; registering again to re-check
+       bluetoothd" shows (`rechecks=1 rule_lost=true`), with a `pass=Owed`
+       registration and INFO "bluetooth pairing agent registered". Later
+       re-checks are `pass=Repeat` and log "registered again" at DEBUG, three
+       times at 10 s, then once a minute.
+
+- [ ] **(#1741)** The BlueZ device watch asks bluetoothd's owner on a 10 s
+      timer when its `NameOwnerChanged` rule is lost, and its first waits
+      for the rule are bounded at 10 s (#1736). **The rule-lost path needs a
+      system bus at its match-rule quota or a policy refusal; a normal box
+      cannot reach it.** The real-bus tests R9 to R11 force it against a
+      real `dbus-daemon` (R11 with a limit of 0). On a real box:
+  1. Healthy bus, unchanged: rerun the #1491 steps 3 to 5 and the
+     #1679/#1687 steps 1 and 2 above. Restart, stop and `kill -9` of
+     bluetoothd behave as before, `systemctl stop bluetooth` keeps it
+     stopped, and the journal shows one "waiting for bluetoothd to return"
+     line.
+  2. No new periodic work: leave the shell idle for a few minutes. The
+     journal shows no "asking who owns org.bluez" or "the bus has lost the
+     NameOwnerChanged rule" lines, and
+     `sudo dbus-monitor --system "member='GetNameOwner'"` shows no
+     `GetNameOwner(org.bluez)` from the shell every 10 s. zbus asks it once
+     per subscription at start-up and on a reconnect.
+  3. VM only (low `max_match_rules_per_connection`, after a reconnect): the
+     DEBUG line "bluetooth: the bus has lost the NameOwnerChanged rule;
+     asking who owns org.bluez on a timer until it is back" shows, then one
+     `GetNameOwner(org.bluez)` every 10 s. The first answer re-syncs the
+     devices once; bluetoothd exiting is seen at the next re-check as the
+     INFO "bluetoothd exited (org.bluez has no owner)" with `via="re-check"`;
+     a new owner is "org.bluez has a new owner; re-syncing devices". With
+     the system connection itself down, each question fails at DEBUG after
+     about 5 s, so the questions come about 15 s apart.
+     A bus that refuses the rule from the start shows one WARN "bluetooth:
+     the bus has not installed the NameOwnerChanged rule; asking without
+     it, and asking again every deadline until it does" instead of parking.
 
 ## Night light
 

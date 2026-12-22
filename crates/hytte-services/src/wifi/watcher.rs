@@ -4615,7 +4615,9 @@ mod rule_lost_tests {
     /// hand its pump the rules the pass hands over, as `run_wifi_watcher`
     /// does. Returns how long the pass took to open and what the pump did,
     /// the pump driven as [`run_pump`] drives it, with a station, iwd
-    /// answering its registration, for an hour.
+    /// answering its registration, for an hour. A pass that never takes
+    /// its snapshot fails the test within a minute rather than hang it, as
+    /// in the deadline test.
     async fn open_then_pump<DF: Future<Output = ()>>(
         watches: [&Gate; 3],
         discover: impl FnOnce() -> DF,
@@ -4623,16 +4625,20 @@ mod rule_lost_tests {
         let mut overdue = retry::FailureLatch::new();
         let mut first = true;
         let started = tokio::time::Instant::now();
-        let opened = open_discovery(
-            &mut first,
-            || (),
-            |owner| async move { owner },
-            || ((), ()),
-            watches,
-            &mut overdue,
-            discover,
+        let opened = tokio::time::timeout(
+            secs(60),
+            open_discovery(
+                &mut first,
+                || (),
+                |owner| async move { owner },
+                || ((), ()),
+                watches,
+                &mut overdue,
+                discover,
+            ),
         )
-        .await;
+        .await
+        .expect("the pass never took its snapshot");
         let opening = started.elapsed();
         let run = run_pump(
             opened.rules,

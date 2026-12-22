@@ -3,7 +3,8 @@
 //! scripted `org.bluez` (#1647 review, R1–R3, and from its second round R4d;
 //! #1651 review, R5 with each top-level rule refused in turn, and R6; #1652,
 //! R7 for the shell's first watch; #1680, R8 for the supervised loop's wait
-//! for bluetoothd, read off a `BecomeMonitor` connection).
+//! for bluetoothd, read off a `BecomeMonitor` connection; #1736, R9–R11 for
+//! the owner rule refused, after a reconnect or from the start).
 //!
 //! # Why each test runs in a re-exec'd child
 //!
@@ -21,7 +22,10 @@
 //! The broker is configured as a session bus (no policy beyond "allow"), so
 //! the scripted `org.bluez` can own its name without root. A test that
 //! needs the broker to refuse match rules sets its per-connection limit
-//! ([`BrokerConfig`]). A test that needs to see whether anything starts
+//! ([`BrokerConfig`]); one that needs it to refuse a rule only on the
+//! connection a reconnect brings spends that connection's room before it is
+//! installed ([`reconnect_without_room_for_the_owner_rule`]). A test that
+//! needs to see whether anything starts
 //! bluetoothd gives the broker an `org.bluez` activation file that counts
 //! its starts ([`activations`]): what a real system bus does with a call to
 //! `org.bluez` that has no owner.
@@ -262,6 +266,8 @@ struct FakeState {
     errors: HashMap<String, &'static str>,
     /// `GetManagedObjects` calls answered.
     managed_served: u32,
+    /// When each `GetManagedObjects` was answered.
+    managed_at: Vec<std::time::Instant>,
     /// `GetAll` calls answered, as `(path, interface)`.
     get_all: Vec<(String, String)>,
     /// Give up `org.bluez` right after answering the `GetAll` that brings
@@ -278,6 +284,19 @@ struct FakeBluez {
 }
 
 async fn fake_bluez(address: &str, objects: HashMap<String, Ifaces>) -> FakeBluez {
+    let fake = serve_bluez(address, objects).await;
+    fake.conn
+        .request_name("org.bluez")
+        .await
+        .expect("own org.bluez");
+    fake
+}
+
+/// A connection that answers as [`fake_bluez`] does, and owns nothing yet.
+/// Its responder adds no match rule; zbus's `request_name` adds two
+/// (`NameAcquired`, `NameLost`), so a broker that refuses every rule needs
+/// [`FakeBluez::take_name_bare`] instead.
+async fn serve_bluez(address: &str, objects: HashMap<String, Ifaces>) -> FakeBluez {
     let conn = zbus::connection::Builder::address(address)
         .build()
         .await
@@ -303,6 +322,7 @@ async fn fake_bluez(address: &str, objects: HashMap<String, Ifaces>) -> FakeBlue
                     let reply: HashMap<OwnedObjectPath, Ifaces> = {
                         let mut st = task_state.lock().expect("fake state");
                         st.managed_served += 1;
+                        st.managed_at.push(std::time::Instant::now());
                         st.objects
                             .iter()
                             .map(|(p, i)| {
@@ -360,7 +380,6 @@ async fn fake_bluez(address: &str, objects: HashMap<String, Ifaces>) -> FakeBlue
             answered_tx.send_modify(|n| *n += 1);
         }
     });
-    conn.request_name("org.bluez").await.expect("own org.bluez");
     FakeBluez {
         conn,
         state,
@@ -368,7 +387,48 @@ async fn fake_bluez(address: &str, objects: HashMap<String, Ifaces>) -> FakeBlue
     }
 }
 
+/// `DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER`.
+const PRIMARY_OWNER: u32 = 1;
+
+/// `DBUS_REQUEST_NAME_REPLY_IN_QUEUE`.
+const IN_QUEUE: u32 = 2;
+
 impl FakeBluez {
+    /// Ask for `org.bluez` with a bare `RequestName` and no flags, which adds
+    /// no match rule: the broker makes this connection its owner, or, while
+    /// another one owns it, queues it to take over when that one lets go, in
+    /// one step and with no moment in between without an owner. zbus's
+    /// `release_name` gives up only what its `request_name` took, so this one
+    /// is let go with [`Self::release_name_bare`].
+    async fn take_name_bare(&self) -> u32 {
+        let reply = self
+            .conn
+            .call_method(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                Some("org.freedesktop.DBus"),
+                "RequestName",
+                &("org.bluez", 0_u32),
+            )
+            .await
+            .expect("RequestName org.bluez");
+        reply.body().deserialize().expect("RequestName's reply")
+    }
+
+    /// Give up what [`Self::take_name_bare`] took.
+    async fn release_name_bare(&self) {
+        self.conn
+            .call_method(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                Some("org.freedesktop.DBus"),
+                "ReleaseName",
+                &("org.bluez",),
+            )
+            .await
+            .expect("ReleaseName org.bluez");
+    }
+
     /// Wait until what bluez has answered satisfies `done`.
     async fn wait_for(&self, what: &str, done: impl Fn(&FakeState) -> bool) {
         let mut answered = self.answered.clone();
@@ -481,12 +541,18 @@ fn device(address: &str, alias: &str, connected: bool, battery: Option<u8>) -> I
 
 /// `n` scanned devices under the adapter, with the adapter.
 fn adapter_with_devices(n: u8) -> HashMap<String, Ifaces> {
+    adapter_with_named_devices(n, "Device")
+}
+
+/// [`adapter_with_devices`], each device's alias `"<name> NN"`: the same
+/// objects at the same paths, as another bluetoothd would read them.
+fn adapter_with_named_devices(n: u8, name: &str) -> HashMap<String, Ifaces> {
     let mut objects = HashMap::from([(ADAPTER.to_owned(), adapter())]);
     for i in 0..n {
         let address = format!("10:00:00:00:00:{i:02X}");
         objects.insert(
             format!("{ADAPTER}/dev_{}", address.replace(':', "_")),
-            device(&address, &format!("Device {i:02}"), false, None),
+            device(&address, &format!("{name} {i:02}"), false, None),
         );
     }
     objects
@@ -1583,5 +1649,490 @@ async fn r8_the_supervised_loop_waits_for_bluetoothd_and_does_not_poll() {
         "the control: a plain snapshot starts bluetoothd ({:?})",
         plain.err()
     );
+    println!("{CHILD_OK} {}", test_name(TEST));
+}
+
+// ── R9–R11: the owner rule refused (#1736) ──────────────────────────────────
+
+/// The match rules a watch of [`adapter_with_devices`]`(2)` holds on the
+/// shell's connection, which R9 and R10 make the broker's per-connection
+/// limit, so the first connection has room for every one of them:
+///
+/// - `listen`'s owner rule, `NameOwnerChanged` on the bus itself: one rule
+///   (the probe the tests hold is the same rule, which zbus sends once);
+/// - zbus's own `NameOwnerChanged(arg0=org.bluez)`, which it adds ahead of a
+///   subscription to a well-known name to follow its owner, and shares
+///   between every subscription to `org.bluez`: one;
+/// - the fold's three top-level rules, and one per device: five.
+///
+/// `hytte-bus`'s `tests/rule_lost.rs` measured the per-name costs. The fake
+/// bluetoothd has its own connection, and so its own room.
+const WATCH_RULES: u32 = 7;
+
+/// Upper bound on a refused rule landing once the broker has room. The
+/// subscription task retries on `hytte-bus`'s ramp, whose ceiling is 30 s, so
+/// the attempt that lands can come that long after the room does; [`BUDGET`]
+/// on top of it is the guard.
+const LANDING: Duration = Duration::from_secs(30).saturating_add(BUDGET);
+
+/// Spend `conn`'s last free match rule on a filler, and check a second rule
+/// is refused, as `hytte-bus`'s `tests/rule_lost.rs` does: a rule with a
+/// member nothing emits, distinct from any the shell adds, since zbus sends
+/// one `AddMatch` per distinct rule per connection. That the filler lands is
+/// how a test knows `conn` held exactly the rules put on it; that the second
+/// is refused, that the broker enforces the limit.
+async fn use_up_quota(conn: &zbus::Connection) -> zbus::MessageStream {
+    let rule = |member: &str| {
+        format!("type='signal',interface='mov.vibec0re.test.Filler',member='{member}'")
+    };
+    let filler = zbus::MessageStream::for_match_rule(rule("Filler").as_str(), conn, None)
+        .await
+        .unwrap_or_else(|e| {
+            panic!(
+                "the filler was refused ({e}): the replacement connection holds more rules than \
+                 were put on it"
+            )
+        });
+    assert!(
+        zbus::MessageStream::for_match_rule(rule("Overflow").as_str(), conn, None)
+            .await
+            .is_err(),
+        "a second rule was accepted, so the broker is not enforcing the limit"
+    );
+    filler
+}
+
+/// Put every rule the watch holds but its owner rule on `conn`, built as
+/// `hytte-bus` builds them (`Proxy::new_owned` + `receive_signal`), so the
+/// `MatchRule`s are equal and zbus counts the watch's own copies against
+/// these instead of sending `AddMatch` for them: zbus's
+/// `NameOwnerChanged(arg0=org.bluez)`, the fold's three top-level rules and
+/// one per device.
+///
+/// Each stream is drained on a task of its own for the rest of the test. A
+/// rule's stream shares one channel with every other copy of the rule on
+/// the connection, and zbus's reader waits on a full one, so a copy nobody
+/// reads would end up stalling the connection the watch reads too.
+async fn hold_every_rule_but_the_owners(
+    conn: &zbus::Connection,
+    devices: &[String],
+) -> Vec<tokio::task::JoinHandle<()>> {
+    const OBJECT_MANAGER: &str = "org.freedesktop.DBus.ObjectManager";
+    const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
+    let mut rules = vec![
+        ("/".to_owned(), OBJECT_MANAGER, "InterfacesAdded"),
+        ("/".to_owned(), OBJECT_MANAGER, "InterfacesRemoved"),
+        (ADAPTER.to_owned(), PROPERTIES, "PropertiesChanged"),
+    ];
+    rules.extend(
+        devices
+            .iter()
+            .map(|path| (path.clone(), PROPERTIES, "PropertiesChanged")),
+    );
+    let mut held = Vec::new();
+    for (path, iface, member) in rules {
+        let proxy = zbus::Proxy::new_owned(
+            conn.clone(),
+            "org.bluez".to_owned(),
+            path.clone(),
+            iface.to_owned(),
+        )
+        .await
+        .expect("a proxy on the replacement connection");
+        let mut stream = proxy
+            .receive_signal(member.to_owned())
+            .await
+            .unwrap_or_else(|e| panic!("{member} at {path} was refused on the replacement: {e}"));
+        held.push(tokio::spawn(async move {
+            while stream.next().await.is_some() {}
+        }));
+    }
+    held
+}
+
+/// What a reconnect onto a connection without room for the owner rule
+/// leaves the test holding ([`reconnect_without_room_for_the_owner_rule`]).
+struct NoRoom {
+    /// The drainers of the rules put on the replacement for the watch.
+    held: Vec<tokio::task::JoinHandle<()>>,
+    /// The rule that spends the replacement's last free one. Dropped with
+    /// `zbus::AsyncDrop`, it gives the room back.
+    filler: zbus::MessageStream,
+}
+
+/// The watch has every rule in on the shell's first connection: its
+/// handshake's resync and both devices' re-reads are served. Then the
+/// reconnect: a replacement connection, built the way the supervisor builds
+/// one, with every rule the watch holds but its owner rule already on it
+/// ([`hold_every_rule_but_the_owners`]) and its last free rule spent
+/// ([`use_up_quota`]), installed where the supervisor installs one. The
+/// hook drops the pool's lock before it bumps the epoch, but the connection
+/// is swapped first, so each rebuild the epoch starts finds the new
+/// connection: every rule but the owner rule is already there and lands
+/// with its marker, and the owner rule alone is refused (#1736).
+///
+/// Checked on the way: `probe`, a subscription to the owner rule, reads the
+/// rule as gone; the adapter's rule delivers on the new connection, so the
+/// refusal is the owner rule's alone; and the fold's first re-check has
+/// re-synced, about `BLUEZ_RECHECK` after the reconnect and well after the
+/// re-syncs its markers asked for, with the owner rule still out.
+async fn reconnect_without_room_for_the_owner_rule(
+    address: &str,
+    fake: &FakeBluez,
+    probe: &hytte_bus::SignalSubscription,
+    adapter_m: &Mutable<Option<super::Adapter>>,
+) -> NoRoom {
+    let devices: Vec<String> = fake
+        .state
+        .lock()
+        .expect("fake state")
+        .objects
+        .keys()
+        .filter(|path| path.as_str() != ADAPTER)
+        .cloned()
+        .collect();
+    fake.wait_for("the handshake's resync and every device's re-read", |st| {
+        st.managed_served >= 2 && st.get_all.len() >= devices.len()
+    })
+    .await;
+    tokio::time::timeout(BUDGET, probe.subscribed())
+        .await
+        .expect("the broker installs the owner rule on the first connection");
+
+    let replacement = hytte_bus::test_support::connect(address)
+        .await
+        .expect("build the replacement connection");
+    let held = hold_every_rule_but_the_owners(&replacement, &devices).await;
+    let filler = use_up_quota(&replacement).await;
+    let swapped = std::time::Instant::now();
+    hytte_bus::test_support::pooled(hytte_bus::BusKind::System)
+        .install_fresh_connection_for_test(replacement)
+        .await;
+    tokio::time::timeout(BUDGET, probe.unsubscribed())
+        .await
+        .expect("the owner rule never read as gone after the reconnect");
+
+    // The adapter's rule is back on the new connection.
+    let fk = fake;
+    until_seen(
+        "the adapter's PropertiesChanged on the new connection",
+        move || async move {
+            let invalidated: Vec<String> = Vec::new();
+            let _ = fk
+                .conn
+                .emit_signal(
+                    None::<zbus::names::BusName<'_>>,
+                    ADAPTER,
+                    "org.freedesktop.DBus.Properties",
+                    "PropertiesChanged",
+                    &(
+                        "org.bluez.Adapter1",
+                        HashMap::from([("Powered".to_owned(), v(false))]),
+                        invalidated,
+                    ),
+                )
+                .await;
+        },
+        || {
+            adapter_m
+                .get_cloned()
+                .is_some_and(|a: super::Adapter| !a.powered)
+        },
+    )
+    .await;
+
+    // The first re-check's re-sync.
+    fake.wait_for("the first re-check's re-sync", |st| {
+        st.managed_at
+            .iter()
+            .any(|at| *at >= swapped + super::BLUEZ_RECHECK / 2)
+    })
+    .await;
+    assert!(
+        !probe.is_subscribed(),
+        "the broker installed the owner rule on the new connection, so this test shows nothing"
+    );
+    NoRoom { held, filler }
+}
+
+/// Run the production `listen` on its own task, its log lines captured into
+/// `captured` (`WithSubscriber`, on whichever worker thread polls it).
+fn spawn_listen_logged(
+    adapter: &Mutable<Option<super::Adapter>>,
+    devices: &Mutable<Vec<Device>>,
+    captured: &hytte_config::test_support::Captured,
+) -> tokio::task::JoinHandle<Result<ListenEnd, anyhow::Error>> {
+    use tracing::instrument::WithSubscriber;
+    let (adapter, devices) = (adapter.clone(), devices.clone());
+    tokio::spawn(
+        async move {
+            let store = Arc::new(tokio::sync::RwLock::new(String::new()));
+            listen(&adapter, &devices, &store).await
+        }
+        .with_subscriber(tracing::Dispatch::new(captured.clone())),
+    )
+}
+
+/// How each "bluetoothd exited" line `captured` holds came: `Some("re-check")`
+/// from the fold's re-check, `None` from the owner stream's `Lost`.
+fn exits(captured: &hytte_config::test_support::Captured) -> Vec<Option<String>> {
+    captured
+        .events()
+        .into_iter()
+        .filter(|e| {
+            e.level == tracing::Level::INFO
+                && e.message.contains("bluetoothd exited (org.bluez has no owner)")
+        })
+        .map(|e| e.fields.get("via").cloned())
+        .collect()
+}
+
+/// A reconnect of the shell's own connection that costs the watch its owner
+/// rule, and a bus that refuses it on the new connection while it takes
+/// every other rule the watch holds: bluetoothd exiting then sends the watch
+/// no owner change and no marker, and the watch sees it at its next
+/// re-check, by asking the bus who owns `org.bluez` (#1736). Until #1736
+/// nothing asked, and the dead daemon's devices stayed on screen for the
+/// session.
+///
+/// How the broker refuses the owner rule alone:
+/// [`reconnect_without_room_for_the_owner_rule`].
+///
+/// **Falsification:** drop the fold's loss arm, or its re-check, and the
+/// watch never ends; ignore the re-check's "no owner" and it never ends
+/// either.
+#[tokio::test(flavor = "multi_thread")]
+async fn r9_an_owner_rule_lost_on_a_reconnect_still_sees_bluetoothd_exit() {
+    const TEST: &str = "r9_an_owner_rule_lost_on_a_reconnect_still_sees_bluetoothd_exit";
+    let Some(address) = in_child(TEST) else {
+        return run_in_child(
+            TEST,
+            BrokerConfig {
+                match_limit: Some(WATCH_RULES),
+                ..BrokerConfig::default()
+            },
+        )
+        .await;
+    };
+    let (captured, _guard) = hytte_config::test_support::capture();
+    let fake = fake_bluez(&address, adapter_with_devices(2)).await;
+    let probe = super::name_owner_changed();
+    let adapter_m = Mutable::new(None);
+    let devices_m = Mutable::new(Vec::new());
+    let watch = spawn_listen_logged(&adapter_m, &devices_m, &captured);
+    let no_room = reconnect_without_room_for_the_owner_rule(&address, &fake, &probe, &adapter_m).await;
+
+    // bluetoothd exits.
+    let released = std::time::Instant::now();
+    fake.conn
+        .release_name("org.bluez")
+        .await
+        .expect("release org.bluez");
+    let ended = tokio::time::timeout(BUDGET, watch).await;
+    let took = released.elapsed();
+    assert!(
+        matches!(ended, Ok(Ok(Ok(ListenEnd::DaemonExited)))),
+        "bluetoothd left with the owner rule out, and the watch did not end on it ({ended:?})"
+    );
+    assert!(
+        took < super::BLUEZ_RECHECK + Duration::from_secs(5),
+        "the exit was seen {took:?} after it: not at the next re-check"
+    );
+    assert_eq!(
+        exits(&captured),
+        [Some("re-check".to_owned())],
+        "the exit, said once, by the re-check"
+    );
+    assert!(
+        !probe.is_subscribed(),
+        "the owner rule landed meanwhile, so this test shows nothing"
+    );
+    drop(no_room);
+    println!("{CHILD_OK} {}", test_name(TEST));
+}
+
+/// The same reconnect, and bluetoothd changing hands while the owner rule is
+/// out: the next re-check finds another owner and re-syncs, and the list
+/// follows the new daemon's devices (#1736). Then the broker has room again:
+/// the owner rule lands behind its marker, the watch stops re-checking, and
+/// bluetoothd exiting reaches it through the rule.
+///
+/// The new bluetoothd queues for `org.bluez` before the old one lets go
+/// ([`FakeBluez::take_name_bare`]), so the name changes hands with no moment
+/// in between without an owner that a re-check could land in. Its devices
+/// are the old one's, at the same paths, under other names: a list that
+/// shows those names was read from it.
+///
+/// **Falsification:** ask whether `org.bluez` has an owner instead of who it
+/// is, or ignore an answer naming another owner, and the list keeps the old
+/// daemon's names; stay on the timer once the rule is back and the exit is
+/// said by the re-check.
+#[tokio::test(flavor = "multi_thread")]
+async fn r10_an_owner_rule_lost_on_a_reconnect_still_sees_bluetoothd_change_hands() {
+    const TEST: &str = "r10_an_owner_rule_lost_on_a_reconnect_still_sees_bluetoothd_change_hands";
+    let Some(address) = in_child(TEST) else {
+        return run_in_child(
+            TEST,
+            BrokerConfig {
+                match_limit: Some(WATCH_RULES),
+                ..BrokerConfig::default()
+            },
+        )
+        .await;
+    };
+    let (captured, _guard) = hytte_config::test_support::capture();
+    let fake = fake_bluez(&address, adapter_with_devices(2)).await;
+    let probe = super::name_owner_changed();
+    let adapter_m = Mutable::new(None);
+    let devices_m = Mutable::new(Vec::new());
+    let watch = spawn_listen_logged(&adapter_m, &devices_m, &captured);
+    let no_room = reconnect_without_room_for_the_owner_rule(&address, &fake, &probe, &adapter_m).await;
+
+    // bluetoothd changes hands.
+    let next = serve_bluez(&address, adapter_with_named_devices(2, "Renamed")).await;
+    assert_eq!(
+        next.take_name_bare().await,
+        IN_QUEUE,
+        "the next bluetoothd queues for the name"
+    );
+    let changed = std::time::Instant::now();
+    fake.conn
+        .release_name("org.bluez")
+        .await
+        .expect("release org.bluez");
+    let followed = wait_rows(
+        &devices_m,
+        &[("Renamed 00", false, None), ("Renamed 01", false, None)],
+    )
+    .await;
+    let took = changed.elapsed();
+    assert!(
+        followed.is_ok(),
+        "the list never followed the new bluetoothd: last published {followed:?}"
+    );
+    assert!(
+        took < super::BLUEZ_RECHECK + Duration::from_secs(5),
+        "the change of hands was seen {took:?} after it: not at the next re-check"
+    );
+    assert!(
+        !probe.is_subscribed(),
+        "the owner rule landed meanwhile, so the change may have come through it"
+    );
+    assert!(!watch.is_finished(), "the watch ended: {:?}", watch.await);
+
+    // The broker has room again: the rule lands behind its marker, and the
+    // watch reads it in again.
+    tokio::time::timeout(BUDGET, zbus::AsyncDrop::async_drop(no_room.filler))
+        .await
+        .expect("the filler's RemoveMatch");
+    let back = tokio::time::timeout(LANDING, async {
+        while !captured
+            .events()
+            .iter()
+            .any(|e| e.message.contains("installed the NameOwnerChanged rule again"))
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(
+        back.is_ok(),
+        "the watch never read the owner rule as back once the broker had room"
+    );
+
+    // bluetoothd exits, through the rule.
+    next.release_name_bare().await;
+    let ended = tokio::time::timeout(BUDGET, watch).await;
+    assert!(
+        matches!(ended, Ok(Ok(Ok(ListenEnd::DaemonExited)))),
+        "bluetoothd left with the owner rule back, and the watch did not end on it ({ended:?})"
+    );
+    assert_eq!(
+        exits(&captured),
+        [None],
+        "the exit, said once, by the owner stream"
+    );
+    drop(no_room.held);
+    println!("{CHILD_OK} {}", test_name(TEST));
+}
+
+/// A bus that refuses the owner rule from the start (a limit of 0, every rule
+/// refused): the supervised loop's wait for bluetoothd and the watch's
+/// snapshot each go out past their first wait's `BLUEZ_RECHECK` deadline,
+/// the running bluetoothd's devices are published, and its exit is seen at a
+/// re-check (#1736). Until #1736 both first waits had no deadline: on such a
+/// bus `wait_for_bluez` never returned, and a `listen` reached any other way
+/// never published anything.
+///
+/// The release waits for the fold's first re-check to have re-synced: every
+/// read before it (the snapshot, `arm_once_subscribed`'s overdue resync and
+/// that re-sync) has then been served, so the only thing left to see the
+/// exit is the next re-check.
+///
+/// **Falsification:** drop `wait_for_bluez_with`'s `OwnerRule` and the wait
+/// never returns; drop `listen`'s and nothing is published; drop the fold's
+/// re-check and the watch never ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn r11_a_bus_that_refuses_the_owner_rule_from_the_start_is_watched_on_the_timer() {
+    const TEST: &str = "r11_a_bus_that_refuses_the_owner_rule_from_the_start_is_watched_on_the_timer";
+    let Some(address) = in_child(TEST) else {
+        return run_in_child(
+            TEST,
+            BrokerConfig {
+                match_limit: Some(0),
+                ..BrokerConfig::default()
+            },
+        )
+        .await;
+    };
+    let (captured, _guard) = hytte_config::test_support::capture();
+    let fake = serve_bluez(&address, adapter_with_devices(2)).await;
+    assert_eq!(
+        fake.take_name_bare().await,
+        PRIMARY_OWNER,
+        "the scripted bluez owns org.bluez"
+    );
+    let probe = super::name_owner_changed();
+
+    // The supervised loop's wait for bluetoothd.
+    let started = std::time::Instant::now();
+    tokio::time::timeout(BUDGET, super::wait_for_bluez(Duration::ZERO))
+        .await
+        .expect("the wait never asked without the owner rule");
+    let waited = started.elapsed();
+    assert!(
+        waited >= super::BLUEZ_RECHECK.saturating_sub(Duration::from_millis(100)),
+        "the wait asked after {waited:?}, so it did not wait for the rule: this test shows nothing"
+    );
+
+    // Then the watch.
+    let adapter_m = Mutable::new(None);
+    let devices_m = Mutable::new(Vec::new());
+    let watch = spawn_listen_logged(&adapter_m, &devices_m, &captured);
+    wait_published(&devices_m, 2).await;
+    fake.wait_for("the fold's first re-check's re-sync", |st| {
+        st.managed_served >= 3
+    })
+    .await;
+    assert!(
+        !probe.is_subscribed(),
+        "the broker installed the owner rule, so this test shows nothing"
+    );
+
+    // bluetoothd exits.
+    let released = std::time::Instant::now();
+    fake.release_name_bare().await;
+    let ended = tokio::time::timeout(BUDGET, watch).await;
+    let took = released.elapsed();
+    assert!(
+        matches!(ended, Ok(Ok(Ok(ListenEnd::DaemonExited)))),
+        "bluetoothd left on a bus that refuses the owner rule, and the watch did not end on it \
+         ({ended:?})"
+    );
+    assert!(
+        took < super::BLUEZ_RECHECK + Duration::from_secs(5),
+        "the exit was seen {took:?} after it: not at the next re-check"
+    );
+    assert_eq!(exits(&captured), [Some("re-check".to_owned())]);
     println!("{CHILD_OK} {}", test_name(TEST));
 }

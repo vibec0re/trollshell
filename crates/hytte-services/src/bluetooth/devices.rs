@@ -3,7 +3,7 @@
 
 use super::parse::{parse_adapter_props, parse_device_props, prop_bool, prop_str, property};
 use super::types::{Adapter, Device};
-use crate::handshake::{Handshake, subscribe_then_snapshot};
+use crate::handshake::{Handshake, RuleWatch, subscribe_then_snapshot};
 use futures_signals::signal::Mutable;
 use futures_util::{Stream, StreamExt};
 use hytte_bus::{BusError, BusKind, SignalItem, SignalSubscription};
@@ -225,14 +225,16 @@ pub(super) async fn listen(
     // `SignalsBuilder::start` installs its match rule from a spawned task,
     // so `subscribe_then_snapshot` waits for the bus to have it before it
     // asks for the snapshot: `GetManagedObjects` is sent after the `AddMatch`
-    // was answered. The wait has no deadline. With the system bus down it
-    // stays here, where the snapshot would have failed into the supervised
-    // loop's backoff, and resumes when the subscription is back.
-    let ((owner_sub, owner_items), managed) = subscribe_then_snapshot(
+    // was answered. The wait gives up after `BLUEZ_RECHECK` (`OwnerRule`,
+    // #1736): until then it had no deadline, so a bus that refused this one
+    // rule kept the panel empty for good with bluetoothd running. Past the
+    // deadline the snapshot goes out without the rule, and the fold asks
+    // the bus for bluetoothd's owner on a timer until the rule lands.
+    let ((owner_rule, owner_items), managed) = subscribe_then_snapshot(
         || {
             let sub = name_owner_changed();
             let items = sub.items();
-            (sub, items)
+            (OwnerRule::new(sub, "the device watch"), items)
         },
         get_managed_objects,
     )
@@ -274,10 +276,10 @@ pub(super) async fn listen(
 
     // ── Signal subscriptions ──────────────────────────────────────────────────
 
-    let end = event_loop(&state, &adapter_path, owner_items).await;
+    let end = event_loop(&state, &adapter_path, &owner_rule, owner_items).await;
     // The owner stream ends when its last subscription handle goes, so the
     // handle has to outlive the loop that reads it.
-    drop(owner_sub);
+    drop(owner_rule);
     end
 }
 
@@ -391,6 +393,13 @@ fn on_owner_item(item: SignalItem, wake: &ResyncWake) -> Option<ListenEnd> {
 
 /// How often [`wait_for_bluez`] asks the bus again without having been woken.
 /// It is a backstop; the wake is the `NameOwnerChanged` for the new owner.
+///
+/// Since #1736 it is also how long each first wait for the owner rule lasts
+/// ([`OwnerRule`]), and how often the fold asks the bus who owns `org.bluez`
+/// while the rule is out ([`fold`]'s "A rule that goes"). 10 s is long next
+/// to the rule's own `AddMatch` (`hytte-bus` retries it from 250 ms), so on
+/// a bus that installs the rule it is in, or back behind its marker, long
+/// before anything is due.
 const BLUEZ_RECHECK: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Sleep `backoff`, then wait until `org.bluez` has an owner again, without
@@ -421,11 +430,15 @@ const BLUEZ_RECHECK: std::time::Duration = std::time::Duration::from_secs(10);
 /// waited out the [`BLUEZ_RECHECK`] re-ask. That re-ask now covers a
 /// `NameHasOwner` that failed, and a wake lost behind a marker.
 ///
-/// The wait for the rule has no deadline. With the system bus down it stays
-/// there, where the question would have failed as long. The rule is the same
-/// one [`listen`]'s owner subscription installs next (and the pairing agent
-/// holds for the process's life), so a bus that refuses it would park
-/// `listen` in the same wait.
+/// The wait for the rule gives up after [`BLUEZ_RECHECK`] ([`OwnerRule`],
+/// #1736), with one `warn!`, and the question goes out without the rule.
+/// Until then it had no deadline, so a bus that refused the rule (the same
+/// one [`listen`]'s owner subscription installs next, and the pairing agent
+/// holds for the process's life) parked the device watch here for good: a
+/// bluetoothd that was running, or started later, was never picked up.
+/// Without the rule, nothing wakes the wait, and the [`BLUEZ_RECHECK`]
+/// re-ask is what finds the owner. With the system bus down the question
+/// then fails every [`BLUEZ_RECHECK`], at `debug!`, where it used to wait.
 pub(super) async fn wait_for_bluez(backoff: std::time::Duration) {
     wait_for_bluez_with(
         backoff,
@@ -445,10 +458,11 @@ pub(super) async fn wait_for_bluez(backoff: std::time::Duration) {
 /// without a bus under paused time.
 ///
 /// Sleeps `backoff`, then subscribes (`subscribe`, which takes the receiver
-/// too), waits for the bus to have the match rule, then asks `has_owner`,
-/// and returns on the first `Ok(true)`. Otherwise waits for the next sign
-/// that bluetoothd may be back ([`next_bluez_owner`]) or `recheck`,
-/// whichever comes first, and asks again.
+/// too), waits for the bus to have the match rule, for at most
+/// [`BLUEZ_RECHECK`] ([`OwnerRule`]), then asks `has_owner`, and returns on
+/// the first `Ok(true)`. Otherwise waits for the next sign that bluetoothd
+/// may be back ([`next_bluez_owner`]) or `recheck`, whichever comes first,
+/// and asks again.
 async fn wait_for_bluez_with<H, S, A, F>(
     backoff: std::time::Duration,
     subscribe: impl FnOnce() -> (H, S),
@@ -463,8 +477,14 @@ async fn wait_for_bluez_with<H, S, A, F>(
     tokio::time::sleep(backoff).await;
     // The handle has to outlive the loop: its stream ends when the last
     // handle goes.
-    let ((_owner_sub, mut items), mut answer) =
-        subscribe_then_snapshot(subscribe, &has_owner).await;
+    let ((_owner_rule, mut items), mut answer) = subscribe_then_snapshot(
+        || {
+            let (sub, items) = subscribe();
+            (OwnerRule::new(sub, "the wait for bluetoothd"), items)
+        },
+        &has_owner,
+    )
+    .await;
     loop {
         match answer {
             Ok(true) => return,
@@ -509,6 +529,252 @@ pub(super) async fn bluez_has_owner() -> Result<bool, hytte_bus::BusError> {
         .args(("org.bluez".to_string(),))
         .send::<bool>()
         .await
+}
+
+/// Ask the bus who owns `org.bluez`: the owner's unique name, or `None` when
+/// nobody does (`NameHasNoOwner`). Answered by the bus itself, so, like
+/// [`bluez_has_owner`], it activates nothing.
+///
+/// The fold's question while its owner rule is out ([`OwnerRecheck`],
+/// #1736). It asks for the name rather than whether there is one because a
+/// bluetoothd that changes hands between two questions is an owner change
+/// too, and `NameHasOwner` answers `true` on both sides of it: the new
+/// daemon's devices would never replace the old one's. The two cost the
+/// same round trip to the bus.
+async fn bluez_owner() -> Result<Option<String>, BusError> {
+    let owner = hytte_bus::call(BusKind::System, "org.freedesktop.DBus")
+        .at_path("/org/freedesktop/DBus")
+        .iface("org.freedesktop.DBus")
+        .method("GetNameOwner")
+        .args(("org.bluez".to_string(),))
+        .send::<String>()
+        .await;
+    match owner {
+        Ok(owner) => Ok(Some(owner)),
+        Err(e) if e.is_no_owner() => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// bluetoothd's owner subscription ([`name_owner_changed`]), with the first
+/// wait for its match rule bounded by [`BLUEZ_RECHECK`] (#1736), and whether
+/// the rule has ever landed as far as the watch has seen.
+///
+/// [`listen`] and [`wait_for_bluez`] each wait for the rule before their
+/// first question ([`subscribe_then_snapshot`], #1551). Until #1736 neither
+/// wait had a deadline, so on a bus that refused this one rule (past its
+/// match-rule quota, or by policy) the device watch stopped in one of them
+/// for good: in `listen`, with bluetoothd running and no device list at all;
+/// in `wait_for_bluez`, never noticing a bluetoothd that started. Past the
+/// deadline each question now goes out without the rule, with one `warn!`,
+/// the shape networkd's watches took in #1713's review.
+///
+/// What the fold does while the rule is out is its own: see [`fold`]'s "A
+/// rule that goes". It reads [`Self::has_landed`] to tell a rule that never
+/// landed by the deadline, whose late landing is a hole of its own, from one
+/// a reconnect cost, whose return comes behind a marker.
+struct OwnerRule<H> {
+    sub: H,
+    /// Which wait this is, for the log lines.
+    watch: &'static str,
+    /// Whether the bus has installed the rule at least once, as far as the
+    /// watch has seen: by the deadline, or since ([`Self::land`]).
+    landed: std::sync::atomic::AtomicBool,
+}
+
+impl<H> OwnerRule<H> {
+    fn new(sub: H, watch: &'static str) -> Self {
+        Self {
+            sub,
+            watch,
+            landed: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Whether the rule has landed, by the deadline or since.
+    fn has_landed(&self) -> bool {
+        self.landed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Record that the rule is in, and say whether this is its first
+    /// landing: one that comes with no `Resubscribed` marker, since
+    /// `hytte-bus` sends one only for a rule that was in before.
+    fn land(&self) -> bool {
+        !self.landed.swap(true, std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl<H: Handshake> OwnerRule<H> {
+    /// Resolves while the rule is in, with no deadline: the subscription's
+    /// own handshake, which this type's [`Handshake`] impl bounds.
+    fn installed(&self) -> impl Future<Output = ()> {
+        self.sub.subscribed()
+    }
+}
+
+impl<H: RuleWatch> OwnerRule<H> {
+    /// Resolves while the rule is out ([`RuleWatch::unsubscribed`]).
+    /// Level-triggered: [`fold`] arms it only while it reads the rule as in.
+    fn out(&self) -> impl Future<Output = ()> {
+        self.sub.unsubscribed()
+    }
+}
+
+impl<H: Handshake> Handshake for OwnerRule<H> {
+    /// The rule, or [`BLUEZ_RECHECK`], whichever comes first.
+    async fn subscribed(&self) {
+        if tokio::time::timeout(BLUEZ_RECHECK, self.sub.subscribed())
+            .await
+            .is_ok()
+        {
+            self.land();
+        } else {
+            tracing::warn!(
+                watch = self.watch,
+                deadline = ?BLUEZ_RECHECK,
+                "bluetooth: the bus has not installed the NameOwnerChanged rule; asking \
+                 without it, and asking again every deadline until it does"
+            );
+        }
+    }
+}
+
+/// [`fold`]'s fallback while its owner rule is out (#1736): when it next asks
+/// the bus who owns `org.bluez` ([`FoldBus::bluez_owner`]), and the owner
+/// the last answer of this outage found.
+///
+/// Each outage starts with no owner known. The rule went (or never came)
+/// with an owner change possibly unseen, and the watch never learnt the
+/// owner its snapshot came from (the rule told it of changes instead), so
+/// the first owner found is re-synced from, once. Every later answer is
+/// compared with the one before it.
+#[derive(Debug)]
+struct OwnerRecheck {
+    /// When the next question is due.
+    due: tokio::time::Instant,
+    /// The owner the last answer of this outage found.
+    owner: Option<String>,
+}
+
+/// What one answer to [`OwnerRecheck`]'s question means for the watch,
+/// which acts on it as on the owner change it stands for ([`on_owner_item`]).
+#[derive(Debug)]
+enum Rechecked {
+    /// Nobody owns `org.bluez`: bluetoothd exited, as an owner `Lost` says.
+    /// End the watch.
+    Exited,
+    /// The first owner this outage found. Re-sync once: the watch cannot
+    /// tell whether it is the bluetoothd its state came from.
+    First,
+    /// An owner other than the last answer's: bluetoothd changed hands, as
+    /// an owner `Appeared` says. Re-sync.
+    NewOwner,
+    /// The owner the last answer found. Nothing to do.
+    Same,
+    /// The bus did not answer. Ask again at the next re-check.
+    Unanswered(BusError),
+}
+
+impl OwnerRecheck {
+    /// A fallback that asks first [`BLUEZ_RECHECK`] from now.
+    fn new() -> Self {
+        Self {
+            due: tokio::time::Instant::now() + BLUEZ_RECHECK,
+            owner: None,
+        }
+    }
+
+    /// [`Self::new`], for a rule the fold has just seen go, said at `debug!`:
+    /// every reconnect of the shell's own connection takes the rule down for
+    /// a moment, and on an ordinary one it is back long before the first
+    /// question. A bus that refuses it says so itself, through `hytte-bus`'s
+    /// `warn!` for the failed subscription.
+    fn after_loss() -> Self {
+        tracing::debug!(
+            every = ?BLUEZ_RECHECK,
+            "bluetooth: the bus has lost the NameOwnerChanged rule; asking who owns org.bluez \
+             on a timer until it is back"
+        );
+        Self::new()
+    }
+
+    /// Fold one answer in, and time the next question from now, so a slow
+    /// answer is not followed by a second one at once.
+    fn answered(&mut self, answer: Result<Option<String>, BusError>) -> Rechecked {
+        self.due = tokio::time::Instant::now() + BLUEZ_RECHECK;
+        match answer {
+            Ok(None) => Rechecked::Exited,
+            Ok(Some(owner)) => match self.owner.replace(owner) {
+                None => Rechecked::First,
+                Some(last) if self.owner.as_ref() == Some(&last) => Rechecked::Same,
+                Some(_) => Rechecked::NewOwner,
+            },
+            Err(e) => Rechecked::Unanswered(e),
+        }
+    }
+}
+
+/// The fold's re-check, while its owner rule is out (#1736): ask the bus who
+/// owns `org.bluez` and act on the answer as on the owner change it stands
+/// for ([`Rechecked`]). `Some` ends the watch with that.
+///
+/// The question is awaited alone, as every read in the fold is (#1657): a
+/// `select!` drops its other arms' futures before it runs an arm's handler.
+async fn recheck_owner<B: FoldBus>(
+    bus: &B,
+    fallback: &mut OwnerRecheck,
+    resync_tx: &ResyncWake,
+) -> Option<ListenEnd> {
+    let answer = bus.bluez_owner().await;
+    match fallback.answered(answer) {
+        Rechecked::Exited => {
+            // The same line as the owner stream's `Lost`, said once.
+            tracing::info!(via = "re-check", "bluetoothd exited (org.bluez has no owner)");
+            return Some(ListenEnd::DaemonExited);
+        }
+        Rechecked::First => {
+            tracing::debug!(
+                owner = fallback.owner.as_deref(),
+                "bluetooth: asked who owns org.bluez without the NameOwnerChanged rule; \
+                 re-syncing once, since a change of hands before the answer reached nobody"
+            );
+            arm_resync(resync_tx, "org.bluez owner re-checked");
+        }
+        Rechecked::NewOwner => {
+            // The same line as the owner stream's `Appeared`.
+            tracing::info!(
+                via = "re-check",
+                owner = fallback.owner.as_deref(),
+                "org.bluez has a new owner; re-syncing devices"
+            );
+            arm_resync(resync_tx, "org.bluez new owner");
+        }
+        Rechecked::Same => {}
+        Rechecked::Unanswered(e) => tracing::debug!(
+            error = %e,
+            "bluetooth: asking who owns org.bluez failed; asking again at the next re-check"
+        ),
+    }
+    None
+}
+
+/// The owner rule is in again after the fold read it as out: arm a resync
+/// for a first landing, which comes with no marker, and nothing for a
+/// return after a loss, whose `Resubscribed` marker re-syncs ([`fold`]'s "A
+/// rule that goes").
+fn owner_rule_back<H>(owner_rule: &OwnerRule<H>, resync_tx: &ResyncWake) {
+    if owner_rule.land() {
+        tracing::info!(
+            "bluetooth: the bus has installed the NameOwnerChanged rule late; re-syncing, since \
+             an owner change before it reached nobody"
+        );
+        arm_resync(resync_tx, "owner rule installed late");
+    } else {
+        tracing::debug!(
+            "bluetooth: the bus has installed the NameOwnerChanged rule again; its marker \
+             re-syncs what the watch missed"
+        );
+    }
 }
 
 /// One message from a per-device forwarder to [`fold`], which is where the
@@ -593,9 +859,10 @@ where
 // ── The bus side of the fold ──────────────────────────────────────────────────
 
 /// What [`fold`] asks of the bus: the per-device subscriptions it makes as
-/// devices come and go, and the two reads it repairs itself with. A trait so
-/// a test can drive the fold's handlers with no bus; [`SystemBluez`] is the
-/// one production impl.
+/// devices come and go, the two reads it repairs itself with, and the
+/// question it asks while its owner rule is out (#1736). A trait so a test
+/// can drive the fold's handlers with no bus; [`SystemBluez`] is the one
+/// production impl.
 trait FoldBus {
     /// One device's `PropertiesChanged` subscription. Dropping it tears the
     /// subscription down ([`subscribe_device_props`]).
@@ -626,6 +893,9 @@ trait FoldBus {
         path: &str,
         iface: &'static str,
     ) -> impl Future<Output = Result<HashMap<String, OwnedVariant>, BusError>>;
+
+    /// Who owns `org.bluez`, asked of the bus ([`bluez_owner`]).
+    fn bluez_owner(&self) -> impl Future<Output = Result<Option<String>, BusError>>;
 }
 
 /// [`FoldBus`] on the system bus. Per-device subscriptions forward into the
@@ -660,6 +930,10 @@ impl FoldBus for SystemBluez {
         iface: &'static str,
     ) -> impl Future<Output = Result<HashMap<String, OwnedVariant>, BusError>> {
         get_all_props(path, iface)
+    }
+
+    fn bluez_owner(&self) -> impl Future<Output = Result<Option<String>, BusError>> {
+        bluez_owner()
     }
 }
 
@@ -794,14 +1068,17 @@ fn bluetooth_marker_or_event(
 ///
 /// `owner_items` is the `NameOwnerChanged` stream [`listen`] subscribed to
 /// before its snapshot, so an owner change made while that snapshot was
-/// being taken is already queued here.
-async fn event_loop<S>(
+/// being taken is already queued here. `owner_rule` is that stream's
+/// subscription, which the fold watches for its rule going (#1736).
+async fn event_loop<S, W>(
     state: &State,
     adapter_path: &str,
+    owner_rule: &OwnerRule<W>,
     owner_items: S,
 ) -> Result<ListenEnd, anyhow::Error>
 where
     S: Stream<Item = SignalItem> + Unpin,
+    W: RuleWatch,
 {
     // Device-level `PropertiesChanged` and re-read requests, forwarded from
     // the per-device subscriptions (added/removed as devices appear and
@@ -832,6 +1109,7 @@ where
         state,
         adapter_path,
         &bus,
+        owner_rule,
         FoldStreams {
             owner: owner_items,
             added,
@@ -940,11 +1218,60 @@ struct FoldQueues {
 /// after its own object's removal, the add's re-read heals by dropping the
 /// device.
 ///
+/// # A rule that goes (#1736)
+///
+/// bluetoothd's owner reaches the fold only through `owner_rule`'s match
+/// rule. While that rule is out, an owner change reaches nobody: bluetoothd
+/// exiting goes unseen and the dead daemon's devices stay on screen, and a
+/// bluetoothd that changes hands leaves the old one's state there. The rule
+/// is out before it first lands, which [`listen`] waits for only until
+/// [`BLUEZ_RECHECK`] ([`OwnerRule`]), and again from the moment a reconnect
+/// of the shell's own connection costs it until the bus installs it on the
+/// new connection, which a bus past its match-rule quota, or a policy, may
+/// refuse for good (#1710). Until #1736 the fold was told neither: no owner
+/// change and no marker came, and nothing asked.
+///
+/// So the fold follows the rule's state, the design's rule for a consumer
+/// of `hytte-bus`'s rule state: losing the rule switches on a fallback, and
+/// is not itself a hole to re-read.
+///
+/// - **With the rule in**, it also waits for the rule to go
+///   ([`OwnerRule::out`]). Nothing else changes: no timer is armed and
+///   nothing is asked.
+/// - **With the rule out**, it waits for the rule to come back
+///   ([`OwnerRule::installed`]), and every [`BLUEZ_RECHECK`] asks the bus
+///   who owns `org.bluez` ([`OwnerRecheck`]), acting on the answer as on the
+///   owner change it stands for ([`on_owner_item`]): no owner ends the watch
+///   as a `Lost` does ([`ListenEnd::DaemonExited`]), and an owner other than
+///   the last answer's arms the resync an `Appeared` does. The first answer
+///   of an outage arms that resync too, since nothing says whether
+///   bluetoothd changed hands before it. A question the bus does not answer
+///   is asked again at the next re-check. Each question goes to the bus, not
+///   to `org.bluez`, so it starts nothing.
+/// - **The rule coming back after a loss arms nothing of its own.**
+///   `hytte-bus` queues a `Resubscribed` marker ahead of every rebuild of a
+///   rule that was in, so the marker is waiting by the time the rule reads
+///   as in again, and the marker is what re-syncs. Only a **first** landing,
+///   one that missed [`listen`]'s deadline, comes with no marker: an owner
+///   change between the snapshot and it reached nobody, so it arms the
+///   resync itself.
+///
+/// The loss is a state, not an event, and both waits read it rather than an
+/// edge, so the loop arms the wait for the rule to go only while it reads
+/// the rule as in, and the wait for it to come back only while it reads it
+/// as out (the "In a loop" rule of
+/// [`SignalSubscription::unsubscribed`](hytte_bus::SignalSubscription::unsubscribed)).
+/// Armed on every pass, the first would resolve at once on every pass for
+/// the whole outage. A loss and a return that both land while the loop is
+/// busy elsewhere are missed, and cost nothing: the return's marker
+/// re-syncs. On an ordinary reconnect the rule is back well inside the
+/// first [`BLUEZ_RECHECK`], so the loss costs no call either.
+///
 /// # Arm order (#1647 review)
 ///
 /// The loop is `biased`: each turn it takes the first ready arm in this
-/// order, owner, `InterfacesRemoved`, `InterfacesAdded`, adapter, resync,
-/// device messages.
+/// order, owner, the owner rule's moves and its re-check (#1736),
+/// `InterfacesRemoved`, `InterfacesAdded`, adapter, resync, device messages.
 ///
 /// - **The owner comes first** so a `Lost` that is already queued wins over
 ///   everything else that is. A resync and a device re-read are calls to
@@ -958,6 +1285,12 @@ struct FoldQueues {
 ///   fold's reads are sent `no_auto_start()` too ([`SystemBluez`], #1551):
 ///   such a read is refused by the bus, and the `Lost` behind it ends the
 ///   watch.
+/// - **The owner rule's arms next**, above every arm that calls `org.bluez`
+///   or can come fast: they are a state change each, and the re-check is one
+///   question to the bus every [`BLUEZ_RECHECK`], whose "no owner" answer
+///   should win over a queued read as a queued `Lost` does. The rule coming
+///   back sits above the re-check, so a re-check falling due together with
+///   the rule's return is not asked.
 /// - **Removal before addition**, for the mis-order above.
 /// - **The resync before the device messages**, because the device messages
 ///   are the one source that can come fast (every device's
@@ -968,20 +1301,24 @@ struct FoldQueues {
 /// turn. Each turn takes one item and does a bounded piece of work; the four
 /// signal arms are low-rate bus signals whose receivers are bounded (an
 /// overrun becomes one `Lagged` marker, which only arms the resync); the
-/// resync queue is drained whole on each turn and refilled only by markers,
-/// a new owner and a re-announced adapter. So an arm waits for the backlog
-/// queued above it, not for a stream, and the only stream that could keep
-/// the arms above it busy is at the bottom.
-async fn fold<B, O, S>(
+/// owner rule's arms are ready once per move of the rule, and its re-check
+/// once per [`BLUEZ_RECHECK`]; the resync queue is drained whole on each
+/// turn and refilled only by markers, a new owner and a re-announced
+/// adapter. So an arm waits for the backlog queued above it, not for a
+/// stream, and the only stream that could keep the arms above it busy is at
+/// the bottom.
+async fn fold<B, W, O, S>(
     state: &State,
     adapter_path: &str,
     bus: &B,
+    owner_rule: &OwnerRule<W>,
     streams: FoldStreams<O, S>,
     queues: FoldQueues,
     mut device_subs: HashMap<String, B::DeviceSub>,
 ) -> Result<ListenEnd, anyhow::Error>
 where
     B: FoldBus,
+    W: RuleWatch,
     O: Stream<Item = SignalItem> + Unpin,
     S: Stream<Item = SignalItem> + Unpin,
 {
@@ -996,8 +1333,13 @@ where
         resync_tx,
         mut resync_rx,
     } = queues;
+    // `Some` while the fold reads the owner rule as out: its fallback (see
+    // "A rule that goes"). A rule that missed `listen`'s deadline is out
+    // from the start.
+    let mut recheck = (!owner_rule.has_landed()).then(OwnerRecheck::new);
 
     loop {
+        let due = recheck.as_ref().map(|recheck| recheck.due);
         tokio::select! {
             // See "Arm order" above: the order of these arms is load-bearing.
             biased;
@@ -1006,6 +1348,31 @@ where
                 let Some(item) = item else { break; };
                 if let Some(end) = on_owner_item(item, &resync_tx) {
                     tracing::info!("bluetoothd exited (org.bluez has no owner)");
+                    return Ok(end);
+                }
+            }
+
+            // The rule going, waited for only while it reads as in. The
+            // blocks defer each wait until its arm is polled, so a disabled
+            // arm arms nothing.
+            () = async { owner_rule.out().await }, if recheck.is_none() => {
+                recheck = Some(OwnerRecheck::after_loss());
+            }
+
+            // The rule coming back, waited for only while it reads as out.
+            () = async { owner_rule.installed().await }, if recheck.is_some() => {
+                recheck = None;
+                owner_rule_back(owner_rule, &resync_tx);
+            }
+
+            () = async {
+                match due {
+                    Some(due) => tokio::time::sleep_until(due).await,
+                    None => std::future::pending().await,
+                }
+            }, if recheck.is_some() => {
+                let fallback = recheck.get_or_insert_with(OwnerRecheck::new);
+                if let Some(end) = recheck_owner(bus, fallback, &resync_tx).await {
                     return Ok(end);
                 }
             }
@@ -1862,6 +2229,117 @@ mod tests {
         }
     }
 
+    /// The same state read the other two ways `hytte-bus` publishes it: the
+    /// rule is in while the sender holds `true`, and out while it holds
+    /// `false`.
+    impl RuleWatch for Lands {
+        fn unsubscribed(&self) -> impl Future<Output = ()> {
+            let mut installed = self.0.clone();
+            async move {
+                installed
+                    .wait_for(|installed| !*installed)
+                    .await
+                    .expect("the test holds every rule's sender");
+            }
+        }
+
+        fn is_subscribed(&self) -> bool {
+            *self.0.borrow()
+        }
+    }
+
+    /// An owner rule that is in and stays so, as on a healthy bus.
+    struct Installed;
+
+    impl Handshake for Installed {
+        fn subscribed(&self) -> impl Future<Output = ()> {
+            std::future::ready(())
+        }
+    }
+
+    impl RuleWatch for Installed {
+        fn unsubscribed(&self) -> impl Future<Output = ()> {
+            std::future::pending()
+        }
+
+        fn is_subscribed(&self) -> bool {
+            true
+        }
+    }
+
+    /// The fold's owner rule for a test that is not about it: in, and seen
+    /// in by `listen`'s wait.
+    fn rule_in() -> OwnerRule<Installed> {
+        let rule = OwnerRule::new(Installed, "test");
+        rule.land();
+        rule
+    }
+
+    /// How many waits for the owner rule to go [`Counted`] lets the fold arm
+    /// before it fails the test. The fold arms one per pass with the rule
+    /// in, and the tests here make a handful of passes.
+    const ARM_LIMIT: u32 = 100;
+
+    /// [`Lands`] as the fold's owner rule, counting the waits for the rule to
+    /// go (`unsubscribed()`) the fold arms, and failing the test past
+    /// [`ARM_LIMIT`].
+    ///
+    /// The limit is what can see a busy loop at all. A fold that arms that
+    /// wait while the rule is out has it resolve at once, on every pass, for
+    /// the whole outage (`hytte-bus`'s "In a loop" rule). The loop wakes
+    /// itself as it does, so the runtime is never idle and paused time never
+    /// moves: no sleep in the test would end for an assertion to look at.
+    struct Counted {
+        rule: Lands,
+        armed: Cell<u32>,
+    }
+
+    impl Counted {
+        fn armed(&self) -> u32 {
+            self.armed.get()
+        }
+    }
+
+    impl Handshake for Counted {
+        fn subscribed(&self) -> impl Future<Output = ()> {
+            self.rule.subscribed()
+        }
+    }
+
+    impl RuleWatch for Counted {
+        fn unsubscribed(&self) -> impl Future<Output = ()> {
+            let armed = self.armed.get() + 1;
+            assert!(
+                armed <= ARM_LIMIT,
+                "the wait for the owner rule to go was armed {armed} times: a busy loop"
+            );
+            self.armed.set(armed);
+            self.rule.unsubscribed()
+        }
+
+        fn is_subscribed(&self) -> bool {
+            self.rule.is_subscribed()
+        }
+    }
+
+    /// The fold's owner rule, in while the returned sender holds `true`;
+    /// `landed` says whether `listen`'s wait saw it in by its deadline. The
+    /// test keeps the sender for as long as the fold runs.
+    fn moved_rule(landed: bool) -> (tokio::sync::watch::Sender<bool>, OwnerRule<Counted>) {
+        let (installed_tx, installed) = tokio::sync::watch::channel(landed);
+        let rule = OwnerRule::new(
+            Counted {
+                rule: Lands(installed),
+                armed: Cell::new(0),
+            },
+            "test",
+        );
+        if landed {
+            rule.land();
+        }
+        (installed_tx, rule)
+    }
+
     /// A top-level rule still missing at `FOLD_RULES_DEADLINE` does not hold
     /// the first resync back for good (#1651 review): one is armed then,
     /// without that rule, and one more once it lands. That resync is what
@@ -2034,6 +2512,14 @@ mod tests {
         /// instead, whatever bluez holds: what the bus answers a call sent
         /// `no_auto_start()` once bluetoothd has gone.
         refused: RefCell<HashMap<&'static str, &'static str>>,
+        /// Who owns `org.bluez`, as the bus answers `bluez_owner`: `None` is
+        /// nobody.
+        owner: Cell<Option<&'static str>>,
+        /// Answers `bluez_owner` gives first, in order, before it reads
+        /// `owner`.
+        owner_script: RefCell<std::collections::VecDeque<Result<Option<&'static str>, BusError>>>,
+        /// When each `bluez_owner` question was asked.
+        owner_asks: RefCell<Vec<tokio::time::Instant>>,
     }
 
     impl FakeBluez {
@@ -2042,6 +2528,15 @@ mod tests {
                 held: RefCell::new(held.iter().cloned().collect()),
                 ..Self::default()
             }
+        }
+
+        /// When each `bluez_owner` question was asked, from `start`.
+        fn asked_at(&self, start: tokio::time::Instant) -> Vec<Duration> {
+            self.owner_asks
+                .borrow()
+                .iter()
+                .map(|at| at.duration_since(start))
+                .collect()
         }
     }
 
@@ -2098,6 +2593,18 @@ mod tests {
                 ) => Ok(battery_props(percentage)),
                 (Some(_), _) => Err(not_there("org.freedesktop.DBus.Error.InvalidArgs")),
             })
+        }
+
+        fn bluez_owner(&self) -> impl Future<Output = Result<Option<String>, BusError>> {
+            self.owner_asks
+                .borrow_mut()
+                .push(tokio::time::Instant::now());
+            let answer = self
+                .owner_script
+                .borrow_mut()
+                .pop_front()
+                .unwrap_or_else(|| Ok(self.owner.get()));
+            std::future::ready(answer.map(|owner| owner.map(str::to_owned)))
         }
     }
 
@@ -2618,6 +3125,7 @@ mod tests {
                 &state,
                 ADAPTER,
                 &bus,
+                &rule_in(),
                 FoldStreams {
                     owner: quiet(),
                     added: quiet(),
@@ -2824,6 +3332,7 @@ mod tests {
                 &state,
                 ADAPTER,
                 &bus,
+                &rule_in(),
                 FoldStreams {
                     owner: quiet(),
                     added,
@@ -2898,6 +3407,7 @@ mod tests {
                     &state,
                     ADAPTER,
                     &bus,
+                    &rule_in(),
                     FoldStreams {
                         owner: futures_util::stream::pending::<SignalItem>().boxed(),
                         added: event(interfaces_added(PHONE, &interfaces(&phone))),
@@ -2993,6 +3503,7 @@ mod tests {
                     &state,
                     ADAPTER,
                     &bus,
+                    &rule_in(),
                     FoldStreams {
                         owner: lost(),
                         added,
@@ -3024,6 +3535,530 @@ mod tests {
                 "round {round}: an add was applied"
             );
         }
+    }
+
+    // ── #1736: the owner rule lost, and the fold's re-check ─────────────────
+
+    /// An owner stream the test feeds through the returned sender. The test
+    /// holds the sender for as long as the fold runs: a stream that ends
+    /// ends the fold.
+    fn owner_stream() -> (
+        tokio::sync::mpsc::UnboundedSender<SignalItem>,
+        futures_util::stream::BoxStream<'static, SignalItem>,
+    ) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<SignalItem>();
+        let items = futures_util::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        })
+        .boxed();
+        (tx, items)
+    }
+
+    /// Run the fold on `bus` and `rule`, with `owner` as its owner stream and
+    /// the other three quiet, beside `script`, for at most `budget` of paused
+    /// time. `None` if it was still running then.
+    async fn fold_beside<W: RuleWatch>(
+        budget: Duration,
+        state: &State,
+        bus: &FakeBluez,
+        rule: &OwnerRule<W>,
+        owner: futures_util::stream::BoxStream<'static, SignalItem>,
+        script: impl Future<Output = ()>,
+    ) -> Option<ListenEnd> {
+        let (_props_tx, props_rx) = tokio::sync::mpsc::unbounded_channel::<DeviceMsg>();
+        let (resync_tx, resync_rx) = tokio::sync::mpsc::channel::<()>(RESYNC_WAKE_QUEUE);
+        let quiet = || futures_util::stream::pending::<SignalItem>().boxed();
+        let watch = fold(
+            state,
+            ADAPTER,
+            bus,
+            rule,
+            FoldStreams {
+                owner,
+                added: quiet(),
+                removed: quiet(),
+                adapter: quiet(),
+            },
+            FoldQueues {
+                props_rx,
+                resync_tx,
+                resync_rx,
+            },
+            HashMap::new(),
+        );
+        let script = async {
+            script.await;
+            std::future::pending::<()>().await;
+        };
+        let ended = tokio::time::timeout(budget, async {
+            tokio::select! {
+                end = watch => end,
+                () = script => unreachable!("the script never ends"),
+            }
+        })
+        .await;
+        ended
+            .ok()
+            .map(|end| end.expect("the fold ended without an error"))
+    }
+
+    fn phone() -> Held {
+        Held {
+            alias: "Phone",
+            connected: true,
+            battery: None,
+        }
+    }
+
+    /// The bus not answering a question.
+    fn no_answer() -> BusError {
+        BusError::Permanent {
+            reason: "Timeout".to_owned(),
+            dbus_name: Some("org.freedesktop.DBus.Error.Timeout".to_owned()),
+        }
+    }
+
+    /// How many `info!` lines `captured` holds that contain `line`.
+    fn info_lines(captured: &hytte_config::test_support::Captured, line: &str) -> usize {
+        captured
+            .messages_at(tracing::Level::INFO)
+            .iter()
+            .filter(|m| m.contains(line))
+            .count()
+    }
+
+    /// A rule a reconnect cost, and the bus refuses on the new connection:
+    /// bluetoothd exiting then reaches the fold through no owner change and
+    /// no marker, and the fold sees it at its first re-check, `BLUEZ_RECHECK`
+    /// after the loss, by asking the bus who owns `org.bluez` (#1736). Until
+    /// then the dead daemon's devices stayed on screen for the session. Said
+    /// once, at `info!`, as the owner stream's `Lost` is.
+    ///
+    /// **Falsification:** drop the fold's loss arm, or its re-check arm, and
+    /// the fold never ends; ignore the re-check's "no owner" and it never
+    /// ends either.
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_owner_rule_sees_bluetoothd_exit_at_the_next_recheck() {
+        const LOST_AT: Duration = Duration::from_secs(30);
+        let (captured, _guard) = hytte_config::test_support::capture();
+        let start = tokio::time::Instant::now();
+        let (installed, rule) = moved_rule(true);
+        let bus = FakeBluez::holding(&[(PHONE, phone())]);
+        bus.owner.set(Some(":1.4"));
+        let state = state();
+        let (_owner_tx, owner) = owner_stream();
+
+        let ended = fold_beside(
+            Duration::from_mins(10),
+            &state,
+            &bus,
+            &rule,
+            owner,
+            async {
+                tokio::time::sleep(LOST_AT).await;
+                // The reconnect costs the rule, and the bus refuses it.
+                installed.send_replace(false);
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                // bluetoothd exits, and nothing says so.
+                bus.owner.set(None);
+            },
+        )
+        .await;
+
+        assert_eq!(ended, Some(ListenEnd::DaemonExited));
+        assert_eq!(
+            start.elapsed(),
+            LOST_AT + BLUEZ_RECHECK,
+            "seen at the first re-check after the loss"
+        );
+        assert_eq!(
+            bus.asked_at(start),
+            [LOST_AT + BLUEZ_RECHECK],
+            "one question, and none while the rule was in"
+        );
+        assert_eq!(bus.managed_reads.get(), 0, "and no read of bluez");
+        assert_eq!(
+            rule.sub.armed(),
+            1,
+            "the wait for the rule to go, armed once"
+        );
+        assert_eq!(
+            info_lines(&captured, "bluetoothd exited (org.bluez has no owner)"),
+            1,
+            "{:?}",
+            captured.messages_at(tracing::Level::INFO)
+        );
+    }
+
+    /// A bluetoothd that changes hands while the rule is out is seen at the
+    /// next re-check, and its devices replace the old one's, as an owner
+    /// `Appeared` would have done (#1736). The question asks for the owner's
+    /// unique name: `NameHasOwner` answers `true` on both sides of a change
+    /// of hands. The first answer of the outage re-syncs once, since the fold
+    /// cannot tell whether bluetoothd changed hands before it; an answer
+    /// that finds the same owner re-syncs nothing.
+    ///
+    /// **Falsification:** ignore an answer naming another owner and the old
+    /// daemon's device stays; re-sync on the same owner and the read count
+    /// is three; skip the first answer's re-sync and it is one.
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_owner_rule_sees_bluetoothd_change_hands_at_the_next_recheck() {
+        const LOST_AT: Duration = Duration::from_secs(30);
+        const CHANGED_AT: Duration = Duration::from_secs(45);
+        let (captured, _guard) = hytte_config::test_support::capture();
+        let start = tokio::time::Instant::now();
+        let (installed, rule) = moved_rule(true);
+        let bus = FakeBluez::holding(&[(PHONE, phone())]);
+        bus.owner.set(Some(":1.4"));
+        let state = state();
+        let (_owner_tx, owner) = owner_stream();
+
+        let ended = fold_beside(
+            Duration::from_secs(65),
+            &state,
+            &bus,
+            &rule,
+            owner,
+            async {
+                tokio::time::sleep(LOST_AT).await;
+                installed.send_replace(false);
+                tokio::time::sleep_until(start + CHANGED_AT).await;
+                // bluetoothd restarts: a new owner, whose device reads
+                // differently.
+                bus.owner.set(Some(":1.9"));
+                bus.held.borrow_mut().get_mut(PHONE).expect("held").alias = "Phone (new)";
+            },
+        )
+        .await;
+
+        assert_eq!(ended, None, "the watch goes on with the new bluetoothd");
+        let recheck = |n: u32| LOST_AT + BLUEZ_RECHECK * n;
+        assert_eq!(bus.asked_at(start), [recheck(1), recheck(2), recheck(3)]);
+        assert_eq!(
+            bus.managed_reads.get(),
+            2,
+            "the first answer's re-sync, and the new owner's"
+        );
+        assert_eq!(published(&state), [row("Phone (new)", true, None)]);
+        assert_eq!(
+            info_lines(&captured, "org.bluez has a new owner; re-syncing devices"),
+            1,
+            "{:?}",
+            captured.messages_at(tracing::Level::INFO)
+        );
+    }
+
+    /// A rule the bus never installs again is asked about every
+    /// `BLUEZ_RECHECK` for as long as it is out, and the fold does not spin:
+    /// it waits for the rule to come back, not for it to go, so the wait it
+    /// armed with the rule in is the only one (`Counted`). A question the bus
+    /// does not answer is asked again at the next re-check, and the first
+    /// answered one re-syncs.
+    ///
+    /// **Falsification:** arm the wait for the rule to go on every pass (drop
+    /// its `if`) and `Counted` panics on the spin; drop the re-check arm and
+    /// nothing is asked; stop asking after an unanswered question and the
+    /// count is one.
+    #[tokio::test(start_paused = true)]
+    async fn an_owner_rule_lost_for_good_is_rechecked_without_spinning() {
+        const LOST_AT: Duration = Duration::from_secs(5);
+        let start = tokio::time::Instant::now();
+        let (installed, rule) = moved_rule(true);
+        let bus = FakeBluez::holding(&[(PHONE, phone())]);
+        bus.owner.set(Some(":1.4"));
+        bus.owner_script.borrow_mut().push_back(Err(no_answer()));
+        let state = state();
+        let (_owner_tx, owner) = owner_stream();
+
+        let ended = fold_beside(
+            Duration::from_mins(10),
+            &state,
+            &bus,
+            &rule,
+            owner,
+            async {
+                tokio::time::sleep(LOST_AT).await;
+                installed.send_replace(false);
+            },
+        )
+        .await;
+
+        assert_eq!(ended, None);
+        let every: Vec<Duration> = (1..=59).map(|n| LOST_AT + BLUEZ_RECHECK * n).collect();
+        assert_eq!(bus.asked_at(start), every, "one question every re-check");
+        assert_eq!(
+            bus.managed_reads.get(),
+            1,
+            "one re-sync, on the first answer after the unanswered one"
+        );
+        assert_eq!(
+            rule.sub.armed(),
+            1,
+            "the wait for the rule to go, armed once"
+        );
+    }
+
+    /// The rule coming back after a loss stops the re-checks, arms nothing of
+    /// its own (the `Resubscribed` marker queued ahead of it re-syncs), and
+    /// leaves the fold waiting for the rule to go again: a second loss is
+    /// re-checked like the first, and a bluetoothd exiting then is seen at its
+    /// first re-check (#1736). Here the rule reads as in a moment before its
+    /// marker is taken, so a re-sync armed by the return alone would show.
+    ///
+    /// **Falsification:** stay on the timer once the rule is back (drop
+    /// `recheck = None`) and a question goes out at 40 s; re-sync on every
+    /// return and the read shows before the marker; see only the first loss
+    /// and the exit after the second is never seen.
+    #[tokio::test(start_paused = true)]
+    async fn an_owner_rule_back_behind_its_marker_stops_the_rechecks_until_it_goes_again() {
+        const LOST_AT: Duration = Duration::from_secs(30);
+        const BACK_AT: Duration = Duration::from_secs(35);
+        const MARKER_AT: Duration = Duration::from_secs(36);
+        const LOST_AGAIN_AT: Duration = Duration::from_secs(100);
+        let start = tokio::time::Instant::now();
+        let (installed, rule) = moved_rule(true);
+        let bus = FakeBluez::holding(&[(PHONE, phone())]);
+        bus.owner.set(Some(":1.4"));
+        let state = state();
+        let (owner_tx, owner) = owner_stream();
+
+        let ended = fold_beside(
+            Duration::from_mins(10),
+            &state,
+            &bus,
+            &rule,
+            owner,
+            async {
+                tokio::time::sleep_until(start + LOST_AT).await;
+                installed.send_replace(false);
+                tokio::time::sleep_until(start + BACK_AT).await;
+                installed.send_replace(true);
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                assert_eq!(
+                    bus.managed_reads.get(),
+                    0,
+                    "the rule's return alone re-synced: a return after a loss comes behind its \
+                     marker"
+                );
+                tokio::time::sleep_until(start + MARKER_AT).await;
+                owner_tx
+                    .send(SignalItem::Resubscribed)
+                    .expect("the fold reads the owner stream");
+                tokio::time::sleep_until(start + LOST_AGAIN_AT).await;
+                installed.send_replace(false);
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                bus.owner.set(None);
+            },
+        )
+        .await;
+
+        assert_eq!(ended, Some(ListenEnd::DaemonExited));
+        assert_eq!(start.elapsed(), LOST_AGAIN_AT + BLUEZ_RECHECK);
+        assert_eq!(
+            bus.asked_at(start),
+            [LOST_AGAIN_AT + BLUEZ_RECHECK],
+            "nothing asked while the rule was back"
+        );
+        assert_eq!(bus.managed_reads.get(), 1, "the marker's re-sync only");
+    }
+
+    /// A rule that missed `listen`'s deadline is out from the fold's start:
+    /// the fold asks on its timer from the first `BLUEZ_RECHECK`, and the rule
+    /// landing late is a hole of its own, re-synced, since `hytte-bus` sends
+    /// no marker for a first landing (#1736). The re-checks stop with it.
+    ///
+    /// **Falsification:** start the fold reading the rule as in whatever
+    /// `listen` saw and nothing is asked; drop the late landing's re-sync
+    /// and the read count is one.
+    #[tokio::test(start_paused = true)]
+    async fn a_rule_that_missed_its_deadline_is_rechecked_and_its_late_landing_resyncs() {
+        const LANDS_AT: Duration = Duration::from_secs(15);
+        let (captured, _guard) = hytte_config::test_support::capture();
+        let start = tokio::time::Instant::now();
+        let (installed, rule) = moved_rule(false);
+        let bus = FakeBluez::holding(&[(PHONE, phone())]);
+        bus.owner.set(Some(":1.4"));
+        let state = state();
+        let (_owner_tx, owner) = owner_stream();
+
+        let ended = fold_beside(
+            Duration::from_mins(10),
+            &state,
+            &bus,
+            &rule,
+            owner,
+            async {
+                tokio::time::sleep(LANDS_AT).await;
+                installed.send_replace(true);
+            },
+        )
+        .await;
+
+        assert_eq!(ended, None);
+        assert_eq!(
+            bus.asked_at(start),
+            [BLUEZ_RECHECK],
+            "asked until it landed"
+        );
+        assert_eq!(
+            bus.managed_reads.get(),
+            2,
+            "the first answer's re-sync, and the late landing's"
+        );
+        assert!(rule.has_landed());
+        assert_eq!(
+            info_lines(&captured, "installed the NameOwnerChanged rule late"),
+            1,
+            "{:?}",
+            captured.messages_at(tracing::Level::INFO)
+        );
+    }
+
+    /// On a healthy bus nothing new runs (#1736): with the owner rule in for
+    /// ten minutes, around one ordinary owner change of someone else's name,
+    /// the fold asks the bus nothing, reads nothing, and wakes for nothing
+    /// but that signal. Each pass arms one wait for the rule to go, so the
+    /// count of those is the count of passes: a timer armed with the rule in
+    /// would wake the fold and show as one more.
+    ///
+    /// **Falsification:** start the re-check timer whatever the rule says,
+    /// or let it run with the rule in, and questions show; arm any other
+    /// timer the fold wakes on and the pass count grows.
+    #[tokio::test(start_paused = true)]
+    async fn a_healthy_owner_rule_arms_no_timer_and_asks_nothing() {
+        let start = tokio::time::Instant::now();
+        let (_installed, rule) = moved_rule(true);
+        let bus = FakeBluez::holding(&[(PHONE, phone())]);
+        bus.owner.set(Some(":1.4"));
+        let state = state();
+        let (owner_tx, owner) = owner_stream();
+
+        let ended = fold_beside(
+            Duration::from_mins(10),
+            &state,
+            &bus,
+            &rule,
+            owner,
+            async {
+                tokio::time::sleep(Duration::from_mins(1)).await;
+                owner_tx
+                    .send(noc_item("org.freedesktop.UPower", "", ":1.3"))
+                    .expect("the fold reads the owner stream");
+            },
+        )
+        .await;
+
+        assert_eq!(ended, None);
+        assert_eq!(start.elapsed(), Duration::from_mins(10));
+        assert!(
+            bus.asked_at(start).is_empty(),
+            "asked: {:?}",
+            bus.asked_at(start)
+        );
+        assert_eq!(bus.managed_reads.get(), 0);
+        assert_eq!(
+            rule.sub.armed(),
+            2,
+            "two passes: the one before the signal and the one after it"
+        );
+    }
+
+    /// The first wait for the owner rule, in `listen` and in `wait_for_bluez`,
+    /// gives up at `BLUEZ_RECHECK` (#1736), and says whether the rule landed
+    /// by then. Until #1736 it had no deadline, so a bus that refused the rule
+    /// parked the device watch there for good.
+    ///
+    /// **Falsification:** await the subscription's own handshake (drop the
+    /// `timeout`) and the first wait never ends; mark a timed-out wait landed
+    /// and `has_landed` is wrong.
+    #[tokio::test(start_paused = true)]
+    async fn the_owner_rules_first_wait_gives_up_at_its_deadline() {
+        let start = tokio::time::Instant::now();
+        let (_refused, refused) = tokio::sync::watch::channel(false);
+        let rule = OwnerRule::new(Lands(refused), "test");
+        tokio::time::timeout(BLUEZ_RECHECK * 3, rule.subscribed())
+            .await
+            .expect("the wait has a deadline");
+        assert_eq!(start.elapsed(), BLUEZ_RECHECK);
+        assert!(!rule.has_landed(), "the rule never landed");
+
+        let (_installed, installed) = tokio::sync::watch::channel(true);
+        let rule = OwnerRule::new(Lands(installed), "test");
+        rule.subscribed().await;
+        assert_eq!(
+            start.elapsed(),
+            BLUEZ_RECHECK,
+            "a rule that is in is not waited for"
+        );
+        assert!(rule.has_landed());
+    }
+
+    /// `wait_for_bluez` asks without the rule once its first wait is over
+    /// (#1736): bluetoothd running on a bus that refuses the owner rule is
+    /// picked up `BLUEZ_RECHECK` after the backoff, where it used to wait for
+    /// the rule for good.
+    ///
+    /// **Falsification:** hand `subscribe_then_snapshot` the bare subscription
+    /// in `wait_for_bluez_with` (no `OwnerRule`) and nothing is asked.
+    #[tokio::test(start_paused = true)]
+    async fn waiting_for_bluez_asks_without_the_rule_past_its_deadline() {
+        let start = tokio::time::Instant::now();
+        let (_refused, refused) = tokio::sync::watch::channel(false);
+        let asked = RefCell::new(Vec::new());
+        tokio::time::timeout(
+            BLUEZ_RECHECK * 3,
+            wait_for_bluez_with(
+                Duration::ZERO,
+                || {
+                    (
+                        Lands(refused.clone()),
+                        futures_util::stream::pending::<SignalItem>(),
+                    )
+                },
+                || {
+                    asked.borrow_mut().push(start.elapsed());
+                    async { Ok(true) }
+                },
+                BLUEZ_RECHECK,
+            ),
+        )
+        .await
+        .expect("an owner past the deadline ends the wait");
+        assert_eq!(asked.into_inner(), [BLUEZ_RECHECK]);
+    }
+
+    /// What each answer to the re-check's question means: no owner is an
+    /// exit, the first owner of an outage and a different one re-sync, the
+    /// same one does nothing, and an error leaves the owner it knew alone.
+    /// Every answer times the next question from now.
+    #[tokio::test(start_paused = true)]
+    async fn each_recheck_answer_reads_as_the_owner_change_it_stands_for() {
+        let start = tokio::time::Instant::now();
+        let mut recheck = OwnerRecheck::new();
+        assert_eq!(recheck.due, start + BLUEZ_RECHECK);
+        let owner = |name: &str| Ok(Some(name.to_owned()));
+        assert!(matches!(recheck.answered(owner(":1.4")), Rechecked::First));
+        assert!(matches!(recheck.answered(owner(":1.4")), Rechecked::Same));
+        tokio::time::advance(Duration::from_secs(3)).await;
+        assert!(matches!(
+            recheck.answered(Err(no_answer())),
+            Rechecked::Unanswered(BusError::Permanent { .. })
+        ));
+        assert_eq!(
+            recheck.due,
+            start + Duration::from_secs(3) + BLUEZ_RECHECK,
+            "timed from the answer"
+        );
+        assert!(
+            matches!(recheck.answered(owner(":1.4")), Rechecked::Same),
+            "an error forgets nothing"
+        );
+        assert!(matches!(
+            recheck.answered(owner(":1.9")),
+            Rechecked::NewOwner
+        ));
+        assert!(matches!(recheck.answered(owner(":1.9")), Rechecked::Same));
+        assert!(matches!(recheck.answered(Ok(None)), Rechecked::Exited));
     }
 
     // ── #1201: bluetooth_marker_or_event routes markers to a resync ─────────

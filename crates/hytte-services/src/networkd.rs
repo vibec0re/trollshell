@@ -2634,6 +2634,11 @@ where
     // nothing new is not a step worth an `info!` line.
     let mut verdict_check = false;
     say_fallback_step(first, state, None, grace, starting, verdict_check);
+    // The start-up read that found networkd gone has seen the verdict as it
+    // stood; only one sent after it moves `Stopped` (#1740 review).
+    if matches!(state, Fallback::Stopped { .. }) {
+        verdict.mark_unchanged();
+    }
     // A running `NetworkManager` that keeps failing to answer is read again
     // every 10 s, and said once, not every time (#1713 review), on a latch
     // per read (#1718 review).
@@ -2683,9 +2688,10 @@ where
             Fallback::NmAbsent => Moved::Sign(next_sign(&mut items, &owner_rule, state).await),
             // These three wait on a timer of their own, and while the rule
             // is not in, they take `listen`'s verdict too (#1739,
-            // `sign_or_verdict`): only a question on the timer reaches them
-            // then, and a networkd that is back answers the poll before
-            // anything else says so.
+            // `sign_or_verdict`): a networkd that is back answers the poll
+            // before anything else says so. (`Stopped` is entered with the
+            // verdict marked seen, so only one sent after the question or
+            // read that found networkd gone moves it, #1740 review.)
             Fallback::Unsure => {
                 let wait = sign_or_verdict(&mut items, &owner_rule, &mut verdict, state);
                 timeout(NETWORKD_RECHECK, wait)
@@ -2753,6 +2759,12 @@ where
             nm_failing = NmFailing::new();
         }
         say_fallback_step(state, next, sign, grace, starting, verdict_check);
+        // A step into `Stopped` was ended by a question or a read that has just
+        // found networkd gone: a verdict the poll sent before that says nothing
+        // about it, so only one sent after it moves the step (#1740 review).
+        if matches!(next, Fallback::Stopped { .. }) && !matches!(state, Fallback::Stopped { .. }) {
+            verdict.mark_unchanged();
+        }
         state = next;
     }
 }
@@ -2808,8 +2820,13 @@ where
 /// stays unseen for the next wait.
 ///
 /// From `NmAbsent`, [`Fallback::Stopped`] or [`Fallback::NmFailed`] a
-/// verdict is a networkd that is back, and from [`Fallback::Unsure`] one
-/// that runs: the poll sends one only on a reading networkd answered.
+/// verdict is a networkd that answered the poll, and from
+/// [`Fallback::Unsure`] one that runs: the poll sends one only on a reading
+/// networkd answered. It need not still be so: a verdict that changed
+/// before a check's read found networkd gone is marked seen on the step
+/// into `Stopped`, but one sent during the step's own wait can be a
+/// networkd that has gone again, and the question and the check it leads to
+/// are what decide (#1740 review).
 /// Without the rule, nothing else says so but the step's timer, so the
 /// verdict moves the watch there as it moves `Running`, and no later than
 /// it moved a `Running` that never saw networkd go (the review's R1, and
@@ -2835,11 +2852,12 @@ where
     }
 }
 
-/// [`fallback_reading`]'s wait at a step with a timer of its own that only
-/// the questions on the timer reach while the watch's rule is not in:
-/// [`Fallback::Stopped`] and [`Fallback::NmFailed`], once one finds
-/// networkd gone, and [`Fallback::Unsure`], once the bus leaves one
-/// unanswered (#1739). The caller runs the timer.
+/// [`fallback_reading`]'s wait at a step with a timer of its own: [`Fallback::Stopped`] and
+/// [`Fallback::NmFailed`], once a question or a read finds networkd gone, and
+/// [`Fallback::Unsure`], once the bus leaves one unanswered (#1739). The
+/// caller runs the timer. A verdict is only news if it was sent after what
+/// led to the step: `Stopped` is entered with the verdict marked seen
+/// (#1740 review).
 ///
 /// - **With the rule in** it waits for the next sign alone, as these steps
 ///   always have: networkd coming back is its owner change, so the verdict
@@ -3430,6 +3448,16 @@ fn say_fallback_step(
                  keeping it as the link source and reading it again"
             );
         }
+        // A verdict brought networkd back (the rule, which says so itself, is
+        // out): said as the rule-in path says the same move (#1740 review).
+        (
+            Fallback::Stopped { .. } | Fallback::NmFailed { .. } | Fallback::NmAbsent,
+            Fallback::Running,
+            None,
+        ) => tracing::info!(
+            "networkd: systemd-networkd answers again and NetworkManager is not running; keeping \
+             systemd-networkd as the link source"
+        ),
         (Fallback::ReadNmForIdle, Fallback::Running, _) => tracing::info!(
             "networkd: NetworkManager is not running after all; keeping systemd-networkd as the \
              link source"
@@ -10723,6 +10751,61 @@ mod tests {
         }
     }
 
+    /// **A verdict sent before the step began is stale (#1740 review,
+    /// LOW-1).** The rule is lost at 30 s for good. The question at 40 s
+    /// finds networkd gone, at 50 s it is back but undecided (so the watch
+    /// re-checks it), and the poll says `No` at 53 s, during a re-check that
+    /// does not watch the verdict. The re-read at 60 s finds networkd gone
+    /// again, `NetworkManager` has no owner at that moment and has started
+    /// by 70 s. That verdict was sent before the read that found networkd
+    /// gone, so it says nothing about it: the grace period that begins at
+    /// 60 s ignores it and is read at its end, 70 s, as before #1739. Taken
+    /// at once, it asked about `NetworkManager`, went on to `Running` and
+    /// handed the list over at 80 s.
+    ///
+    /// **Falsification:** do not mark the verdict seen on a step into
+    /// `Stopped` and the list is handed over at 80 s, after two more
+    /// questions.
+    #[tokio::test(start_paused = true)]
+    async fn a_verdict_sent_before_the_grace_period_began_does_not_end_it() {
+        let script = StopScript {
+            rule: RuleIn::Script(&[(0, true), (30, false)]),
+            items: Vec::new(),
+            start: Ok(managing()),
+            owner: vec![Ok(false), Ok(true), Ok(false), Ok(false), Ok(false)],
+            verdicts: vec![(53, Manages::No)],
+            nm_owner: vec![Ok(false)],
+            networkd: Some(vec![Ok(undecided()), not_running()]),
+            nm: vec![nm_links()],
+        };
+        let (ended, log) = drive_fallback_beside(script, Duration::from_secs(120)).await;
+        assert_eq!(
+            ended,
+            Some((
+                Handover::Stopped,
+                vec!["nm0".to_owned()],
+                Duration::from_secs(70)
+            )),
+            "{log:?}"
+        );
+        assert_eq!(
+            log,
+            [
+                "subscribe",
+                "rule installed @0s",
+                "first read of networkd @0s",
+                "rule out @30s",
+                "has owner @40s",
+                "has owner @50s",
+                "read networkd @50s",
+                "verdict No @53s",
+                "read networkd @60s",
+                "has owner @70s",
+                "read nm @70s",
+            ]
+        );
+    }
+
     /// With the rule in, the grace period and the wait after a failed read
     /// of `NetworkManager` take no verdict, as before #1739 (its healthy-bus
     /// half): a networkd that comes back there is its owner change, so a
@@ -10969,7 +11052,7 @@ mod tests {
             (
                 "back, without the rule",
                 rule_out,
-                vec![Ok(true), Ok(false)],
+                vec![Ok(true), Ok(false), Ok(true)],
                 Vec::new(),
                 55,
                 None,
@@ -10979,7 +11062,7 @@ mod tests {
             (
                 "back, after an unanswered question",
                 RuleIn::Now,
-                vec![Ok(true), Err(timed_out())],
+                vec![Ok(true), Err(timed_out()), Ok(true)],
                 vec![sign(30, NM_LOST), (35, SignalItem::Resubscribed)],
                 50,
                 None,

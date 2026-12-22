@@ -83,9 +83,11 @@
 //! at login), leaves the session on `NetworkManager` or on no source at all.
 //! While the backend is one of those two, the service therefore watches
 //! `NameOwnerChanged` for `org.freedesktop.network1` and reads networkd's
-//! links again whenever that name gains an owner, and after a hole in the
-//! subscription (`until_networkd_takes_over`). Every read is sent
-//! `no_auto_start()`, so the watch starts nothing.
+//! links again whenever that name gains an owner, after a hole in the
+//! subscription (`until_networkd_takes_over`), and every 10 s while the
+//! subscription's rule is not in, since no owner change reaches it then
+//! (#1710, below). Every read is sent `no_auto_start()`, so the watch starts
+//! nothing.
 //!
 //! **When it switches.** It switches when that reading passes the start-up
 //! probe's own test for the backend it would replace. From
@@ -199,10 +201,15 @@
 //! 10 s for the bus to install their `NameOwnerChanged` rule, then read
 //! without it, and a rule that lands later is a hole. While networkd runs
 //! and the rule is not in, the stop watch asks the bus for networkd's owner
-//! every 10 s, so a networkd that stops is still replaced (#1713 review). A rule that
-//! was in and is lost on a reconnect the bus refuses is not that case: the
-//! watch still counts it as installed, and a networkd that stops after it is
-//! not seen (#1710, below).
+//! every 10 s, so a networkd that stops is still replaced (#1713 review).
+//! Since #1710 a rule that was in and is lost on a reconnect the bus refuses
+//! on the new connection is the same case: `hytte-bus` says when a rule goes
+//! (`SignalSubscription::unsubscribed`), and the watch then asks on that
+//! timer until the rule is back, where until #1710 it went on counting the
+//! rule as in and a networkd that stopped after the loss was not seen for
+//! the session. The loss itself asks nothing, since on an ordinary
+//! reconnect the rule is back within the first 10 s, behind the
+//! `Resubscribed` marker that reads networkd anyway.
 //!
 //! # A `NetworkManager` that starts beside a networkd that manages nothing (issue #1688)
 //!
@@ -257,10 +264,14 @@
 //! and its re-review). So a `NetworkManager` that took its name before the
 //! watch's rule was in place, that was already running when an inconclusive
 //! probe kept networkd, or that started inside a hole in the subscription is
-//! read too. One that starts on a bus that refuses the rule is not seen
-//! until networkd stops or the poll's verdict next changes (#1726): with no
-//! rule, no owner change reaches the watch, its later starts included, and
-//! its timer asks only for networkd's owner.
+//! read too. One that starts while the stop watch's rule is not in (on a bus
+//! that refuses it, or since a reconnect cost it) reaches the watch no more
+//! than networkd's own loss does, so it is seen at the watch's next
+//! question on its timer, which while the poll's last verdict is that
+//! networkd manages no link goes on to the question a verdict asks, and to
+//! its check (#1710). Until #1710 that timer asked only for networkd's
+//! owner, and such a `NetworkManager` was not seen until networkd stopped or
+//! the poll's verdict next changed (#1726).
 //! A `NetworkManager` that has the list and gives its name up inside a hole
 //! in the takeover watch's subscription is asked about at the hole (below).
 //!
@@ -383,50 +394,46 @@
 //!
 //! A loss inside a hole in the subscription reaches nobody either. So a
 //! hole, and the rule landing late (a hole too), asks the same question
-//! before networkd is read, while the watch takes `NetworkManager` to hold
-//! its name, and no owner starts the grace period there too (#1724; at the
-//! hole since the #1725 review). Such a loss is seen at the hole, whatever
-//! networkd is doing, for one call per hole. While the rule is not in, the
-//! idle re-read (#1722) asks instead, since no hole comes then either.
+//! before networkd is read, and no owner starts the grace period there too
+//! (#1724; at the hole since the #1725 review). Such a loss is seen at the
+//! hole, whatever networkd is doing, for one call per hole.
 //!
-//! Three cases are left in which a loss is seen late or not at all, each
-//! recorded on #1710, whose way to learn from `hytte-bus` that a rule is no
-//! longer installed is what would close them (the #1725 re-check corrected
-//! this paragraph, which named only the first):
+//! While the rule is not in, no hole comes, and no loss either: on a bus
+//! that refuses the rule, and since #1710 also once a reconnect of the
+//! shell's own connection has cost a rule that was in and the bus refuses
+//! it on the new connection (`hytte-bus` says when a rule goes). The
+//! takeover watch then reads networkd every 10 s, whatever the last reading
+//! was, and asks the question before each of those reads, so a loss is
+//! seen within 10 s, and a networkd that starts is read within 10 s. Until
+//! #1710 the idle re-read (#1722) asked instead, a minute apart and only
+//! beside an idle networkd; a networkd that was not running was not read
+//! again at all; and a rule lost on a reconnect still counted as in, so a
+//! loss after it was not seen for the session (the #1725 re-check). The
+//! loss of the rule itself asks nothing: on an ordinary reconnect the rule
+//! is back within the first 10 s, behind the marker, which asks.
 //!
-//! - **A bus that refuses the rule for good.** A loss after the question at
-//!   the rule's deadline is asked about at the idle re-read: it is seen
-//!   within a minute while networkd runs managing nothing, and while
-//!   networkd is not running, answers with a link it has not decided about,
-//!   or fails to answer, not until it answers managing nothing.
-//! - **A rule that was in, lost on a reconnect whose new `AddMatch` the bus
-//!   refuses.** `hytte-bus` queues `Resubscribed` only once a rebuild has
-//!   succeeded, so no hole comes, and the watch never resets what it knows
-//!   of the rule (`OwnerRule`'s `installed` only ever goes from `false` to
-//!   `true`), so the idle re-read does not ask either. A loss after that is
-//!   not seen for the session.
-//!   The stop watch has the same case: with `NetworkManager` running and
-//!   networkd managing a link, a rule refused on reconnect sends no
-//!   `Resubscribed` and still counts as installed, so a networkd that then
-//!   stops is not seen. `refresh` sends nothing on a failed read and no
-//!   timer runs, so the list stays on networkd's dead links for the
-//!   session. The minute re-read of #1724 saw this while `NetworkManager`
-//!   held its name; #1726 removed it, a narrow regression against that
-//!   re-read, accepted and tracked on #1710.
-//! - **A hole whose own question goes unanswered** (its deadline missed with
-//!   the connection alive, so no second marker follows) while
-//!   `NetworkManager` is gone. The error reads as `NetworkManager` holding
-//!   its name (`NmName::after_asking`), and with the rule in nothing asks
-//!   again, so that loss is not seen for the session either.
+//! A question the bus leaves unanswered (its deadline missed with the
+//! connection alive, so no second marker follows) says nothing either way.
+//! Since #1710 every read on a timer after it asks again, until one is
+//! answered; until then the error read as `NetworkManager` holding its
+//! name, and with the rule in nothing asked again, so a loss it hid was not
+//! seen for the session (the #1725 re-check).
 //!
-//! In the last two the list stays on `NetworkManager`'s last links, marked
-//! unanswered, beside a networkd that answers managing nothing.
+//! Since #1710 the question is asked wherever the watch is. An owner means
+//! `NetworkManager` holds its name, as an owner change would have said: one
+//! back inside a hole, during its grace period or after it, keeps the list.
+//! Until #1710 a hole asked only while the watch took `NetworkManager` to
+//! hold its name, so such a one was taken to be gone: networkd took the
+//! list on its next answer, and, if it manages nothing, gave it back at the
+//! stop watch's first read. No owner starts the grace period only from
+//! there: a grace period that runs still runs from the loss the watch saw.
 //!
-//! A hole while the grace period runs asks nothing, so the grace period
-//! still runs from the loss the watch saw. A `NetworkManager` back inside
-//! such a hole is therefore taken to be gone at its end: networkd takes the
-//! list on its next answer, and, if it manages nothing, gives it back at
-//! the stop watch's first read.
+//! One case is left in which a loss is seen late: a hole whose question goes
+//! unanswered while networkd is not running and the rule is in. No read on
+//! a timer is due then, so nothing asks again until networkd starts (its
+//! owner change is read at once, and an idle networkd's re-read a minute on
+//! asks) or the subscription has another hole. With no networkd to hand the
+//! list to, there is nowhere for it to go meanwhile.
 
 use anyhow::{Context, Result};
 use futures_signals::signal::{Mutable, Signal};
@@ -436,7 +443,7 @@ use hytte_reactive::{Service, registry, shared, spawn_supervised};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
-use crate::handshake::{Handshake, subscribe_then_snapshot};
+use crate::handshake::{Handshake, RuleWatch, subscribe_then_snapshot};
 use crate::retry;
 use crate::wifi_backend::BackendChoice;
 
@@ -1426,9 +1433,10 @@ async fn listen_forever(
 /// #1718 review).
 ///
 /// It is also how long either watch waits for the bus to install its
-/// `NameOwnerChanged` rule before it asks without it, and how often the stop
-/// watch asks for networkd's owner while the rule is not in
-/// ([`OwnerRule`], #1713 review, LOW-3).
+/// `NameOwnerChanged` rule before it asks without it, and, while the rule
+/// is not in, how often the stop watch asks for networkd's owner and the
+/// takeover watch reads networkd ([`OwnerRule`], #1713 review, LOW-3): before
+/// the rule first lands, and since #1710 also after a reconnect has cost it.
 const NETWORKD_RECHECK: Duration = Duration::from_secs(10);
 
 /// How many undecided readings in a row ([`Manages::NotYet`])
@@ -1492,10 +1500,13 @@ const NETWORKD_RECHECK_SLOW: Duration = Duration::from_mins(1);
 /// `NetworkManager` lasts a minute and the list moves each way at most once
 /// a minute (#1725 review; the module doc's "A networkd that stops managing
 /// its links"). The other way has no such timer since #1726: the stop watch
-/// moves on `listen`'s 5 s poll. On a bus that has not installed the
-/// watch's rule each such re-read asks the bus first whether
-/// `NetworkManager` still has its name (#1724), since no loss reaches the
-/// watch there; with the rule in, a hole asks instead (#1725 review).
+/// moves on `listen`'s 5 s poll. While the watch's rule is not in, no loss
+/// of `NetworkManager`'s name reaches the watch, so it reads networkd every
+/// [`NETWORKD_RECHECK`] instead, asking first whether `NetworkManager`
+/// still has its name (#1724; #1710 shortened the interval from this one,
+/// and made it apply to a rule lost on a reconnect too). With the rule in,
+/// a hole asks instead (#1725 review), and so does this re-read after a
+/// question the bus left unanswered (#1710).
 const NETWORKD_IDLE_RECHECK: Duration = Duration::from_mins(1);
 
 /// How long [`until_networkd_takes_over`] waits before reading networkd
@@ -1611,6 +1622,13 @@ async fn beside<T>(
 ///   networkd losing its name cancels that timer: a networkd that is not
 ///   running is waited for on the bus, not read on a timer.
 ///
+/// And while the rule is not in, every reading is read again at most
+/// [`NETWORKD_RECHECK`] after it, or after the rule went if that is later,
+/// since no owner change reaches the watch then (#1710; the design's Q2,
+/// answer A): before the rule first lands, and since a reconnect cost it
+/// until the bus installs it again ([`OwnerRule`]). Until #1710 a networkd
+/// that was not running was not read again on a bus that refused the rule.
+///
 /// The timer is `recheck(n)`, and only undecided readings back off on it
 /// ([`recheck_after`]):
 ///
@@ -1643,11 +1661,21 @@ async fn beside<T>(
 /// watch taking `NetworkManager` to hold its name, as it did before it
 /// asked. A loss inside a hole in the subscription reached nobody either,
 /// so a hole, and the rule landing late, asks the same question before
-/// networkd is read, while the watch takes `NetworkManager` to hold its
-/// name (#1725 review, LOW 3): a `NetworkManager` gone starts its grace
-/// period there too, and networkd is read at its end by the rule from no
-/// source. On a bus that has not installed the rule no hole comes, so
-/// there the idle re-read asks instead (#1724).
+/// networkd is read (#1725 review, LOW 3): a `NetworkManager` gone starts
+/// its grace period there too, and networkd is read at its end by the rule
+/// from no source.
+///
+/// While the rule is not in no hole comes, so there each read on a timer
+/// asks instead (#1724; since #1710 every such read, not only the idle
+/// one, and for a rule lost on a reconnect too). So does each read on a
+/// timer after a question the bus left unanswered, which said nothing
+/// either way (#1710, the #1725 re-check). And since #1710 the question is
+/// asked wherever the watch is, not only while it takes `NetworkManager` to
+/// hold its name: an owner is a `NetworkManager` back whose owner change
+/// went missing, which ends its grace period or undoes [`NmName::Gone`],
+/// where until then it was taken to be gone and the list bounced through
+/// networkd (the #1725 re-check's NIT). No owner starts the grace period
+/// only from [`NmName::Held`].
 async fn takeover_reading<H, S, R, F, FO>(
     from: LinkBackend,
     subscribe: impl FnOnce() -> (H, S),
@@ -1657,7 +1685,7 @@ async fn takeover_reading<H, S, R, F, FO>(
     grace: Duration,
 ) -> Vec<NetworkdLink>
 where
-    H: Handshake,
+    H: RuleWatch,
     S: Stream<Item = SignalItem> + Unpin,
     R: Fn() -> F,
     F: Future<Output = Result<Vec<NetworkdLink>>>,
@@ -1680,6 +1708,10 @@ where
     .await;
     let mut undecided: u32 = 0;
     let mut nm = NmName::Held;
+    // Whether the bus left the last question about `NetworkManager`'s name
+    // unanswered: every read on a timer then asks again, until one is
+    // answered (#1710, from the #1725 re-check).
+    let mut unanswered = false;
     // Asked once, from `NetworkManager` only, before the first wait: a
     // `NetworkManager` that gave its name up before the rule was in place
     // (it answered the read that took the list and left, or left between
@@ -1696,9 +1728,7 @@ where
         // Nothing else is in flight here: the read has answered, and the
         // subscription is a stream, not a call (#1657).
         if std::mem::take(&mut ask_nm) {
-            let was = nm;
-            nm = NmName::after_asking(&nm_has_owner().await, Instant::now(), grace);
-            say_nm_step(was, nm, grace);
+            ask_about_nm(&nm_has_owner, &mut nm, &mut unanswered, grace).await;
         }
         let mut timer = match next {
             NextRead::OnTheBus => None,
@@ -1709,12 +1739,19 @@ where
             // The first interval, whatever came before.
             NextRead::Failed => Some(Instant::now() + recheck(0)),
         };
-        let woken = loop {
-            let due = match (timer, nm.due()) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
+        // While the rule is not in, no owner change reaches the watch, so it
+        // reads networkd again `NETWORKD_RECHECK` after the last read, or
+        // after the rule went, whichever is later, whatever the reading was
+        // (#1710; the design's Q2 A). Its own timer, if sooner, still wins.
+        let mut without_rule: Option<Instant> = None;
+        let mut woken = loop {
+            let recheck_due = if owner_rule.is_installed() {
+                None
+            } else {
+                Some(*without_rule.get_or_insert_with(|| Instant::now() + NETWORKD_RECHECK))
             };
-            let sign = owner_rule.or_landed(next_owner_sign(&mut items));
+            let due = [timer, nm.due(), recheck_due].into_iter().flatten().min();
+            let sign = owner_rule.with_rule(next_owner_sign(&mut items));
             let sign = match due {
                 Some(due) => match timeout_at(due, sign).await {
                     Ok(sign) => sign,
@@ -1730,11 +1767,11 @@ where
             };
             match sign {
                 // networkd changing hands: read networkd.
-                Some(OwnerSign::NetworkdOwned) => break Woken::Sign,
+                OwnerSign::NetworkdOwned => break Woken::Sign,
                 // A hole, or the rule landing late (a hole too): read
                 // networkd, and ask about `NetworkManager` (below).
-                None | Some(OwnerSign::Hole) => break Woken::Hole,
-                Some(sign @ (OwnerSign::NmLost | OwnerSign::NmOwned))
+                OwnerSign::Hole => break Woken::Hole,
+                sign @ (OwnerSign::NmLost | OwnerSign::NmOwned)
                     if from == LinkBackend::NetworkManager =>
                 {
                     let was = nm;
@@ -1744,54 +1781,71 @@ where
                 // A networkd that has stopped is waited for on the bus,
                 // like one a read found not running, and not read again on
                 // the idle re-read's timer (#1722).
-                Some(OwnerSign::NetworkdLost) if next == NextRead::Idle => timer = None,
-                Some(_) => {}
+                OwnerSign::NetworkdLost if next == NextRead::Idle => timer = None,
+                // The rule went: the next pass waits without it (#1710).
+                OwnerSign::RuleOut
+                | OwnerSign::NetworkdLost
+                | OwnerSign::NmLost
+                | OwnerSign::NmOwned => {}
             }
         };
-        undecided = match (next, woken) {
-            // networkd answered something other than "undecided", or is not
-            // running; or the bus or the rule changed: whatever networkd
-            // answers next starts a new count.
-            (NextRead::OnTheBus | NextRead::Idle, _)
-            | (_, Woken::Sign | Woken::Hole | Woken::NmGone) => 0,
-            (NextRead::Undecided, Woken::Timer) => undecided.saturating_add(1),
-            // A failed read says nothing about the links, so it neither adds
-            // to the count of undecided readings nor ends it.
-            (NextRead::Failed, Woken::Timer) => undecided,
+        reading = loop {
+            undecided = match (next, woken) {
+                // networkd answered something other than "undecided", or is
+                // not running; or the bus or the rule changed: whatever
+                // networkd answers next starts a new count.
+                (NextRead::OnTheBus | NextRead::Idle, _)
+                | (_, Woken::Sign | Woken::Hole | Woken::NmGone) => 0,
+                (NextRead::Undecided, Woken::Timer) => undecided.saturating_add(1),
+                // A failed read says nothing about the links, so it neither
+                // adds to the count of undecided readings nor ends it.
+                (NextRead::Failed, Woken::Timer) => undecided,
+            };
+            // A loss of `NetworkManager`'s name inside a hole reached nobody,
+            // so a hole (or the rule landing late) asks the bus whether it
+            // still has its name before networkd is read (#1725 review, LOW
+            // 3). While the rule is not in no hole comes, and no loss either,
+            // so there each read on a timer asks instead (#1724; since #1710
+            // whether the rule never landed or went since). So does each one
+            // after a question the bus left unanswered, which says nothing
+            // either way (#1710). The answer is in before the read goes out,
+            // so one call is in flight at a time (#1657).
+            let asks = match woken {
+                Woken::Hole => true,
+                Woken::Timer => unanswered || !owner_rule.is_installed(),
+                Woken::Sign | Woken::NmGone => false,
+            };
+            if asks && from == LinkBackend::NetworkManager {
+                ask_about_nm(&nm_has_owner, &mut nm, &mut unanswered, grace).await;
+            }
+            match read_beside_nm(&read, &owner_rule, &mut items, &mut nm, grace).await {
+                Ok(reading) => break reading,
+                // A sign while the read was in flight dropped it: read
+                // again, as after any sign.
+                Err(again) => woken = again,
+            }
         };
-        // A loss of `NetworkManager`'s name inside a hole reached nobody, so
-        // a hole (or the rule landing late) asks the bus whether it still
-        // has its name before networkd is read (#1725 review, LOW 3). On a
-        // bus that has not installed the rule no hole comes, and no loss
-        // either, so there the idle re-read asks instead (#1724). No owner
-        // starts the grace period here, as the question when the watch
-        // starts does: this reading is still judged by the `NetworkManager`
-        // rule, and networkd is read again at the end of the grace period,
-        // by the rule from no source. Only while the watch takes
-        // `NetworkManager` to hold its name: a grace period that runs, runs
-        // from the loss the watch saw, and a no-owner answer would restart
-        // it. The answer is in before the read goes out, so one call is in
-        // flight at a time (#1657).
-        let asks = match woken {
-            Woken::Hole => true,
-            Woken::Timer => next == NextRead::Idle && !owner_rule.is_installed(),
-            Woken::Sign | Woken::NmGone => false,
-        };
-        if asks && from == LinkBackend::NetworkManager && nm == NmName::Held {
-            let was = nm;
-            nm = NmName::after_asking(&nm_has_owner().await, Instant::now(), grace);
-            say_nm_step(was, nm, grace);
-        }
-        reading = read_beside_nm(
-            &read,
-            &owner_rule,
-            &mut items,
-            &mut nm,
-            &mut undecided,
-            grace,
-        )
-        .await;
     }
+}
+
+/// Ask the bus whether `NetworkManager`'s name has an owner, for
+/// [`takeover_reading`], and fold the answer into what the watch knows of
+/// it (`nm`, [`NmName::after_asking`]) and whether the bus answered at all
+/// (`unanswered`). Awaited alone: the caller has nothing else in flight
+/// (#1657).
+async fn ask_about_nm<FO>(
+    nm_has_owner: &impl Fn() -> FO,
+    nm: &mut NmName,
+    unanswered: &mut bool,
+    grace: Duration,
+) where
+    FO: Future<Output = Result<bool, hytte_bus::BusError>>,
+{
+    let answer = nm_has_owner().await;
+    *unanswered = answer.is_err();
+    let was = *nm;
+    *nm = nm.after_asking(&answer, tokio::time::Instant::now(), grace);
+    say_nm_step(was, *nm, grace);
 }
 
 /// What [`takeover_reading`] makes of `reading`, judged by the rule from
@@ -1854,45 +1908,44 @@ fn next_read(
 /// still too late for it.
 ///
 /// networkd changing hands, or a hole, while that read is in flight drops
-/// it, since what it answers may be stale, and reads again at once, with
-/// the count of undecided readings (`undecided`) at 0, as after any sign.
-/// Only one call is in flight at a time (#1657).
+/// it, since what it answers may be stale: that is `Err` with what woke the
+/// watch ([`Woken::Sign`], [`Woken::Hole`]), and the caller reads again at
+/// once, as after any such sign, a hole asking about `NetworkManager` first
+/// (#1710). The rule going changes nothing here: the read goes on. Only one
+/// call is in flight at a time (#1657).
 async fn read_beside_nm<H, S, R, F>(
     read: &R,
     owner_rule: &OwnerRule<H>,
     items: &mut S,
     nm: &mut NmName,
-    undecided: &mut u32,
     grace: Duration,
-) -> Result<Vec<NetworkdLink>>
+) -> Result<Result<Vec<NetworkdLink>>, Woken>
 where
-    H: Handshake,
+    H: RuleWatch,
     S: Stream<Item = SignalItem> + Unpin,
     R: Fn() -> F,
     F: Future<Output = Result<Vec<NetworkdLink>>>,
 {
+    if *nm != NmName::Gone {
+        return Ok(read().await);
+    }
+    let mut in_flight = std::pin::pin!(read());
     loop {
-        if *nm != NmName::Gone {
-            return read().await;
+        tokio::select! {
+            // A sign ready beside the answer is taken first.
+            biased;
+            sign = owner_rule.with_rule(next_owner_sign(items)) => match sign {
+                sign @ (OwnerSign::NmLost | OwnerSign::NmOwned) => {
+                    let was = *nm;
+                    *nm = nm.on_sign(sign, tokio::time::Instant::now(), grace);
+                    say_nm_step(was, *nm, grace);
+                }
+                OwnerSign::NetworkdLost | OwnerSign::RuleOut => {}
+                OwnerSign::NetworkdOwned => return Err(Woken::Sign),
+                OwnerSign::Hole => return Err(Woken::Hole),
+            },
+            reading = &mut in_flight => return Ok(reading),
         }
-        let mut in_flight = std::pin::pin!(read());
-        loop {
-            tokio::select! {
-                // A sign ready beside the answer is taken first.
-                biased;
-                sign = owner_rule.or_landed(next_owner_sign(items)) => match sign {
-                    Some(sign @ (OwnerSign::NmLost | OwnerSign::NmOwned)) => {
-                        let was = *nm;
-                        *nm = nm.on_sign(sign, tokio::time::Instant::now(), grace);
-                        say_nm_step(was, *nm, grace);
-                    }
-                    Some(OwnerSign::NetworkdLost) => {}
-                    None | Some(OwnerSign::NetworkdOwned | OwnerSign::Hole) => break,
-                },
-                reading = &mut in_flight => return reading,
-            }
-        }
-        *undecided = 0;
     }
 }
 
@@ -1905,7 +1958,8 @@ enum Woken {
     /// change, networkd's or `NetworkManager`'s, may have gone missing
     /// (#1725 review, LOW 3).
     Hole,
-    /// The re-check timer of an undecided, failed or idle reading.
+    /// The re-check timer of an undecided, failed or idle reading, or the
+    /// one that reads networkd while the rule is not in (#1710).
     Timer,
     /// `NetworkManager` has stayed without its name for the grace period
     /// ([`NmName::Gone`]).
@@ -1930,29 +1984,41 @@ enum NmName {
 
 impl NmName {
     /// What the watch knows from the bus's `answer` to whether
-    /// `NetworkManager`'s name has an owner, asked at `now` while it took
-    /// `NetworkManager` to hold it: once the watch's rule is in place (#1718
-    /// re-review, LOW 2), after a hole (#1725 review), and at each idle
-    /// re-read on a bus that has not installed the rule (#1724). No owner starts
-    /// the grace period at `now`, since when it left is not known: a
-    /// `NetworkManager` being restarted is back within it, as for a loss the
-    /// watch sees. A question the bus did not answer leaves it [`Self::Held`],
-    /// as the watch took it before it asked: the next owner change says more.
+    /// `NetworkManager`'s name has an owner, asked at `now`: once the watch's
+    /// rule is in place (#1718 re-review, LOW 2), after a hole (#1725
+    /// review), and at each read on a timer while the rule is not in
+    /// (#1724, #1710) or after a question the bus did not answer (#1710).
+    ///
+    /// - **An owner** means it holds its name, wherever the watch was: one
+    ///   back inside a hole, or while the rule was out, is back, as for its
+    ///   owner change (#1710; until then the watch asked only while it took
+    ///   `NetworkManager` to hold its name, so one that came back unseen
+    ///   during its grace period or after it was taken to be gone).
+    /// - **No owner** starts the grace period at `now` from [`Self::Held`],
+    ///   since when it left is not known: a `NetworkManager` being restarted
+    ///   is back within it, as for a loss the watch sees. Anywhere else it
+    ///   says nothing new: a grace period that runs still runs from the loss
+    ///   the watch saw, and [`Self::Gone`] stays gone.
+    /// - **A question the bus did not answer** leaves what the watch knew, as
+    ///   it was before it asked: the caller asks again at its next read on a
+    ///   timer, and the next owner change says more.
     fn after_asking(
+        self,
         answer: &Result<bool, hytte_bus::BusError>,
         now: tokio::time::Instant,
         grace: Duration,
     ) -> Self {
-        match answer {
-            Ok(false) => Self::Lost { until: now + grace },
-            Ok(true) => Self::Held,
-            Err(e) => {
+        match (self, answer) {
+            (_, Ok(true)) => Self::Held,
+            (Self::Held, Ok(false)) => Self::Lost { until: now + grace },
+            (state, Ok(false)) => state,
+            (state, Err(e)) => {
                 tracing::debug!(
                     error = %e,
-                    "networkd: could not ask whether NetworkManager has its bus name; taking it to \
-                     hold it"
+                    "networkd: could not ask whether NetworkManager has its bus name; keeping what \
+                     the watch knows of it, and asking again at its next read on a timer"
                 );
-                Self::Held
+                state
             }
         }
     }
@@ -2087,7 +2153,9 @@ fn name_owner_changed() -> hytte_bus::SignalSubscription {
 
 /// The `NameOwnerChanged` subscription of the two watches here
 /// ([`takeover_reading`], [`fallback_reading`]), with the wait for its
-/// match rule bounded by [`NETWORKD_RECHECK`] (#1713 review, LOW-3).
+/// match rule bounded by [`NETWORKD_RECHECK`] (#1713 review, LOW-3), and
+/// what the watch knows of that rule: whether it is in now, and whether it
+/// has ever been (#1710).
 ///
 /// Each watch waits for the rule before its first question
 /// ([`subscribe_then_snapshot`], #1551). Until #1713's review that wait had
@@ -2096,62 +2164,133 @@ fn name_owner_changed() -> hytte_bus::SignalSubscription {
 /// noticed, and nothing said so. Past the deadline the question now goes
 /// out without the rule, with one `warn!`.
 ///
-/// Until the rule is in, an owner change reaches nobody, so the watches
-/// also wait for the rule itself ([`Self::or_landed`]): one that lands late
-/// is a hole, read as a `Resubscribed` marker is, since `hytte-bus` sends no
-/// marker for a first subscription however late it is. And while networkd
-/// runs, the stop watch asks the bus for its owner every
-/// [`NETWORKD_RECHECK`] instead of waiting for a loss that cannot reach it
-/// ([`fallback_reading`]); `listen`'s verdict still moves it there (#1726),
-/// since that comes from the poll and asks the bus about `NetworkManager`
-/// itself rather than following its name. The takeover watch has no such
-/// timer: on a bus that refuses the rule for good it reads networkd once, at
-/// the deadline, and then only on its own re-check timers (a failed,
-/// undecided or, since #1722, idle reading), so a networkd that starts later
-/// is not seen.
+/// While the rule is not in, an owner change reaches nobody. That is so
+/// before it first lands, and again from the moment a reconnect of the
+/// shell's own connection costs it until the bus installs it on the new
+/// connection, which a bus past its match-rule quota, or a policy, may
+/// refuse for good (#1710). So each watch waits for the rule's own moves
+/// beside its signs ([`Self::with_rule`]), and reads [`Self::is_installed`]
+/// to pick its wait:
+///
+/// - **A first landing, late, is a hole** ([`OwnerSign::Hole`]), read as a
+///   `Resubscribed` marker is, since `hytte-bus` sends no marker for a first
+///   subscription however late it is.
+/// - **The rule going is [`OwnerSign::RuleOut`]**, which changes no step: it
+///   only makes the watch pick its wait for a bus that tells it nothing.
+///   While networkd runs, the stop watch then asks the bus for its owner
+///   every [`NETWORKD_RECHECK`] instead of waiting for a loss that cannot
+///   reach it ([`fallback_reading`]); the takeover watch reads networkd that
+///   often, asking first whether `NetworkManager` still has its name
+///   ([`takeover_reading`]). The loss itself sends nothing: on an ordinary
+///   reconnect the rule is back well inside the first interval.
+/// - **The rule coming back after a loss ends nothing of its own.**
+///   `hytte-bus` queues a `Resubscribed` marker ahead of every rebuild of a
+///   rule that was in, so the marker is waiting by the time the rule reads
+///   as in again, and the marker is the hole.
+///
+/// Until #1710 the watch kept what it knew of the rule in one flag that only
+/// ever went from "not in" to "in", since `hytte-bus` said only when the rule
+/// landed, and this doc said the bus's later rebuilds of the rule come with
+/// a marker. They do only once a rebuild lands. So a rule lost on a
+/// reconnect and refused on the new connection still counted as in: no
+/// marker came and no timer ran, and a networkd that stopped then, or a
+/// `NetworkManager` that gave its name up, was not seen for the session.
+///
+/// `listen`'s verdict moves the stop watch whether the rule is in or not
+/// (#1726), since that comes from the poll and the watch asks the bus about
+/// `NetworkManager` itself rather than following its name.
 struct OwnerRule<H> {
     sub: H,
     /// Which watch this is, for the log lines.
     watch: &'static str,
-    /// Whether the bus has installed the rule, as far as the watch has
-    /// seen: by the deadline, or since ([`Self::or_landed`]).
-    installed: std::sync::atomic::AtomicBool,
+    /// Whether the bus has installed the rule at least once, as far as the
+    /// watch has seen: by the deadline, or since ([`Self::with_rule`]). Only
+    /// a first landing is a hole of its own; every later one comes behind a
+    /// marker (#1710).
+    landed: std::sync::atomic::AtomicBool,
 }
 
-impl<H: Handshake> OwnerRule<H> {
+impl<H: RuleWatch> OwnerRule<H> {
     fn new(sub: H, watch: &'static str) -> Self {
         Self {
             sub,
             watch,
-            installed: std::sync::atomic::AtomicBool::new(false),
+            landed: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
-    /// Whether the bus has installed the rule, as far as the watch has seen.
+    /// Whether the rule is in now ([`RuleWatch::is_subscribed`]): read, not
+    /// latched, so a rule a reconnect cost reads as out until the bus has
+    /// installed it again (#1710).
     fn is_installed(&self) -> bool {
-        self.installed.load(std::sync::atomic::Ordering::Relaxed)
+        self.sub.is_subscribed()
     }
 
-    /// Wait for `next`, a sign off the subscription, and while the rule is
-    /// not in, for the rule to land as well: `None` if it lands first. Once
-    /// it is in, this is `next`, since the bus's later rebuilds of it come
-    /// with a `Resubscribed` marker.
-    async fn or_landed<T>(&self, next: impl Future<Output = T>) -> Option<T> {
-        if self.is_installed() {
-            return Some(next.await);
+    /// Wait for `next`, the next sign off the subscription, and for the
+    /// rule's own moves beside it:
+    ///
+    /// - before the rule has first landed, for it to land:
+    ///   [`OwnerSign::Hole`] if it does first;
+    /// - while it is in, for it to go: [`OwnerSign::RuleOut`] if it does
+    ///   first (#1710);
+    /// - while it is out after a loss, for it to come back, which ends
+    ///   nothing: the wait goes on for `next`, now with the rule in, and the
+    ///   `Resubscribed` marker queued ahead of the rule's return is the sign
+    ///   that ends it.
+    ///
+    /// It waits for the rule to go only while the rule reads as in, and for
+    /// it to come back only while it reads as out. Both waits read the state
+    /// rather than an edge, so a loop that calls this on every pass arms
+    /// neither while it would resolve at once, and does not spin for the
+    /// length of an outage (the "In a loop" rule of
+    /// [`SignalSubscription::unsubscribed`](hytte_bus::SignalSubscription::unsubscribed)).
+    /// A loss and a return that both land while nothing polls this are
+    /// missed, and cost nothing: the return's marker is a hole.
+    async fn with_rule(&self, next: impl Future<Output = OwnerSign>) -> OwnerSign {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut next = std::pin::pin!(next);
+        if !self.landed.load(Relaxed) {
+            return tokio::select! {
+                biased;
+                () = self.sub.subscribed() => {
+                    self.landed.store(true, Relaxed);
+                    tracing::info!(
+                        watch = self.watch,
+                        "networkd: the bus has installed the NameOwnerChanged rule late; asking \
+                         again, since an owner change before it reached nobody"
+                    );
+                    OwnerSign::Hole
+                }
+                got = &mut next => got,
+            };
         }
-        tokio::select! {
-            biased;
-            () = self.sub.subscribed() => {
-                self.installed.store(true, std::sync::atomic::Ordering::Relaxed);
-                tracing::info!(
-                    watch = self.watch,
-                    "networkd: the bus has installed the NameOwnerChanged rule late; asking \
-                     again, since an owner change before it reached nobody"
-                );
-                None
+        loop {
+            if self.sub.is_subscribed() {
+                return tokio::select! {
+                    // The loss first: a sign still queued from before it is
+                    // taken in the wait without the rule.
+                    biased;
+                    () = self.sub.unsubscribed() => {
+                        tracing::debug!(
+                            watch = self.watch,
+                            every = ?NETWORKD_RECHECK,
+                            "networkd: the bus has lost the NameOwnerChanged rule; asking on a \
+                             timer until it is back"
+                        );
+                        OwnerSign::RuleOut
+                    }
+                    got = &mut next => got,
+                };
             }
-            got = next => Some(got),
+            tokio::select! {
+                biased;
+                () = self.sub.subscribed() => tracing::debug!(
+                    watch = self.watch,
+                    "networkd: the bus has installed the NameOwnerChanged rule again; its \
+                     marker reads what the watch missed"
+                ),
+                got = &mut next => return got,
+            }
         }
     }
 }
@@ -2163,7 +2302,7 @@ impl<H: Handshake> Handshake for OwnerRule<H> {
             .await
             .is_ok()
         {
-            self.installed
+            self.landed
                 .store(true, std::sync::atomic::Ordering::Relaxed);
         } else {
             tracing::warn!(
@@ -2320,17 +2459,24 @@ enum Handover {
 ///   for a hole while networkd is away, which asked only for its owner
 ///   before). A networkd still away then starts a new grace period, since
 ///   when it stopped is no longer known;
-/// - on a bus that has not installed the rule (#1713 review, LOW-3), the
-///   first read goes out after [`NETWORKD_RECHECK`] without it, a
-///   running networkd's owner is asked again every [`NETWORKD_RECHECK`],
-///   since its loss cannot reach the watch, and the rule landing late is a
-///   hole ([`OwnerRule`]). A networkd that stops is then replaced up to
-///   [`NETWORKD_RECHECK`] later than on a bus with the rule, since the grace
-///   period starts at the question that finds it gone. A `NetworkManager`
-///   that starts is not seen there at all, unless networkd stops or the
-///   poll's verdict next changes away from `Yes`: a verdict moves the watch there as it
-///   does with the rule, since its question needs no sign.
-///   ([`OwnerRule`] says what a watch can and cannot see without the rule.)
+/// - while the rule is not in (on a bus that has not installed it, #1713
+///   review, LOW-3; or since a reconnect cost it and the bus refused it on
+///   the new connection, #1710), a running networkd's owner is asked again
+///   every [`NETWORKD_RECHECK`], since its loss cannot reach the watch; the
+///   first read goes out after [`NETWORKD_RECHECK`] on a rule that has not
+///   landed, and a rule that lands late is a hole ([`OwnerRule`]). A
+///   networkd that stops is then replaced up to [`NETWORKD_RECHECK`] later
+///   than with the rule in, since the grace period starts at the question
+///   that finds it gone. A `NetworkManager` that starts cannot reach the
+///   watch either, so beside a networkd that the poll last found managing no
+///   link each such question goes on to the one a verdict asks, and to its
+///   check (#1710); until then such a `NetworkManager` was not seen unless
+///   networkd stopped or the poll's verdict next changed away from `Yes`. A
+///   verdict moves the watch whether the rule is in or not, since its
+///   question needs no sign. The loss of the rule asks nothing itself, and
+///   moves no step: only `Running`'s wait changes, to the timer
+///   ([`OwnerSign::RuleOut`]). ([`OwnerRule`] says what a watch can and
+///   cannot see without the rule.)
 ///
 /// Only one call is in flight at a time: each read races the next sign, and
 /// a sign that ends it drops the read before anything else is sent (#1657).
@@ -2346,7 +2492,7 @@ async fn fallback_reading<H, S, A, FA, NA, FNA, RN, FRN, R, FR, T>(
     grace: Duration,
 ) -> (Handover, T)
 where
-    H: Handshake,
+    H: RuleWatch,
     S: Stream<Item = SignalItem> + Unpin,
     A: Fn() -> FA,
     FA: Future<Output = Result<bool, hytte_bus::BusError>>,
@@ -2396,13 +2542,30 @@ where
     let mut nm_failing = NmFailing::new();
     loop {
         let moved = match state {
-            Fallback::Ask => Moved::To(Fallback::after_asking(
-                &has_owner().await,
-                Instant::now(),
-                grace,
-            )),
-            // No rule, so networkd losing its name reaches nobody: ask the
-            // bus again on a timer instead (#1713 review, LOW-3).
+            Fallback::Ask => {
+                let next = Fallback::after_asking(&has_owner().await, Instant::now(), grace);
+                // Without the rule a `NetworkManager` that starts reaches
+                // nobody either. Beside a networkd that the poll last found
+                // managing no link, the timer therefore goes on to the
+                // question a verdict asks, and to its check (#1710, from the
+                // #1718 review: until then such a `NetworkManager` was seen
+                // only once networkd stopped or the verdict changed). A
+                // verdict the watch had not seen yet is taken with it, since
+                // this is the question it would ask.
+                if next == Fallback::Running
+                    && !owner_rule.is_installed()
+                    && *verdict.borrow_and_update() != Manages::Yes
+                {
+                    Moved::Verdict
+                } else {
+                    Moved::To(next)
+                }
+            }
+            // No rule (not in yet, #1713 review, LOW-3; or lost since on a
+            // reconnect, #1710), so networkd losing its name reaches nobody:
+            // ask the bus again on a timer instead. With the rule in, its
+            // going ends the wait below (`OwnerSign::RuleOut`), and the
+            // step comes back here.
             Fallback::Running if !owner_rule.is_installed() => timeout(
                 NETWORKD_RECHECK,
                 wait_running(&mut items, &owner_rule, &mut verdict),
@@ -2446,8 +2609,9 @@ where
                 }
             }
         };
-        // A sign or a verdict ends start-up's own reads.
-        starting &= matches!(moved, Moved::To(_));
+        // A sign or a verdict ends start-up's own reads. The rule going does
+        // not: it says nothing about either daemon (#1710).
+        starting &= matches!(moved, Moved::To(_) | Moved::Sign(OwnerSign::RuleOut));
         verdict_check = matches!(moved, Moved::Verdict) || (verdict_check && state.takes_nm_loss());
         let (next, sign) = match moved {
             Moved::Sign(sign) => (state.on_sign(sign, Instant::now(), grace), Some(sign)),
@@ -2482,7 +2646,7 @@ async fn read_nm_or_sign<H, S, R, FR, T>(
     nm_failing: &mut NmFailing,
 ) -> Result<(Handover, T), Moved>
 where
-    H: Handshake,
+    H: RuleWatch,
     S: Stream<Item = SignalItem> + Unpin,
     R: Fn() -> FR,
     FR: Future<Output = Result<T, hytte_bus::BusError>>,
@@ -2525,7 +2689,7 @@ async fn wait_running<H, S>(
     verdict: &mut tokio::sync::watch::Receiver<Manages>,
 ) -> Moved
 where
-    H: Handshake,
+    H: RuleWatch,
     S: Stream<Item = SignalItem> + Unpin,
 {
     tokio::select! {
@@ -2848,6 +3012,9 @@ impl Fallback {
     /// Where `sign`, taken off the subscription at `now`, leaves the watch.
     fn on_sign(self, sign: OwnerSign, now: tokio::time::Instant, grace: Duration) -> Self {
         match (self, sign) {
+            // The rule going is no owner change: the step stays, and only
+            // its wait changes, `Running`'s to the timer (#1710).
+            (state, OwnerSign::RuleOut) => state,
             // networkd losing its name while it runs, or while the watch
             // checks it beside a `NetworkManager` that started (#1688), is a
             // stop like any other.
@@ -3083,6 +3250,11 @@ enum OwnerSign {
     /// A marker (`Resubscribed`, `Lagged`): an owner change may have gone
     /// missing.
     Hole,
+    /// Not an owner change: the bus has lost the watch's rule since it was
+    /// in, and has not installed it again (#1710, [`OwnerRule::with_rule`]).
+    /// It changes no step, and moves no state: it only makes a watch whose
+    /// wait counted on the rule pick its wait without it.
+    RuleOut,
 }
 
 /// What one `NameOwnerChanged` body says to the two watches. `None` for any
@@ -3127,8 +3299,15 @@ where
 
 /// The stop watch's next sign for a step at `state`: [`next_owner_sign`],
 /// or the owner rule landing late, which is a [`OwnerSign::Hole`]: an owner
-/// change before it reached nobody ([`OwnerRule::or_landed`], #1713 review,
+/// change before it reached nobody ([`OwnerRule::with_rule`], #1713 review,
 /// LOW-3).
+///
+/// The rule going ([`OwnerSign::RuleOut`], #1710) is a sign only to
+/// [`Fallback::Running`], the one step whose wait counts on the rule: it
+/// then waits on its timer instead. Every other step has a timer of its own,
+/// or a read in flight that such a sign would drop and send again, or (in
+/// [`Fallback::NmAbsent`]) no wait for a bus that tells it nothing, so there
+/// it is passed over.
 ///
 /// `NetworkManager` losing its name is a sign only to a check of networkd
 /// for it ([`Fallback::takes_nm_loss`]), which it ends (#1718 review,
@@ -3144,14 +3323,14 @@ where
 /// re-review).
 async fn next_sign<H, S>(items: &mut S, rule: &OwnerRule<H>, state: Fallback) -> OwnerSign
 where
-    H: Handshake,
+    H: RuleWatch,
     S: Stream<Item = SignalItem> + Unpin,
 {
     loop {
-        match rule.or_landed(next_owner_sign(items)).await {
-            Some(OwnerSign::NmLost) if !state.takes_nm_loss() => {}
-            Some(sign) => return sign,
-            None => return OwnerSign::Hole,
+        match rule.with_rule(next_owner_sign(items)).await {
+            OwnerSign::NmLost if !state.takes_nm_loss() => {}
+            OwnerSign::RuleOut if state != Fallback::Running => {}
+            sign => return sign,
         }
     }
 }
@@ -3164,10 +3343,12 @@ async fn networkd_has_owner() -> Result<bool, hytte_bus::BusError> {
 
 /// Ask the bus whether anyone owns `NetworkManager`'s name: the takeover
 /// watch's question when it starts ([`takeover_reading`], #1718 re-review,
-/// LOW 2), after a hole (#1725 review) and at each idle re-read on a bus
-/// without its rule (#1724), and the stop watch's on each verdict from
-/// `listen`'s poll that networkd no longer manages a link
-/// ([`Fallback::after_the_verdict`], #1726).
+/// LOW 2), after a hole (#1725 review), and at each read on a timer while
+/// its rule is not in (#1724, #1710) or after a question the bus left
+/// unanswered (#1710); and the stop watch's on each verdict from `listen`'s
+/// poll that networkd no longer manages a link
+/// ([`Fallback::after_the_verdict`], #1726), and at each question on its
+/// timer without the rule beside such a networkd (#1710).
 async fn networkmanager_has_owner() -> Result<bool, hytte_bus::BusError> {
     name_has_owner(crate::wifi_backend::NM_BUS_NAME).await
 }
@@ -4491,12 +4672,62 @@ mod tests {
         At(u64),
         /// Never: a bus that refuses it.
         Never,
+        /// In and out as the script says, each entry the second it starts
+        /// at and whether the rule is in from then on, and out before the
+        /// first (#1710): `&[(0, true), (30, false)]` is a rule that is in at
+        /// once and lost at 30 s on a reconnect whose rebuild the bus
+        /// refuses for good.
+        Script(&'static [(u64, bool)]),
     }
+
+    impl RuleIn {
+        /// Whether the rule is in at `now`, and when that next changes.
+        fn at(
+            self,
+            started: tokio::time::Instant,
+            now: tokio::time::Instant,
+        ) -> (bool, Option<tokio::time::Instant>) {
+            match self {
+                Self::Now => (true, None),
+                Self::At(secs) => {
+                    let lands = started + Duration::from_secs(secs);
+                    (now >= lands, (now < lands).then_some(lands))
+                }
+                Self::Never => (false, None),
+                Self::Script(script) => {
+                    let mut installed = false;
+                    for &(secs, state) in script {
+                        let at = started + Duration::from_secs(secs);
+                        if at > now {
+                            return (installed, Some(at));
+                        }
+                        installed = state;
+                    }
+                    (installed, None)
+                }
+            }
+        }
+    }
+
+    /// How many times a [`Recording`] lets the wait for its rule to go
+    /// resolve before it fails the test (#1710).
+    ///
+    /// The limit is what can see a busy loop at all. A watch that arms that
+    /// wait while the rule is out has it resolve at once, on every pass, for
+    /// the whole outage (`hytte-bus`'s "In a loop" rule). tokio's budget
+    /// makes such a loop yield, but it wakes itself as it does, so the
+    /// runtime is never idle and paused time never moves: no timeout in the
+    /// test would end for an assertion to look at the record. A watch that
+    /// waits on the rule as it should sees each loss once.
+    const RULE_OUT_LIMIT: usize = 20;
 
     /// A subscription whose handshake is ready when its [`RuleIn`] says,
     /// counted from the instant given; with [`RuleIn::Now`] not until polled
     /// twice, so a wait that is created but not awaited to the end is
-    /// caught. It logs into the same record as the reads.
+    /// caught. It logs into the same record as the reads: each time the wait
+    /// for the rule resolves (`rule installed`, with the second unless
+    /// [`RuleIn::Now`]), and each time the wait for it to go does (`rule out
+    /// @<s>s`, #1710).
     struct Recording<'a>(
         &'a std::cell::RefCell<Vec<String>>,
         RuleIn,
@@ -4517,8 +4748,48 @@ mod tests {
                         log.borrow_mut().push(format!("rule installed @{secs}s"));
                     }
                     RuleIn::Never => std::future::pending().await,
+                    RuleIn::Script(_) => loop {
+                        let now = tokio::time::Instant::now();
+                        match rule.at(started, now) {
+                            (true, _) => {
+                                let secs = started.elapsed().as_secs();
+                                log.borrow_mut().push(format!("rule installed @{secs}s"));
+                                return;
+                            }
+                            (false, Some(change)) => tokio::time::sleep_until(change).await,
+                            (false, None) => std::future::pending().await,
+                        }
+                    },
                 }
             }
+        }
+    }
+
+    impl RuleWatch for Recording<'_> {
+        fn unsubscribed(&self) -> impl Future<Output = ()> {
+            let Self(log, rule, started) = *self;
+            async move {
+                loop {
+                    match rule.at(started, tokio::time::Instant::now()) {
+                        (false, _) => break,
+                        (true, Some(change)) => tokio::time::sleep_until(change).await,
+                        (true, None) => std::future::pending().await,
+                    }
+                }
+                let secs = started.elapsed().as_secs();
+                let mut log = log.borrow_mut();
+                log.push(format!("rule out @{secs}s"));
+                let outs = log.iter().filter(|l| l.starts_with("rule out")).count();
+                assert!(
+                    outs <= RULE_OUT_LIMIT,
+                    "the wait for the rule to go resolved {outs} times: a busy loop ({log:?})"
+                );
+            }
+        }
+
+        fn is_subscribed(&self) -> bool {
+            let Self(_, rule, started) = *self;
+            rule.at(started, tokio::time::Instant::now()).0
         }
     }
 
@@ -4526,8 +4797,9 @@ mod tests {
     /// `reads`, recording the subscription, each item the watch takes off the
     /// stream (by the name it is about), each read, and each question whether
     /// `NetworkManager` has its name (`nm has owner`, answered `true`; #1718
-    /// re-review; after a hole since the #1725 review, and at an idle re-read
-    /// on a bus without the rule since #1724). Returns the reading
+    /// re-review; after a hole since the #1725 review, and at a read on a
+    /// timer without the rule since #1724, or after an unanswered question
+    /// since #1710). Returns the reading
     /// it took over with and the record, or `None` if it did not end within
     /// `budget` (paused time).
     async fn drive_takeover(
@@ -4655,16 +4927,18 @@ mod tests {
     /// networkd that started before the rule announced itself to nobody
     /// (#1713 review, LOW-3). It asks whether `NetworkManager` still has its
     /// name first, since a loss of that name before the rule reached nobody
-    /// either (#1725 review, LOW 3).
+    /// either (#1725 review, LOW 3). The rule lands at 15 s, before the
+    /// watch's first read without it (20 s, #1710), so the landing is what
+    /// reads.
     ///
-    /// **Falsification:** ignore the rule landing and the second read never
-    /// comes; treat it as networkd changing hands (`Woken::Sign`) and the
-    /// second question is not asked.
+    /// **Falsification:** ignore the rule landing and the second read comes
+    /// only at 20 s, the timer's; treat it as networkd changing hands
+    /// (`Woken::Sign`) and the second question is not asked.
     #[tokio::test(start_paused = true)]
     async fn a_takeover_watchs_rule_that_lands_late_reads_networkd_again() {
         let started = tokio::time::Instant::now();
         let (taken, log) = drive_takeover_ruled(
-            RuleIn::At(25),
+            RuleIn::At(15),
             LinkBackend::NetworkManager,
             vec![Ok(true)],
             futures_util::stream::empty(),
@@ -4673,18 +4947,77 @@ mod tests {
         )
         .await;
         assert_eq!(taken, Some(vec!["eth0".to_owned()]), "{log:?}");
-        assert_eq!(started.elapsed(), Duration::from_secs(25));
+        assert_eq!(started.elapsed(), Duration::from_secs(15));
         assert_eq!(
             log,
             [
                 "subscribe",
                 "read",
                 "nm has owner",
-                "rule installed @25s",
+                "rule installed @15s",
                 "nm has owner",
                 "read"
             ]
         );
+    }
+
+    /// While the takeover watch's rule is not in, it reads networkd every
+    /// [`NETWORKD_RECHECK`], whatever the last reading was, since no owner
+    /// change reaches it (#1710; the design's Q2, answer A). Until #1710 a
+    /// networkd that was not running, on a bus that refused the rule, was
+    /// never read again: the watch waited for an owner change that could
+    /// not come. The two cases are the rule never landing (the first read at
+    /// its deadline, 10 s) and the rule lost at 30 s on a reconnect whose
+    /// rebuild the bus refuses; networkd starts at 45 s either way.
+    ///
+    /// **Falsification:** drop the 10 s timer while the rule is out and
+    /// neither case ends; read the rule as in once it has landed (the
+    /// latched flag before #1710) and the second does not.
+    #[tokio::test(start_paused = true)]
+    async fn without_its_rule_the_takeover_watch_reads_networkd_every_ten_seconds() {
+        for (case, rule, not_running_reads, log_want) in [
+            (
+                // Read at 10, 20, 30 and 40 s, finding it not running.
+                "the rule never lands",
+                RuleIn::Never,
+                4,
+                vec!["subscribe", "read", "read", "read", "read", "read"],
+            ),
+            (
+                // Read at 0 and 40 s, finding it not running.
+                "the rule is lost at 30 s",
+                RuleIn::Script(&[(0, true), (30, false)]),
+                2,
+                vec![
+                    "subscribe",
+                    "rule installed @0s",
+                    "read",
+                    "rule out @30s",
+                    "read",
+                    "read",
+                ],
+            ),
+        ] {
+            let started = tokio::time::Instant::now();
+            let mut reads: Vec<_> = (0..not_running_reads).map(|_| not_running()).collect();
+            reads.push(Ok(vec![managed("eth0")]));
+            let (taken, log) = drive_takeover_ruled(
+                rule,
+                LinkBackend::None,
+                Vec::new(),
+                futures_util::stream::empty(),
+                reads,
+                NETWORKD_IDLE_RECHECK * 10,
+            )
+            .await;
+            assert_eq!(taken, Some(vec!["eth0".to_owned()]), "{case}: {log:?}");
+            assert_eq!(
+                started.elapsed(),
+                Duration::from_secs(50),
+                "{case}: {log:?}"
+            );
+            assert_eq!(log, log_want, "{case}");
+        }
     }
 
     /// networkd is read again when its name gains an owner, and on nothing
@@ -5600,8 +5933,8 @@ mod tests {
 
     /// What the takeover watch knows of `NetworkManager`'s name, as a table,
     /// and the rule it judges a reading by (#1718 review, MED), and where
-    /// the bus's answer when the watch starts leaves it (its re-review, LOW
-    /// 2).
+    /// the bus's answer to a question leaves it, from wherever the watch is
+    /// (its re-review, LOW 2; #1710).
     ///
     /// **Falsification:** each arm of `NmName::on_sign`, `NmName::rule` and
     /// `NmName::after_asking` changed fails its row here.
@@ -5648,20 +5981,29 @@ mod tests {
         ] {
             assert_eq!(nm.rule(from), rule, "{nm:?} from {from:?}");
         }
-        for (answer, to) in [
+        for (from, answer, to) in [
             (
+                NmName::Held,
                 Ok(false),
                 NmName::Lost {
                     until: later + grace,
                 },
             ),
-            (Ok(true), NmName::Held),
-            (Err(timed_out()), NmName::Held),
+            (NmName::Held, Ok(true), NmName::Held),
+            (NmName::Held, Err(timed_out()), NmName::Held),
+            // Since #1710 the watch asks wherever it is: an owner is one
+            // back unseen, and no owner says nothing new.
+            (lost, Ok(true), NmName::Held),
+            (lost, Ok(false), lost),
+            (lost, Err(timed_out()), lost),
+            (NmName::Gone, Ok(true), NmName::Held),
+            (NmName::Gone, Ok(false), NmName::Gone),
+            (NmName::Gone, Err(timed_out()), NmName::Gone),
         ] {
             assert_eq!(
-                NmName::after_asking(&answer, later, grace),
+                from.after_asking(&answer, later, grace),
                 to,
-                "{answer:?}"
+                "{from:?} asked: {answer:?}"
             );
         }
     }
@@ -6522,7 +6864,7 @@ mod tests {
     /// (a hole while it runs, #1718 review) rather than ask at its next
     /// timer, and waits for signs from then on (#1713 review, LOW-3).
     ///
-    /// **Falsification:** ignore the rule landing (`OwnerRule::or_landed`
+    /// **Falsification:** ignore the rule landing (`OwnerRule::with_rule`
     /// waiting for `next` alone) and the timer asks at 20 s, for an owner
     /// the script does not have.
     #[tokio::test(start_paused = true)]
@@ -8070,8 +8412,9 @@ mod tests {
     ///   nothing to read again.
     ///
     /// A hole asks whether `NetworkManager` has its name before it reads
-    /// (#1725 review, LOW 3); with the rule in, neither a re-read on the
-    /// timer nor a read networkd changing hands prompts does.
+    /// (#1725 review, LOW 3); with the rule in and the last question
+    /// answered, neither a re-read on the timer nor a read networkd changing
+    /// hands prompts does.
     ///
     /// **Falsification:** arm the timer after a reading that found networkd
     /// not running too and the first case reads at 60 s; leave it armed
@@ -8164,20 +8507,24 @@ mod tests {
     /// - Beside a networkd that stays undecided, a hole at 35 s (between two
     ///   of its re-reads): taken at 45 s. Until the review there was no idle
     ///   re-read beside it to ask, and the list never moved (T1).
-    /// - A `NetworkManager` that holds its name, or that the bus could not
-    ///   say about, keeps the list. The idle re-read at 90 s then asks
-    ///   nothing: with the rule in, a loss reaches the watch as a sign or
-    ///   falls into a hole, which asks.
+    /// - A `NetworkManager` that holds its name keeps the list. The idle
+    ///   re-read at 90 s then asks nothing: with the rule in, a loss reaches
+    ///   the watch as a sign or falls into a hole, which asks.
+    /// - One the bus could not say about keeps the list too, and the idle
+    ///   re-read at 90 s asks again, since the unanswered question said
+    ///   nothing (#1710; it finds it gone in
+    ///   `an_unanswered_question_is_asked_again_at_the_next_read_on_a_timer`).
     /// - One back within the grace period the question started (35 s) is a
     ///   restart, as for a loss the watch sees: nothing is read at its end.
     ///
     /// The rule landing late, and a bus that refuses it, are
-    /// `without_the_rule_the_takeover_watch_asks_when_it_lands_or_at_the_idle_re_read`.
+    /// `without_the_rule_the_takeover_watch_asks_when_it_lands_or_at_each_re_read`.
     ///
     /// **Falsification:** ask only on the idle timer (the watch before the
     /// review) and the first two cases do not end; ask on the idle timer
-    /// with the rule in too and the third and fourth cases' records gain a
-    /// question at 90 s.
+    /// with the rule in whatever the last answer was and the third case's
+    /// record gains a question at 90 s; forget an unanswered question (the
+    /// watch before #1710) and the fourth case's record loses its own.
     #[tokio::test(start_paused = true)]
     async fn a_networkmanager_gone_inside_a_hole_is_asked_about_at_the_hole() {
         let hole = |at| (at, SignalItem::Resubscribed);
@@ -8217,10 +8564,10 @@ mod tests {
             ),
             (
                 "unanswered",
-                vec![Ok(true), Err(timed_out())],
+                vec![Ok(true), Err(timed_out()), Ok(true)],
                 vec![hole(30)],
                 idle,
-                asked_at_the_hole(),
+                vec!["marker", "nm has owner", "read", "nm has owner", "read"],
                 None,
             ),
             (
@@ -8265,28 +8612,32 @@ mod tests {
     /// Beside an idle networkd, read first at the rule's deadline (10 s) and
     /// asked about then, with `NetworkManager` gone after that:
     ///
-    /// - a rule that lands late (30 s) is a hole too, and asks: taken at
-    ///   40 s, the end of the grace period that answer starts;
-    /// - on a bus that refuses the rule for good, the idle re-read (70 s)
-    ///   asks before it reads: taken at 80 s.
+    /// - a rule that lands late (15 s) is a hole too, and asks: taken at
+    ///   25 s, the end of the grace period that answer starts;
+    /// - on a bus that refuses the rule for good, the read 10 s after the
+    ///   last one (20 s) asks before it reads: taken at 30 s. Until #1710
+    ///   the idle re-read asked, a minute after the last read (70 s), and
+    ///   the list was taken at 80 s.
     ///
     /// **Falsification:** read the rule landing as networkd changing hands
-    /// (`Woken::Sign`) and the first case does not end; drop the idle
-    /// question, or ask it and ignore the answer, and the second does not.
+    /// (`Woken::Sign`) and the first case does not end; drop the question
+    /// at a read on a timer without the rule, or ask it and ignore the
+    /// answer, and the second does not; drop the 10 s timer while the rule
+    /// is out (the watch before #1710) and the second ends at 80 s.
     #[tokio::test(start_paused = true)]
-    async fn without_the_rule_the_takeover_watch_asks_when_it_lands_or_at_the_idle_re_read() {
+    async fn without_the_rule_the_takeover_watch_asks_when_it_lands_or_at_each_re_read() {
         for (case, rule, log_want, taken_at) in [
             (
                 "the rule lands late",
-                RuleIn::At(30),
-                vec!["rule installed @30s", "nm has owner", "read", "read"],
-                40,
+                RuleIn::At(15),
+                vec!["rule installed @15s", "nm has owner", "read", "read"],
+                25,
             ),
             (
                 "a bus that refuses the rule",
                 RuleIn::Never,
                 vec!["nm has owner", "read", "read"],
-                80,
+                30,
             ),
         ] {
             let started = tokio::time::Instant::now();
@@ -8310,32 +8661,36 @@ mod tests {
         }
     }
 
-    /// While `NetworkManager`'s grace period runs, the takeover watch asks
-    /// the bus nothing (the `nm == NmName::Held` guard on its question,
-    /// #1725 review, NIT 1): the grace period runs from the loss the watch
-    /// saw, and a no-owner answer would restart it there. `NetworkManager`
-    /// is lost at 55 s, so its grace period ends at 65 s:
+    /// While `NetworkManager`'s grace period runs, a no-owner answer does
+    /// not restart it: it runs from the loss the watch saw (#1725 review,
+    /// NIT 1). `NetworkManager` is lost at 55 s, so its grace period ends at
+    /// 65 s:
     ///
-    /// - a hole at 58 s reads networkd, by the `NetworkManager` rule, and
-    ///   asks nothing;
+    /// - a hole at 58 s asks, since #1710 (until then the question was
+    ///   asked only while the watch took `NetworkManager` to hold its name),
+    ///   finds no owner, and reads networkd, by the `NetworkManager` rule;
     /// - the idle re-read at 60 s (the review's T3) reads networkd and asks
-    ///   nothing.
+    ///   nothing: the rule is in, and the watch's last question was
+    ///   answered.
     ///
     /// Either way networkd is read again at 65 s, by the rule from no
-    /// source, and takes the list, after the one question the watch asked
-    /// when it started.
+    /// source, and takes the list. A `NetworkManager` back inside such a
+    /// hole is `a_question_finds_a_networkmanager_back_that_no_owner_change_reached`.
     ///
-    /// **Falsification:** ask whenever `NetworkManager` is not
-    /// [`NmName::Gone`] (`nm != NmName::Gone` for the guard) and the hole
-    /// asks, the answer restarts the grace period there, and the list is
-    /// taken at 68 s, after two questions.
+    /// **Falsification:** restart the grace period on a no-owner answer
+    /// from `NmName::Lost` and the list is taken at 68 s.
     #[tokio::test(start_paused = true)]
-    async fn inside_networkmanagers_grace_period_the_takeover_watch_asks_nothing() {
+    async fn inside_networkmanagers_grace_period_a_question_does_not_restart_it() {
         for (case, items, log_want) in [
             (
                 "a hole at 58 s",
                 vec![sign(55, NM_LOST), (58, SignalItem::Resubscribed)],
-                vec!["org.freedesktop.NetworkManager lost", "marker", "read"],
+                vec![
+                    "org.freedesktop.NetworkManager lost",
+                    "marker",
+                    "nm has owner",
+                    "read",
+                ],
             ),
             (
                 "the idle re-read at 60 s",
@@ -8942,6 +9297,502 @@ mod tests {
                 "read nm @25s",
             ]
         );
+    }
+
+    // --- a rule lost on a reconnect and refused on the new connection (#1710) ---
+
+    /// How many entries of `log` start with `prefix`.
+    fn count_of(log: &[String], prefix: &str) -> usize {
+        log.iter().filter(|l| l.starts_with(prefix)).count()
+    }
+
+    /// **The #1727 review's case.** The stop watch's rule is in, and is lost
+    /// at 30 s on a reconnect whose rebuild the bus refuses for good, so no
+    /// `Resubscribed` marker comes. Since #1710 the loss puts the watch's
+    /// `Running` wait on its timer: it asks for networkd's owner 10 s after
+    /// the loss and every 10 s after that, and a networkd that has stopped
+    /// by then (here between the questions at 40 s and 50 s) is replaced at
+    /// the end of the grace period that answer starts. The loss itself asks
+    /// nothing. Until #1710 the watch went on counting the rule as in and
+    /// waited for a loss that could not reach it, so the list stayed on
+    /// networkd's dead links for the session (the review's S1; before #1726
+    /// a minute re-read handed it over at about 70 s).
+    ///
+    /// **Falsification:** remove the loss arm from `OwnerRule::with_rule`, or
+    /// read the rule as in once it has landed (`is_installed` latched), and
+    /// the watch never ends; make the loss ask at once and the record gains
+    /// a question at 30 s.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_watchs_rule_lost_on_a_reconnect_asks_on_a_timer() {
+        let (ended, log) = drive_fallback_ruled(
+            RuleIn::Script(&[(0, true), (30, false)]),
+            Vec::new(),
+            vec![Ok(true), Ok(false)],
+            vec![nm_links()],
+            NETWORKD_IDLE_RECHECK * 10,
+        )
+        .await;
+        assert_eq!(
+            ended,
+            Some((vec!["nm0".to_owned()], Duration::from_secs(60))),
+            "{log:?}"
+        );
+        assert_eq!(
+            log,
+            [
+                "subscribe",
+                "rule installed @0s",
+                "first read of networkd @0s",
+                "rule out @30s",
+                "has owner @40s",
+                "has owner @50s",
+                "read nm @60s",
+            ]
+        );
+    }
+
+    /// A rule lost on an ordinary reconnect is back within the first
+    /// interval, behind its `Resubscribed` marker, and the marker is the
+    /// hole: the stop watch reads networkd at 35 s and waits with the rule
+    /// in again, asking nothing on a timer. Neither the loss nor the return
+    /// asks or reads anything of its own (the #1710 design's rule: losing
+    /// the rule switches on the fallback, and is no hole to re-read), so the
+    /// reconnect costs the one read the marker asks for. networkd losing its
+    /// name at 100 s then reaches the watch, as on a rule that never went.
+    ///
+    /// **Falsification:** read the rule's return as a hole of its own, as a
+    /// first landing is, and networkd is read twice at 35 s; read the rule
+    /// as out for good after a loss and the watch asks for networkd's owner
+    /// at 45 s, which the script does not answer.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_watchs_rule_lost_and_back_is_read_at_its_marker_alone() {
+        let (ended, log) = drive_fallback_ruled(
+            RuleIn::Script(&[(0, true), (30, false), (35, true)]),
+            vec![(35, SignalItem::Resubscribed), sign(100, LOST)],
+            Vec::new(),
+            vec![nm_links()],
+            NETWORKD_IDLE_RECHECK * 10,
+        )
+        .await;
+        assert_eq!(
+            ended,
+            Some((vec!["nm0".to_owned()], Duration::from_secs(110))),
+            "{log:?}"
+        );
+        assert_eq!(
+            log,
+            [
+                "subscribe",
+                "rule installed @0s",
+                "first read of networkd @0s",
+                "rule out @30s",
+                "rule installed @35s",
+                "marker",
+                "read networkd @35s",
+                "org.freedesktop.network1 lost",
+                "read nm @110s",
+            ]
+        );
+    }
+
+    /// A rule lost for good costs the stop watch one question every 10 s for
+    /// as long as it stays out, and nothing more: it sees the loss once, and
+    /// does not wait for the rule to go again until the rule is back
+    /// (`hytte-bus`'s "In a loop" rule). Ten minutes of it: the loss at 30 s,
+    /// 55 questions that find networkd running (40 s to 580 s), and the one
+    /// at 590 s that does not.
+    ///
+    /// **Falsification:** wait for the rule to go on every pass once it has
+    /// landed (`self.landed` for `self.sub.is_subscribed()` in
+    /// `OwnerRule::with_rule`) and the watch spins at 30 s, which
+    /// [`RULE_OUT_LIMIT`] turns into a failure.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_watch_whose_rule_is_out_for_good_does_not_spin() {
+        let mut owner: Vec<_> = (0..55).map(|_| Ok(true)).collect();
+        owner.push(Ok(false));
+        let (ended, log) = drive_fallback_ruled(
+            RuleIn::Script(&[(0, true), (30, false)]),
+            Vec::new(),
+            owner,
+            vec![nm_links()],
+            NETWORKD_IDLE_RECHECK * 11,
+        )
+        .await;
+        assert_eq!(
+            ended,
+            Some((vec!["nm0".to_owned()], Duration::from_secs(600))),
+            "{log:?}"
+        );
+        assert_eq!(count_of(&log, "rule out"), 1, "{log:?}");
+        assert_eq!(count_of(&log, "has owner"), 56, "{log:?}");
+        assert_eq!(log.len(), 3 + 1 + 56 + 1, "{log:?}");
+    }
+
+    /// Without its rule the stop watch is not told that `NetworkManager` has
+    /// started either. So beside a networkd that `listen`'s poll last found
+    /// managing no link, each question on the timer that finds networkd
+    /// running goes on to the one a verdict asks, and a `NetworkManager`
+    /// there is checked for and takes the list (#1710, from the #1718
+    /// review: until then it was seen only once networkd stopped, or the
+    /// poll's verdict next changed). networkd manages nothing from the
+    /// start, the poll says so, and `NetworkManager`, not running then,
+    /// starts unseen:
+    ///
+    /// - the rule never lands: the first read at its deadline (10 s), the
+    ///   verdict at 12 s finds no `NetworkManager`, and the timer's question
+    ///   at 22 s finds one;
+    /// - the rule is lost at 30 s: the verdict at 5 s finds none, and the
+    ///   timer's first question after the loss (40 s) finds one.
+    ///
+    /// With the rule in there is no timer: `NetworkManager` starting is a
+    /// sign.
+    ///
+    /// **Falsification:** leave the timer's question at networkd's owner
+    /// (the watch before #1710) and neither case ends within ten minutes;
+    /// ask on the timer whatever the poll last said and
+    /// `a_stop_watch_whose_rule_never_lands_asks_on_a_timer` gains questions.
+    #[tokio::test(start_paused = true)]
+    async fn without_its_rule_the_stop_watch_asks_about_networkmanager_beside_an_idle_networkd() {
+        for (case, rule, verdict_at, log_want, taken_at) in [
+            (
+                "the rule never lands",
+                RuleIn::Never,
+                12,
+                vec![
+                    "subscribe",
+                    "first read of networkd @10s",
+                    "read nm @10s",
+                    "verdict No @12s",
+                    "nm has owner @12s",
+                    "has owner @22s",
+                    "nm has owner @22s",
+                    "read networkd @22s",
+                    "read nm @22s",
+                ],
+                22,
+            ),
+            (
+                "the rule is lost at 30 s",
+                RuleIn::Script(&[(0, true), (30, false)]),
+                5,
+                vec![
+                    "subscribe",
+                    "rule installed @0s",
+                    "first read of networkd @0s",
+                    "read nm @0s",
+                    "verdict No @5s",
+                    "nm has owner @5s",
+                    "rule out @30s",
+                    "has owner @40s",
+                    "nm has owner @40s",
+                    "read networkd @40s",
+                    "read nm @40s",
+                ],
+                40,
+            ),
+        ] {
+            let script = StopScript {
+                rule,
+                items: Vec::new(),
+                start: Ok(idle()),
+                owner: (0..60).map(|_| Ok(true)).collect(),
+                verdicts: vec![(verdict_at, Manages::No)],
+                nm_owner: vec![Ok(false), Ok(true)],
+                networkd: Some(vec![Ok(idle())]),
+                nm: vec![nm_not_running(), nm_links()],
+            };
+            let (ended, log) = drive_fallback_beside(script, NETWORKD_IDLE_RECHECK * 10).await;
+            assert_eq!(
+                ended,
+                Some((
+                    Handover::ManagesNothing,
+                    vec!["nm0".to_owned()],
+                    Duration::from_secs(taken_at)
+                )),
+                "{case}: {log:?}"
+            );
+            assert_eq!(log, log_want, "{case}");
+        }
+    }
+
+    /// **The #1725 re-check's first case.** From `NetworkManager`, beside an
+    /// idle networkd, the takeover watch's rule is lost at 30 s on a
+    /// reconnect whose rebuild the bus refuses, so no hole comes, and
+    /// `NetworkManager` gives its name up unseen. Since #1710 the watch reads
+    /// networkd 10 s after the loss and asks first whether `NetworkManager`
+    /// still has its name: no owner (40 s) starts the grace period, and at
+    /// its end (50 s) networkd takes the list by the rule from no source.
+    /// Until #1710 the rule still counted as in, so the idle re-read asked
+    /// nothing, and the loss was not seen for the session (the re-check:
+    /// not taken in ten minutes).
+    ///
+    /// **Falsification:** read the rule as in once it has landed (the latched
+    /// flag) and the watch never ends; drop the question at a read on a
+    /// timer without the rule and it never ends either; drop the 10 s timer
+    /// while the rule is out and the idle re-read (60 s) asks, so the list
+    /// is taken at 70 s.
+    #[tokio::test(start_paused = true)]
+    async fn a_takeover_watchs_rule_lost_on_a_reconnect_asks_about_networkmanager() {
+        let started = tokio::time::Instant::now();
+        let (taken, log) = drive_takeover_ruled(
+            RuleIn::Script(&[(0, true), (30, false)]),
+            LinkBackend::NetworkManager,
+            vec![Ok(true), Ok(false)],
+            futures_util::stream::empty(),
+            (0..10).map(|_| Ok(idle())).collect(),
+            NETWORKD_IDLE_RECHECK * 10,
+        )
+        .await;
+        assert_eq!(taken, Some(names(&idle())), "{log:?}");
+        assert_eq!(started.elapsed(), Duration::from_secs(50), "{log:?}");
+        assert_eq!(
+            log,
+            [
+                "subscribe",
+                "rule installed @0s",
+                "read",
+                "nm has owner",
+                "rule out @30s",
+                "nm has owner",
+                "read",
+                "read",
+            ]
+        );
+    }
+
+    /// A takeover watch's rule lost on an ordinary reconnect and back at
+    /// 35 s, behind its marker: the marker is the hole, which asks about
+    /// `NetworkManager` and reads networkd as any hole does, and from then
+    /// on the watch waits with the rule in. Nothing is read 10 s after the
+    /// loss, and the idle re-read at 95 s asks nothing. Neither the loss nor
+    /// the return asks or reads anything of its own (#1710).
+    ///
+    /// **Falsification:** read the rule as out for good after a loss and
+    /// the watch reads (and asks) 10 s after the hole; read the return as a
+    /// hole of its own and the hole is asked about and read twice; make the
+    /// loss ask or read at once and the record gains them at 30 s.
+    #[tokio::test(start_paused = true)]
+    async fn a_takeover_watchs_rule_lost_and_back_is_read_at_its_marker_alone() {
+        let (taken, log) = drive_takeover_ruled(
+            RuleIn::Script(&[(0, true), (30, false), (35, true)]),
+            LinkBackend::NetworkManager,
+            Vec::new(),
+            at_seconds(vec![(35, SignalItem::Resubscribed)]),
+            (0..10).map(|_| Ok(idle())).collect(),
+            // Past the idle re-read a minute after the hole, short of the
+            // next.
+            Duration::from_secs(140),
+        )
+        .await;
+        assert_eq!(taken, None, "{log:?}");
+        assert_eq!(
+            log,
+            [
+                "subscribe",
+                "rule installed @0s",
+                "read",
+                "nm has owner",
+                "rule out @30s",
+                "rule installed @35s",
+                "marker",
+                "nm has owner",
+                "read",
+                "read",
+            ]
+        );
+    }
+
+    /// A rule lost for good costs the takeover watch one question about
+    /// `NetworkManager` and one read of networkd every 10 s for as long as
+    /// it stays out, and nothing more: it sees the loss once, and does not
+    /// wait for the rule to go again until the rule is back. Ten minutes of
+    /// it, beside an idle networkd and a `NetworkManager` that holds its
+    /// name: the start-up read and question, the loss at 30 s, and a
+    /// question and a read at 40 s, 50 s, and so on to 600 s.
+    ///
+    /// **Falsification:** wait for the rule to go on every pass once it has
+    /// landed (`self.landed` for `self.sub.is_subscribed()` in
+    /// `OwnerRule::with_rule`) and the watch spins at 30 s, which
+    /// [`RULE_OUT_LIMIT`] turns into a failure.
+    #[tokio::test(start_paused = true)]
+    async fn a_takeover_watch_whose_rule_is_out_for_good_does_not_spin() {
+        let (taken, log) = drive_takeover_ruled(
+            RuleIn::Script(&[(0, true), (30, false)]),
+            LinkBackend::NetworkManager,
+            Vec::new(),
+            futures_util::stream::empty(),
+            (0..100).map(|_| Ok(idle())).collect(),
+            Duration::from_secs(605),
+        )
+        .await;
+        assert_eq!(taken, None, "{log:?}");
+        assert_eq!(count_of(&log, "rule out"), 1, "{log:?}");
+        assert_eq!(count_of(&log, "read"), 1 + 57, "{log:?}");
+        assert_eq!(count_of(&log, "nm has owner"), 1 + 57, "{log:?}");
+    }
+
+    /// **The #1725 re-check's second case.** A question the bus does not
+    /// answer (its deadline missed with the connection alive, so no second
+    /// marker follows) says nothing about `NetworkManager`, so since #1710
+    /// the takeover watch asks again at its next read on a timer, here the
+    /// idle re-read a minute after the read that followed it, which finds
+    /// `NetworkManager` gone:
+    ///
+    /// - a hole's question at 30 s: asked again at 90 s, taken at 100 s;
+    /// - the question the watch asks when it starts: asked again at 60 s,
+    ///   taken at 70 s.
+    ///
+    /// Until #1710 the unanswered question read as `NetworkManager` holding
+    /// its name and, with the rule in, nothing asked again, so its loss was
+    /// not seen for the session (the re-check: not taken in ten minutes).
+    ///
+    /// **Falsification:** forget that the bus did not answer (ask on a timer
+    /// only while the rule is out) and neither case ends.
+    #[tokio::test(start_paused = true)]
+    async fn an_unanswered_question_is_asked_again_at_the_next_read_on_a_timer() {
+        for (case, answers, items, log_want, taken_at) in [
+            (
+                "at a hole",
+                vec![Ok(true), Err(timed_out()), Ok(false)],
+                vec![(30, SignalItem::Resubscribed)],
+                vec![
+                    "marker",
+                    "nm has owner",
+                    "read",
+                    "nm has owner",
+                    "read",
+                    "read",
+                ],
+                100,
+            ),
+            (
+                "when the watch starts",
+                vec![Err(timed_out()), Ok(false)],
+                Vec::new(),
+                vec!["nm has owner", "read", "read"],
+                70,
+            ),
+        ] {
+            let started = tokio::time::Instant::now();
+            let (taken, log) = drive_takeover_ruled(
+                RuleIn::Now,
+                LinkBackend::NetworkManager,
+                answers,
+                at_seconds(items),
+                (0..10).map(|_| Ok(idle())).collect(),
+                NETWORKD_IDLE_RECHECK * 10,
+            )
+            .await;
+            let mut want = vec!["subscribe", "rule installed", "read", "nm has owner"];
+            want.extend(log_want);
+            assert_eq!(log, want, "{case}");
+            assert_eq!(
+                taken.map(|links| (links, started.elapsed())),
+                Some((names(&idle()), Duration::from_secs(taken_at))),
+                "{case}: {log:?}"
+            );
+        }
+    }
+
+    /// A question finds a `NetworkManager` back whose owner change reached
+    /// nobody, wherever the takeover watch was (#1710; the #1725 re-check's
+    /// NIT). In each case `NetworkManager` is lost at 30 s, the watch sees
+    /// that, and it comes back inside a hole, beside an idle networkd:
+    ///
+    /// - inside its grace period (a hole at 35 s): the hole asks, finds an
+    ///   owner, and the grace period ends there, so nothing is read at
+    ///   40 s;
+    /// - after it, with networkd not running when the grace period ended
+    ///   (a hole at 50 s): the hole asks, finds an owner, and networkd's
+    ///   reading is judged by the `NetworkManager` rule again.
+    ///
+    /// Until #1710 a hole asked only while the watch took `NetworkManager`
+    /// to hold its name, so in both cases the idle networkd took the list
+    /// from a `NetworkManager` that was back (at 40 s and at 50 s), and the
+    /// stop watch's first read handed it back: one bounce. The same for a
+    /// hole while the read at the end of the grace period is in flight is
+    /// `a_hole_while_networkd_is_read_for_a_networkmanager_gone_asks_first`.
+    ///
+    /// **Falsification:** ask only while the watch takes `NetworkManager` to
+    /// hold its name (the `nm == NmName::Held` guard before #1710), or read
+    /// an owner as nothing new from `NmName::Lost` or `NmName::Gone`, and
+    /// both cases take the list.
+    #[tokio::test(start_paused = true)]
+    async fn a_question_finds_a_networkmanager_back_that_no_owner_change_reached() {
+        for (case, hole_at, reads, log_want) in [
+            (
+                "inside its grace period",
+                35,
+                vec![Ok(idle()), Ok(idle())],
+                vec![
+                    "org.freedesktop.NetworkManager lost",
+                    "marker",
+                    "nm has owner",
+                    "read",
+                ],
+            ),
+            (
+                "after it",
+                50,
+                vec![Ok(idle()), not_running(), Ok(idle())],
+                vec![
+                    "org.freedesktop.NetworkManager lost",
+                    "read",
+                    "marker",
+                    "nm has owner",
+                    "read",
+                ],
+            ),
+        ] {
+            let (taken, log) = drive_takeover_ruled(
+                RuleIn::Now,
+                LinkBackend::NetworkManager,
+                vec![Ok(true), Ok(true)],
+                at_seconds(vec![sign(30, NM_LOST), (hole_at, SignalItem::Resubscribed)]),
+                reads,
+                // Short of the idle re-read a minute after the hole's read.
+                Duration::from_secs(90),
+            )
+            .await;
+            assert_eq!(taken, None, "{case}: {log:?}");
+            let mut want = vec!["subscribe", "rule installed", "read", "nm has owner"];
+            want.extend(log_want);
+            assert_eq!(log, want, "{case}");
+        }
+    }
+
+    /// `NetworkManager` lost at 30 s has stayed away for the grace period, so
+    /// networkd is read at 40 s by the rule from no source, raced with the
+    /// subscription ([`read_beside_nm`]). A hole at 40.5 s, while that read
+    /// is in flight, drops it, and the read that replaces it asks first
+    /// whether `NetworkManager` is back (#1710): it is, so the idle networkd
+    /// is judged by the `NetworkManager` rule and does not take the list.
+    /// Until #1710 the hole re-read at once without asking, by the rule from
+    /// no source, and the list went to networkd at 40.5 s and came back on
+    /// the stop watch's first read.
+    ///
+    /// **Falsification:** read again inside `read_beside_nm` on a hole, as
+    /// before #1710, and the list is taken at 40.5 s.
+    #[tokio::test(start_paused = true)]
+    async fn a_hole_while_networkd_is_read_for_a_networkmanager_gone_asks_first() {
+        let (taken, made) = drive_takeover_timed(
+            vec![
+                (30_000, sign(0, NM_LOST).1),
+                (40_500, SignalItem::Resubscribed),
+            ],
+            vec![
+                (Duration::ZERO, Ok(idle())),
+                (Duration::from_secs(1), Ok(idle())),
+                (Duration::ZERO, Ok(idle())),
+            ],
+            NETWORKD_STOP_GRACE * 9,
+        )
+        .await;
+        assert_eq!(
+            taken, None,
+            "an idle networkd took the list from a NetworkManager back inside the hole"
+        );
+        assert_eq!(made, [0, 40_000, 40_500]);
     }
 }
 

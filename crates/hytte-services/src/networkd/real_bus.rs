@@ -41,7 +41,13 @@
 //! manages that comes and goes leaves the list on `NetworkManager` a minute
 //! at a time (N21). Since #1726, a `listen` that `listen_forever` restarts
 //! sends its verdicts on the channel the stop watch reads, and only when
-//! they change (N22).
+//! they change (N22). Since #1710, a reconnect of the shell's own system
+//! connection that costs the watches' owner rule, which the broker then
+//! refuses on the new connection (a per-connection match-rule quota, spent
+//! on fillers on the replacement before it is installed): the stop watch
+//! still replaces a networkd that stops (N23), and the takeover watch still
+//! reads a networkd that starts, from no source (N24), and still sees a
+//! `NetworkManager` that stops, from `NetworkManager` (N25).
 //!
 //! Each test re-execs this test binary with `DBUS_SYSTEM_BUS_ADDRESS` set to
 //! a fresh broker, for the reason and in the shape `bluetooth::devices`'
@@ -248,6 +254,13 @@ async fn run_in_child_on(test: &str, nm: NmActivation) {
 /// (`max_match_rules_per_connection` 0, #1713 review, LOW-3).
 async fn run_in_child_refusing_rules(test: &str) {
     run_in(test, broker(NmActivation::None, Some(0)).await).await;
+}
+
+/// [`run_in_child`] on a broker that allows `quota` match rules per
+/// connection, for a test that spends a reconnect's whole quota on fillers
+/// ([`reconnect_onto_a_spent_quota`], #1710).
+async fn run_in_child_with_quota(test: &str, quota: u32) {
+    run_in(test, broker(NmActivation::None, Some(quota)).await).await;
 }
 
 /// Run `test` in a re-exec'd child whose system bus is `bus`.
@@ -818,6 +831,58 @@ async fn release_without_rules(conn: &zbus::Connection, name: &str) {
         .expect("ReleaseName");
     let reply: u32 = reply.body().deserialize().expect("ReleaseName's reply");
     assert_eq!(reply, RELEASED, "{name} was released");
+}
+
+/// Spend `conn`'s whole quota of `quota` match rules on fillers, and check
+/// that one more is refused, as `hytte-bus`'s `tests/rule_lost.rs` and
+/// `bluetooth::agent`'s `real_bus` do (#1710). Each filler is a rule with a
+/// member nothing emits, distinct from every other and from any the shell
+/// adds, since zbus sends one `AddMatch` per distinct rule per connection.
+/// That every filler lands is how a test knows `conn` started with no rule
+/// of its own; that the next is refused, that the broker enforces the quota.
+/// The fillers hold their rules for as long as they live.
+async fn use_up_quota(conn: &zbus::Connection, quota: u32) -> Vec<zbus::MessageStream> {
+    let rule = |member: &str| {
+        format!("type='signal',interface='mov.vibec0re.test.Filler',member='{member}'")
+    };
+    let mut fillers = Vec::new();
+    for n in 0..quota {
+        let filler =
+            zbus::MessageStream::for_match_rule(rule(&format!("Filler{n}")).as_str(), conn, None)
+                .await
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "filler {n} of {quota} was refused ({e}): the replacement connection did \
+                         not start with an empty quota"
+                    )
+                });
+        fillers.push(filler);
+    }
+    assert!(
+        zbus::MessageStream::for_match_rule(rule("Overflow").as_str(), conn, None)
+            .await
+            .is_err(),
+        "a rule past the quota was accepted, so the broker is not enforcing it"
+    );
+    fillers
+}
+
+/// The #1710 reconnect: a replacement for the shell's own system connection,
+/// built the way the supervisor builds one, whose whole quota of `quota`
+/// match rules is spent on fillers ([`use_up_quota`]) before it is installed
+/// where the supervisor installs one. The connection is swapped before the
+/// epoch is bumped, so every subscription's rebuild can only find the new
+/// connection, and be refused there. The fillers are returned, to be held
+/// for as long as the broker is to refuse.
+async fn reconnect_onto_a_spent_quota(address: &str, quota: u32) -> Vec<zbus::MessageStream> {
+    let replacement = hytte_bus::test_support::connect(address)
+        .await
+        .expect("build the replacement connection");
+    let fillers = use_up_quota(&replacement, quota).await;
+    hytte_bus::test_support::pooled(hytte_bus::BusKind::System)
+        .install_fresh_connection_for_test(replacement)
+        .await;
+    fillers
 }
 
 /// The service's three handles, and its task.
@@ -1540,7 +1605,8 @@ async fn n7_the_probe_prefers_networkd_only_when_it_manages_a_link() {
 
 /// The stop watch asking the bus whether networkd's name has an owner, as
 /// [`monitor`] records it: every `NETWORKD_RECHECK` while networkd runs on a
-/// bus without the watch's rule (n14). Until the #1718 review it was also
+/// bus without the watch's rule (n14), or since a reconnect cost it (n23,
+/// #1710). Until the #1718 review it was also
 /// the watch's first question, and until its re-review what a hole while
 /// networkd was away asked.
 const NETWORKD_HAS_OWNER: &str = "org.freedesktop.DBus NameHasOwner org.freedesktop.network1";
@@ -1563,11 +1629,12 @@ const NM_GET_DEVICES: &str = "org.freedesktop.NetworkManager GetDevices";
 /// A watch asking the bus whether `NetworkManager`'s name has an owner, as
 /// [`monitor`] records it. The takeover watch asks it from
 /// `NetworkManager` once its rule is in place, before it first waits
-/// (#1718 re-review, LOW 2), at a hole (#1725 review) and, on a bus without
-/// its rule, at each idle re-read (#1724). The stop watch asks it once per
-/// change of `listen`'s verdict that is not back to `Manages::Yes`
-/// (networkd no longer manages a link, undecided or not), before it reads
-/// anything for it (#1726).
+/// (#1718 re-review, LOW 2), at a hole (#1725 review) and, while its rule
+/// is not in, at each read on a timer (#1724; n25, #1710). The stop watch
+/// asks it once per change of `listen`'s verdict that is not back to
+/// `Manages::Yes` (networkd no longer manages a link, undecided or not),
+/// before it reads anything for it (#1726), and, while its rule is not in,
+/// at each question on its timer beside such a networkd (#1710).
 const NM_HAS_OWNER: &str = "org.freedesktop.DBus NameHasOwner org.freedesktop.NetworkManager";
 
 /// Whether a recorded link list is `NetworkManager`'s (`nm0`) and whether it
@@ -3074,5 +3141,240 @@ async fn n22_a_restarted_listen_sends_its_verdicts_on_the_same_channel() {
     assert_eq!(activations(), 0, "networkd was started on the way");
 
     task.abort();
+    println!("{CHILD_OK} {}", test_name(TEST));
+}
+
+// ── #1710: a rule lost on a reconnect and refused on the new connection ─────
+
+/// How much later than its earliest a watch that has lost its rule may act
+/// on a real broker: the subscription task's 50 ms pause and its first
+/// refused `AddMatch` between the swap and the loss, and the scheduling of
+/// the calls after it. A liveness margin, not a latency claim.
+const SLACK: Duration = Duration::from_secs(5);
+
+/// **#1710 on a real broker: the stop watch** (the #1727 review's case).
+/// `NetworkManager` runs and networkd manages its links, so the probe picks
+/// networkd and the stop watch waits with its owner rule in, asking
+/// nothing. A reconnect of the shell's own system connection costs the
+/// rule, and the broker refuses it on the new connection; then networkd
+/// stops. No owner change and no `Resubscribed` marker comes, and
+/// `listen`'s `refresh` sends no verdict on a failed read. The watch sees
+/// the rule go (`SignalSubscription::unsubscribed`, through `OwnerRule`)
+/// and asks for networkd's owner on its timer: the first question after the
+/// stop finds none, and the list moves to `NetworkManager` at the end of the
+/// grace period, within `NETWORKD_RECHECK` and the grace period of the
+/// stop. Until #1710 the watch went on counting the rule as in, and the list
+/// stayed on networkd's dead links for the session.
+///
+/// **How the broker refuses only the new connection's rule.** It allows one
+/// match rule per connection. The stop watch's subscription to
+/// `NameOwnerChanged` on `org.freedesktop.DBus` itself costs one (one to any
+/// other well-known name costs two, zbus adding a rule to follow its owner;
+/// measured in `hytte-bus`'s `tests/rule_lost.rs`), `listen` polls and adds
+/// none, and no call does. The scripted daemons take their names without
+/// rules ([`own_without_rules`]). The replacement's one rule is spent on a
+/// filler before it is installed ([`reconnect_onto_a_spent_quota`]). A
+/// control subscription with the same rule string shares the watch's (zbus
+/// sends one `AddMatch` per distinct rule per connection, and holds its lock
+/// across it), so its state is the watch's: in on the first connection, out
+/// once the reconnect has cost it, and still out when the list moves.
+///
+/// **Falsification:** remove the loss arm from `OwnerRule::with_rule`, or
+/// read the rule as in once it has landed, and the list stays networkd's.
+#[tokio::test(flavor = "multi_thread")]
+async fn n23_a_networkd_that_stops_after_the_rule_is_lost_on_a_reconnect_falls_back() {
+    const TEST: &str =
+        "n23_a_networkd_that_stops_after_the_rule_is_lost_on_a_reconnect_falls_back";
+    let Some(address) = in_child(TEST) else {
+        return run_in_child_with_quota(TEST, 1).await;
+    };
+    let seen = monitor(&address).await;
+    let (nm, _) = serve_networkmanager(&address).await;
+    own_without_rules(&nm, NM_NAME).await;
+    let networkd = serve_networkd(&address, TWO_LINKS, None).await;
+    own_without_rules(&networkd.conn, NETWORKD_NAME).await;
+    let service = spawn_service();
+    wait_published(&service, LinkSource::Networkd, &["eth0", "wlan0"]).await;
+    wait_stop_watch(&seen).await;
+    let control = super::name_owner_changed();
+    tokio::time::timeout(BUDGET, control.subscribed())
+        .await
+        .expect("the broker installs the owner rule on the first connection");
+    assert_eq!(
+        count(&seen, NETWORKD_HAS_OWNER),
+        0,
+        "the watch asked for networkd's owner with its rule in"
+    );
+
+    let _fillers = reconnect_onto_a_spent_quota(&address, 1).await;
+    tokio::time::timeout(BUDGET, control.unsubscribed())
+        .await
+        .expect("the owner rule never read as gone after the reconnect");
+
+    // networkd stops, unseen by any rule.
+    let stopped = tokio::time::Instant::now();
+    release_without_rules(&networkd.conn, NETWORKD_NAME).await;
+    wait_published(&service, LinkSource::NetworkManager, &["nm0"]).await;
+    let took = stopped.elapsed();
+    assert!(
+        took >= NETWORKD_STOP_GRACE,
+        "the list moved {took:?} after networkd stopped, inside the grace period"
+    );
+    assert!(
+        took <= super::NETWORKD_RECHECK + NETWORKD_STOP_GRACE + SLACK,
+        "the list moved {took:?} after networkd stopped: not at the first question after it"
+    );
+    assert!(
+        count(&seen, NETWORKD_HAS_OWNER) >= 1,
+        "the watch never asked for networkd's owner: {:?}",
+        seen.lock().expect("seen")
+    );
+    assert!(
+        !control.is_subscribed(),
+        "the broker installed the owner rule on the new connection, so this test shows nothing"
+    );
+    assert_eq!(activations(), 0, "networkd was started on the way");
+    service.task.abort();
+    println!("{CHILD_OK} {}", test_name(TEST));
+}
+
+/// **#1710 on a real broker: the takeover watch, from no source.** Neither
+/// daemon runs when the shell starts, so the probe finds no link manager
+/// and the takeover watch waits for networkd with its owner rule in. A
+/// reconnect costs the rule, and the broker refuses it on the new
+/// connection; then networkd starts. Its owner change reaches nobody, and
+/// no marker comes. The watch sees the rule go and reads networkd every
+/// `NETWORKD_RECHECK` while it is out (the #1710 design's Q2, answer A), so
+/// the first read after the start finds networkd, which takes the list.
+/// Until #1710 the rule still counted as in, a networkd that was not
+/// running was waited for on the bus alone, and the session stayed at no
+/// source.
+///
+/// The broker allows one match rule per connection, as in n23: the
+/// takeover watch's subscription is the one, and from no source nothing
+/// runs beside it.
+///
+/// **Falsification:** remove the loss arm from `OwnerRule::with_rule`, or
+/// drop the takeover watch's timer while its rule is out, and networkd is
+/// never read again.
+#[tokio::test(flavor = "multi_thread")]
+async fn n24_a_networkd_that_starts_after_the_rule_is_lost_on_a_reconnect_takes_over() {
+    const TEST: &str =
+        "n24_a_networkd_that_starts_after_the_rule_is_lost_on_a_reconnect_takes_over";
+    let Some(address) = in_child(TEST) else {
+        return run_in_child_with_quota(TEST, 1).await;
+    };
+    let seen = monitor(&address).await;
+    let service = spawn_service();
+    wait_published(&service, LinkSource::Unavailable, &[]).await;
+    // The probe's read, and the watch's first, once its rule is in.
+    wait_seen(&seen, LIST_LINKS, 2).await;
+    let control = super::name_owner_changed();
+    tokio::time::timeout(BUDGET, control.subscribed())
+        .await
+        .expect("the broker installs the owner rule on the first connection");
+
+    let _fillers = reconnect_onto_a_spent_quota(&address, 1).await;
+    tokio::time::timeout(BUDGET, control.unsubscribed())
+        .await
+        .expect("the owner rule never read as gone after the reconnect");
+
+    // networkd starts, unseen by any rule.
+    let networkd = serve_networkd(&address, TWO_LINKS, None).await;
+    let started = tokio::time::Instant::now();
+    own_without_rules(&networkd.conn, NETWORKD_NAME).await;
+    wait_published(&service, LinkSource::Networkd, &["eth0", "wlan0"]).await;
+    let took = started.elapsed();
+    assert!(
+        took <= super::NETWORKD_RECHECK + SLACK,
+        "networkd took the list {took:?} after it started: not at the watch's next read"
+    );
+    assert!(
+        !control.is_subscribed(),
+        "the broker installed the owner rule on the new connection, so this test shows nothing"
+    );
+    assert_eq!(activations(), 0, "networkd was started on the way");
+    service.task.abort();
+    println!("{CHILD_OK} {}", test_name(TEST));
+}
+
+/// **#1710 on a real broker: the takeover watch, from `NetworkManager`**
+/// (the #1725 re-check's first case). The shell starts with
+/// `NetworkManager` running beside a networkd that manages nothing, so the
+/// probe picks `NetworkManager`, and the takeover watch waits with its
+/// owner rule in. A reconnect costs the rule, and the broker refuses it on
+/// the new connection; then `NetworkManager` stops. Its loss reaches
+/// nobody, and no marker comes. The watch sees the rule go and, at its next
+/// read of networkd (`NETWORKD_RECHECK` on), asks first whether
+/// `NetworkManager` still has its name: no owner starts the grace period,
+/// and at its end networkd takes the list by the rule from no source. Until
+/// #1710 the rule still counted as in, the idle re-read asked nothing, and
+/// the list stayed on `NetworkManager`'s last links for the session.
+///
+/// Here the broker allows 16 match rules per connection, room for all of
+/// the service's on the first one: the takeover watch's own, and the
+/// `NetworkManager` watcher's beside it (three on the manager and one per
+/// device, each on a well-known name, with zbus's rule to follow that
+/// name's owner). The replacement's 16 are all spent on fillers, so every
+/// one of them is refused there; the watcher reads `NetworkManager` on its
+/// own 5 s poll meanwhile.
+///
+/// **Falsification:** read the rule as in once it has landed, or drop the
+/// question at a read on a timer without the rule, and the list stays
+/// `nm0`.
+#[tokio::test(flavor = "multi_thread")]
+async fn n25_a_networkmanager_that_stops_after_the_rule_is_lost_gives_the_list_back() {
+    const TEST: &str =
+        "n25_a_networkmanager_that_stops_after_the_rule_is_lost_gives_the_list_back";
+    const QUOTA: u32 = 16;
+    let Some(address) = in_child(TEST) else {
+        return run_in_child_with_quota(TEST, QUOTA).await;
+    };
+    let seen = monitor(&address).await;
+    let _networkd = scripted_networkd(&address, UNMANAGED_LINKS, None).await;
+    let (nm, _) = fake_networkmanager(&address).await;
+    let service = spawn_service();
+    wait_published(&service, LinkSource::NetworkManager, &["nm0"]).await;
+    // The takeover watch's question before it first waits, once its rule
+    // is in.
+    wait_seen(&seen, NM_HAS_OWNER, 1).await;
+    let control = super::name_owner_changed();
+    tokio::time::timeout(BUDGET, control.subscribed())
+        .await
+        .expect("the broker installs the owner rule on the first connection");
+
+    let _fillers = reconnect_onto_a_spent_quota(&address, QUOTA).await;
+    tokio::time::timeout(BUDGET, control.unsubscribed())
+        .await
+        .expect("the owner rule never read as gone after the reconnect");
+
+    // NetworkManager stops, unseen by any rule.
+    let asked = count(&seen, NM_HAS_OWNER);
+    let stopped = tokio::time::Instant::now();
+    nm.release_name(NM_NAME)
+        .await
+        .expect("release org.freedesktop.NetworkManager");
+    drop(nm);
+    wait_published(&service, LinkSource::Networkd, &["lo", "enp0s1", "wlan0"]).await;
+    let took = stopped.elapsed();
+    assert!(
+        took >= NETWORKD_STOP_GRACE,
+        "the list moved {took:?} after NetworkManager stopped, inside the grace period"
+    );
+    assert!(
+        took <= super::NETWORKD_RECHECK + NETWORKD_STOP_GRACE + SLACK,
+        "the list moved {took:?} after NetworkManager stopped: not at the first question after it"
+    );
+    assert!(
+        count(&seen, NM_HAS_OWNER) > asked,
+        "the watch did not ask about NetworkManager after the reconnect: {:?}",
+        seen.lock().expect("seen")
+    );
+    assert!(
+        !control.is_subscribed(),
+        "the broker installed the owner rule on the new connection, so this test shows nothing"
+    );
+    assert_eq!(activations(), 0, "networkd was started on the way");
+    service.task.abort();
     println!("{CHILD_OK} {}", test_name(TEST));
 }

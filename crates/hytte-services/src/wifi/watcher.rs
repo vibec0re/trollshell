@@ -1398,6 +1398,40 @@ async fn or_never<F: Future<Output = ()>>(future: Option<F>) {
     }
 }
 
+/// What one re-check's `RegisterAgent` answer says ([`read_recheck`]; see
+/// [`pump_iwd_events`]' "A rule that goes").
+#[derive(Debug, PartialEq, Eq)]
+enum Recheck {
+    /// `AlreadyExists`: iwd holds this connection's agent, and nothing
+    /// changed.
+    Held,
+    /// Taken fresh: iwd held no agent for this connection, so iwd or our
+    /// unique name changed hands unseen. The pump rediscovers.
+    Fresh,
+    /// The bus's no-owner answer: iwd left unseen. The pump rediscovers, and
+    /// the next pass's wait for iwd waits for it.
+    NoOwner,
+    /// Anything else, `hytte-bus`'s own `Timeout` and a `Transient` among
+    /// them. That says nothing about iwd's name or ours: the call may not
+    /// have reached the bus at all, which is what a reconnect slower than
+    /// the first re-check does to it. The pass goes on, and the failure is
+    /// logged once.
+    Failed,
+}
+
+/// Read one re-check's `RegisterAgent` answer (#1710), the pure half of
+/// [`recheck_agent`], so the classification is pinned on its own (#1742
+/// review): a failed call must not read as iwd leaving, which would
+/// rediscover on a healthy iwd.
+fn read_recheck(outcome: &Result<(), hytte_bus::BusError>) -> Recheck {
+    match outcome {
+        Ok(()) => Recheck::Fresh,
+        Err(e) if is_already_registered(e) => Recheck::Held,
+        Err(e) if e.is_no_owner() => Recheck::NoOwner,
+        Err(_) => Recheck::Failed,
+    }
+}
+
 /// One re-check of iwd's agent while one of the watcher's rules is out
 /// (#1710; [`pump_iwd_events`]' "A rule that goes"), and the next one timed.
 /// `true` when the pump is to rediscover.
@@ -1422,8 +1456,8 @@ where
         return false;
     }
     let outcome = register().await;
-    match outcome {
-        Ok(()) => {
+    match (read_recheck(&outcome), outcome.err()) {
+        (Recheck::Fresh, _) => {
             tracing::debug!(
                 rechecks,
                 "wifi: iwd took the agent fresh on a re-check while an iwd match rule is out, so \
@@ -1431,7 +1465,7 @@ where
             );
             true
         }
-        Err(e) if is_already_registered(&e) => {
+        (Recheck::Held, _) => {
             if long_lived.failures.record(true) == retry::Report::Recovered {
                 tracing::info!(
                     rechecks,
@@ -1442,7 +1476,7 @@ where
             }
             false
         }
-        Err(e) if e.is_no_owner() => {
+        (Recheck::NoOwner, _) => {
             tracing::debug!(
                 rechecks,
                 "wifi: iwd has no owner at a re-check while an iwd match rule is out; \
@@ -1450,18 +1484,19 @@ where
             );
             true
         }
-        Err(e) => {
+        (Recheck::Failed, error) => {
+            let error = error.as_ref().map(tracing::field::display);
             if long_lived.failures.record(false) == retry::Report::Opened {
                 tracing::warn!(
                     rechecks,
-                    error = %e,
+                    error,
                     "iwd RegisterAgent failed on a re-check while the bus has lost one of the \
                      iwd watcher's match rules — iwd may not be able to ask this shell for a \
                      passphrase. Re-checking on a timer; this line does not repeat while the \
                      failure does"
                 );
             } else {
-                tracing::debug!(rechecks, error = %e, "wifi: iwd re-check still failing");
+                tracing::debug!(rechecks, error, "wifi: iwd re-check still failing");
             }
             false
         }
@@ -3778,7 +3813,7 @@ mod tests {
 mod rule_lost_tests {
     use super::{
         Adapter, DISCOVERY_RULES_DEADLINE, IwdCalls, IwdPaths, IwdStreams, Mutable, PropsWatch,
-        Rules, Station, open_discovery, pump_iwd_events,
+        Recheck, Rules, Station, open_discovery, pump_iwd_events, read_recheck,
     };
     use crate::handshake::{Handshake, RuleWatch};
     use crate::retry;
@@ -3893,6 +3928,71 @@ mod rule_lost_tests {
     /// The bus answering that nothing owns iwd's name.
     fn no_owner() -> Result<(), BusError> {
         Err(refused("org.freedesktop.DBus.Error.NameHasNoOwner"))
+    }
+
+    /// `hytte-bus`'s own deadline running out: what a call answers when the
+    /// pool could not get it a connection in time, as during a reconnect
+    /// slower than the call's deadline.
+    fn timed_out() -> BusError {
+        BusError::Timeout {
+            reason: "call timeout".to_owned(),
+        }
+    }
+
+    /// The connection gone under a call.
+    fn transient() -> BusError {
+        BusError::Transient {
+            source: zbus::Error::FDO(Box::new(zbus::fdo::Error::Disconnected(
+                "bus mid-reconnect".to_owned(),
+            ))),
+        }
+    }
+
+    /// **#1742 review, LOW-3.** How a re-check reads `RegisterAgent`'s
+    /// answer. Only iwd's `AlreadyExists`, a fresh take and the bus's
+    /// no-owner answer say anything about iwd or our name. A failed call,
+    /// `hytte-bus`'s timeout and a transient error above all, is what a slow
+    /// reconnect answers, and read as "no owner" it would rediscover on a
+    /// healthy iwd.
+    ///
+    /// **Falsification:** read a timeout or a transient error as no owner
+    /// (the review's Y3) and their rows fail; read every error as held and
+    /// the no-owner rows fail.
+    #[test]
+    fn a_rechecks_answer_is_read_by_what_it_says() {
+        let rows: [(&str, Result<(), BusError>, Recheck); 9] = [
+            ("taken fresh", Ok(()), Recheck::Fresh),
+            ("iwd holds it", held(), Recheck::Held),
+            ("no owner", no_owner(), Recheck::NoOwner),
+            (
+                "not activatable",
+                Err(refused("org.freedesktop.DBus.Error.ServiceUnknown")),
+                Recheck::NoOwner,
+            ),
+            ("hytte-bus's deadline", Err(timed_out()), Recheck::Failed),
+            ("transient", Err(transient()), Recheck::Failed),
+            (
+                "the bus's NoReply",
+                Err(refused("org.freedesktop.DBus.Error.NoReply")),
+                Recheck::Failed,
+            ),
+            (
+                "an error answer",
+                Err(refused("org.freedesktop.DBus.Error.AccessDenied")),
+                Recheck::Failed,
+            ),
+            (
+                "no error name",
+                Err(BusError::Permanent {
+                    reason: "something".to_owned(),
+                    dbus_name: None,
+                }),
+                Recheck::Failed,
+            ),
+        ];
+        for (what, outcome, expected) in rows {
+            assert_eq!(read_recheck(&outcome), expected, "{what}");
+        }
     }
 
     fn secs(s: u64) -> Duration {
@@ -4391,11 +4491,15 @@ mod rule_lost_tests {
         assert!(run.sent.is_empty(), "iwd was called after it left");
     }
 
-    /// A re-check that fails is said once at `warn!` and then quietly while
-    /// the failure repeats, and `AlreadyExists` after it retracts it at
-    /// `info!`.
+    /// A re-check that fails keeps the pass, whatever the failure: the
+    /// deadline of `hytte-bus`'s own (what a reconnect slower than the first
+    /// re-check answers), a transient error, or an error answer. It is said
+    /// once at `warn!` and then quietly while failures repeat, and
+    /// `AlreadyExists` after them retracts it at `info!`.
     ///
-    /// **Falsification:** warn on every failed re-check and the count is 3.
+    /// **Falsification:** warn on every failed re-check and the count is 3;
+    /// read a timeout or a transient failure as no owner (#1742 review's Y3)
+    /// and the pass ends at 10 s, to rediscover on a healthy iwd.
     #[tokio::test(start_paused = true)]
     async fn a_failing_recheck_warns_once() {
         let (_rule_tx, rule_rx) = tokio::sync::watch::channel(false);
@@ -4406,7 +4510,7 @@ mod rule_lost_tests {
             three(&gate),
             true,
             quiet_owner(),
-            vec![Ok(()), denied(), denied(), denied(), held()],
+            vec![Ok(()), Err(timed_out()), Err(transient()), denied(), held()],
             secs(100),
             std::future::pending::<()>(),
         )

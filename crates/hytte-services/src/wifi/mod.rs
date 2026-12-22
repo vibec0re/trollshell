@@ -1075,14 +1075,27 @@ async fn nm_owner() -> Result<Option<String>, hytte_bus::BusError> {
 async fn nm_owner_via(
     bus: hytte_bus::CallBuilder<()>,
 ) -> Result<Option<String>, hytte_bus::BusError> {
-    match bus
-        .at_path("/org/freedesktop/DBus")
-        .iface("org.freedesktop.DBus")
-        .method("GetNameOwner")
-        .args((crate::wifi_backend::NM_BUS_NAME.to_owned(),))
-        .send::<String>()
-        .await
-    {
+    nm_owner_of(
+        bus.at_path("/org/freedesktop/DBus")
+            .iface("org.freedesktop.DBus")
+            .method("GetNameOwner")
+            .args((crate::wifi_backend::NM_BUS_NAME.to_owned(),))
+            .send::<String>()
+            .await,
+    )
+}
+
+/// Read the bus's answer to `GetNameOwner(org.freedesktop.NetworkManager)`:
+/// the owner's unique name, `None` for the bus's no-owner answer, and every
+/// other failure kept as one. The pure half of [`nm_owner_via`], pinned on
+/// its own (#1742 review): a failed question, `hytte-bus`'s own timeout or a
+/// transient error as a slow reconnect answers it, says nothing about NM,
+/// and read as "no owner" it would make [`RuleOut::weigh`] see NM leave and
+/// come back, which renews on a healthy NM.
+fn nm_owner_of(
+    reply: Result<String, hytte_bus::BusError>,
+) -> Result<Option<String>, hytte_bus::BusError> {
+    match reply {
         Ok(owner) => Ok(Some(owner)),
         Err(e) if e.is_no_owner() => Ok(None),
         Err(e) => Err(e),
@@ -2241,15 +2254,67 @@ mod tests {
         asked: Vec<u64>,
     }
 
+    /// One scripted answer of the bus's to `GetNameOwner(NetworkManager)`,
+    /// as the bus gives it: [`follow`] reads it through the production
+    /// [`super::nm_owner_of`], as [`super::nm_owner_via`] does.
+    #[derive(Clone, Copy, Debug)]
+    enum Reply {
+        /// NM's unique name.
+        Owner(&'static str),
+        /// The bus's `NameHasNoOwner`: NM is not running.
+        NoOwner,
+        /// `hytte-bus`'s own deadline: a reconnect slower than the call's
+        /// deadline answers this.
+        TimedOut,
+        /// The connection gone under the call.
+        Transient,
+    }
+
+    impl Reply {
+        fn reply(self) -> Result<String, hytte_bus::BusError> {
+            match self {
+                Self::Owner(owner) => Ok(owner.to_owned()),
+                Self::NoOwner => Err(refused("org.freedesktop.DBus.Error.NameHasNoOwner")),
+                Self::TimedOut => Err(timed_out()),
+                Self::Transient => Err(transient()),
+            }
+        }
+    }
+
+    /// An error answer named `name`, as `hytte-bus` hands one over.
+    fn refused(name: &str) -> hytte_bus::BusError {
+        hytte_bus::BusError::Permanent {
+            reason: name.rsplit('.').next().unwrap_or(name).to_owned(),
+            dbus_name: Some(name.to_owned()),
+        }
+    }
+
+    /// `hytte-bus`'s own deadline running out: what a call answers when the
+    /// pool could not get it a connection in time.
+    fn timed_out() -> hytte_bus::BusError {
+        hytte_bus::BusError::Timeout {
+            reason: "call timeout".to_owned(),
+        }
+    }
+
+    /// The connection gone under a call.
+    fn transient() -> hytte_bus::BusError {
+        hytte_bus::BusError::Transient {
+            source: zbus::Error::FDO(Box::new(zbus::fdo::Error::Disconnected(
+                "bus mid-reconnect".to_owned(),
+            ))),
+        }
+    }
+
     /// Run [`follow_daemon_changes`] for `budget` seconds of paused time,
     /// with the rule in at the start if `rule_in`, `script` played beside it
     /// and `GetNameOwner(NetworkManager)` answered from `owners` in order
-    /// (then the last answer again). Returns what it saw and how many waits
-    /// for the rule to go it armed.
+    /// (then the last answer again; no owner when none is scripted). Returns
+    /// what it saw and how many waits for the rule to go it armed.
     async fn follow(
         rule_in: bool,
         script: Vec<Step>,
-        owners: Vec<Option<&'static str>>,
+        owners: Vec<Reply>,
         budget: u64,
     ) -> (Seen, u32) {
         let started = tokio::time::Instant::now();
@@ -2265,7 +2330,7 @@ mod tests {
         })
         .boxed_local();
         let owners = RefCell::new(VecDeque::from(owners));
-        let last = RefCell::new(None);
+        let last = RefCell::new(Reply::NoOwner);
         let seen = RefCell::new(Seen::default());
         let following = follow_daemon_changes(
             &rule,
@@ -2277,7 +2342,8 @@ mod tests {
                     .pop_front()
                     .unwrap_or_else(|| *last.borrow());
                 *last.borrow_mut() = answer;
-                async move { Ok(answer.map(str::to_owned)) }
+                let read = super::nm_owner_of(answer.reply());
+                async move { read }
             },
             |change| {
                 seen.borrow_mut().handled.push((at(), change));
@@ -2344,7 +2410,13 @@ mod tests {
     /// time every re-check 10 s apart and the 95 s question comes at 45 s.
     #[tokio::test(start_paused = true)]
     async fn a_rule_lost_for_good_renews_once_then_only_asks() {
-        let (seen, armed) = follow(true, vec![Step::Rule(5, false)], vec![Some(":1.5")], 600).await;
+        let (seen, armed) = follow(
+            true,
+            vec![Step::Rule(5, false)],
+            vec![Reply::Owner(":1.5")],
+            600,
+        )
+        .await;
         assert_eq!(seen.handled, [(15, DaemonChange::Hole)]);
         let mut asked = vec![15, 25, 35];
         asked.extend((1..=9).map(|n| 35 + 60 * n));
@@ -2365,7 +2437,12 @@ mod tests {
         let (seen, _) = follow(
             true,
             vec![Step::Rule(5, false)],
-            vec![Some(":1.5"), Some(":1.5"), None, Some(":1.9")],
+            vec![
+                Reply::Owner(":1.5"),
+                Reply::Owner(":1.5"),
+                Reply::NoOwner,
+                Reply::Owner(":1.9"),
+            ],
             160,
         )
         .await;
@@ -2390,7 +2467,7 @@ mod tests {
                 Step::Rule(5, false),
                 Step::Item(7, SignalItem::Lagged { skipped: 2 }),
             ],
-            vec![Some(":1.5")],
+            vec![Reply::Owner(":1.5")],
             30,
         )
         .await;
@@ -2434,12 +2511,142 @@ mod tests {
         let (seen, _) = follow(
             false,
             vec![Step::Rule(25, true)],
-            vec![Some(":1.5"), Some(":1.9"), Some(":1.11")],
+            vec![
+                Reply::Owner(":1.5"),
+                Reply::Owner(":1.9"),
+                Reply::Owner(":1.11"),
+            ],
             600,
         )
         .await;
         assert_eq!(seen.asked, [10, 20, 25]);
         assert_eq!(seen.handled, [(20, NM_OWNED), (25, NM_OWNED)]);
+    }
+
+    /// **#1742 review, LOW-3, through the loop.** The review's scenario: a
+    /// reconnect slower than the first re-check makes that re-check's
+    /// question fail (`hytte-bus`'s deadline), and a later one fails
+    /// transiently, between answers naming the same NM. Only the hole the
+    /// first re-check owes is handled. Read as "no owner", either failure
+    /// would make the next answer an NM that appeared: a renewal on a
+    /// healthy NM, which withdraws the registration it holds and with it any
+    /// passphrase prompt in flight, and a re-probe besides.
+    ///
+    /// **Falsification:** read a failed question as no owner, in
+    /// `RuleOut::weigh` (the review's Y1) or in `nm_owner_of` (its Y2), and
+    /// the record gains an NM appearing at 25 s.
+    #[tokio::test(start_paused = true)]
+    async fn a_question_that_fails_changes_nothing() {
+        let (seen, _) = follow(
+            true,
+            vec![Step::Rule(5, false)],
+            vec![
+                Reply::TimedOut,
+                Reply::Owner(":1.5"),
+                Reply::Transient,
+                Reply::Owner(":1.5"),
+            ],
+            100,
+        )
+        .await;
+        assert_eq!(seen.asked, [15, 25, 35, 95]);
+        assert_eq!(seen.handled, [(15, DaemonChange::Hole)]);
+    }
+
+    /// **#1742 review, LOW-3.** `RuleOut::weigh` over a run of answers. A
+    /// question that fails changes nothing: not the baseline, before any
+    /// answer or after one, and not NM's owner. Only an answer that names a
+    /// different owner than the last answer is a change. The review's S2 is
+    /// its first rows.
+    ///
+    /// **Falsification:** read a failed question as no owner (the review's
+    /// Y1) and the baseline row after the first failure reads as an NM that
+    /// appeared.
+    #[test]
+    fn a_failed_question_is_no_change() {
+        /// A row: what it shows, the answer `weigh` is given, and the change
+        /// it is to make of it.
+        type Row = (
+            &'static str,
+            Result<Option<String>, hytte_bus::BusError>,
+            Option<DaemonChange>,
+        );
+        let owner = |name: &str| Ok(Some(name.to_owned()));
+        let rows: [Row; 10] = [
+            ("a failure before any answer", Err(timed_out()), None),
+            ("the first answer: the baseline", owner(":1.5"), None),
+            ("a timeout", Err(timed_out()), None),
+            ("the same owner again", owner(":1.5"), None),
+            ("a transient failure", Err(transient()), None),
+            ("the same owner again", owner(":1.5"), None),
+            ("NM gone", Ok(None), Some(NM_LOST)),
+            ("a timeout while NM is gone", Err(timed_out()), None),
+            ("still gone", Ok(None), None),
+            ("a new NM", owner(":1.9"), Some(NM_OWNED)),
+        ];
+        let mut out = super::RuleOut::default();
+        for (what, answer, expected) in rows {
+            assert_eq!(out.weigh(answer), expected, "{what}");
+        }
+        // The hole a loss owes is handled at the first re-check whatever its
+        // question answers: the renewal it stands for is the registrar's to
+        // retry, and the next answer is the baseline.
+        let mut owed = super::RuleOut {
+            hole_owed: true,
+            ..super::RuleOut::default()
+        };
+        assert_eq!(owed.weigh(Err(timed_out())), Some(DaemonChange::Hole));
+        assert_eq!(owed.weigh(owner(":1.5")), None, "the baseline");
+    }
+
+    /// **#1742 review, LOW-3.** How `GetNameOwner(NetworkManager)`'s answer
+    /// is read ([`super::nm_owner_of`]): only the bus's no-owner answer
+    /// means NM is not running. `hytte-bus`'s own deadline, a transient error
+    /// and any other error answer stay failures, which `RuleOut::weigh` reads
+    /// as no change.
+    ///
+    /// **Falsification:** map every error to "no owner" (the review's Y2)
+    /// and the failure rows fail.
+    #[test]
+    fn get_name_owner_is_read_by_what_it_says() {
+        type Expected = Result<Option<&'static str>, fn(&hytte_bus::BusError) -> bool>;
+        let permanent: fn(&hytte_bus::BusError) -> bool =
+            |e| matches!(e, hytte_bus::BusError::Permanent { .. });
+        let rows: [(&str, Result<String, hytte_bus::BusError>, Expected); 6] = [
+            ("an owner", Ok(":1.5".to_owned()), Ok(Some(":1.5"))),
+            (
+                "no owner",
+                Err(refused("org.freedesktop.DBus.Error.NameHasNoOwner")),
+                Ok(None),
+            ),
+            (
+                "hytte-bus's deadline",
+                Err(timed_out()),
+                Err(hytte_bus::BusError::is_timeout),
+            ),
+            (
+                "transient",
+                Err(transient()),
+                Err(hytte_bus::BusError::is_transient),
+            ),
+            (
+                "the bus's NoReply",
+                Err(refused("org.freedesktop.DBus.Error.NoReply")),
+                Err(permanent),
+            ),
+            (
+                "an error answer",
+                Err(refused("org.freedesktop.DBus.Error.AccessDenied")),
+                Err(permanent),
+            ),
+        ];
+        for (what, reply, expected) in rows {
+            match (super::nm_owner_of(reply), expected) {
+                (Ok(owner), Ok(want)) => assert_eq!(owner.as_deref(), want, "{what}"),
+                (Err(e), Err(is_it)) => assert!(is_it(&e), "{what}: {e}"),
+                (read, _) => panic!("{what}: read as {read:?}"),
+            }
+        }
     }
 }
 

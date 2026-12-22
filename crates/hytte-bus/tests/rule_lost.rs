@@ -1,7 +1,8 @@
 #![cfg(feature = "system-tests")]
 //! A rule that goes with a reconnect and is then refused (#1710):
 //! [`SignalSubscription::unsubscribed`] and
-//! [`SignalSubscription::is_subscribed`] report it, and nothing else does.
+//! [`SignalSubscription::is_subscribed`] report it, and nothing else in the API
+//! does.
 //!
 //! When a subscription's rule is lost and the bus refuses the rebuild, the
 //! subscription task backs off and retries with no deadline. It sends no
@@ -37,7 +38,13 @@
 //! place it shows from outside the crate. The capture is a process-global
 //! `tracing` subscriber (the task runs on the runtime's worker threads, where
 //! a thread-local default is not seen), a copy of `addmatch_refused.rs`'s, so
-//! each test filters its lines by a destination of its own.
+//! each test filters its lines by a destination of its own. That filter is
+//! all there is: the line names the destination but neither the path nor the
+//! member (`backoff.rs`' `back_off_resubscribe` logs `what`, `dest`, `error`,
+//! `attempt` and `retry_in_ms`), and every new `dbus-daemon` hands its unique
+//! names out from the start again. So the first test, which listens to a
+//! unique name, owns the filter only while no other test here listens to
+//! one; a test added here must listen to a well-known name of its own.
 //!
 //! [`SignalSubscription::unsubscribed`]: hytte_bus::SignalSubscription::unsubscribed
 //! [`SignalSubscription::is_subscribed`]: hytte_bus::SignalSubscription::is_subscribed
@@ -71,6 +78,15 @@ const COULD_NOT: &str = "bus subscription could not be established";
 /// Liveness guard for one await. Not a latency assertion: the suite runs
 /// beside whole-workspace compiles in CI.
 const BUDGET: Duration = Duration::from_secs(30);
+
+/// The crate's retry ramp's ceiling, `backoff.rs`' `RAMP_CAP` (crate-private).
+const RAMP_CEILING: Duration = Duration::from_secs(30);
+
+/// Liveness guard for a rebuild landing once the quota has room. The task
+/// retries on the crate's ramp, so the attempt that lands can be a full
+/// [`RAMP_CEILING`] after the release however slow the runner. [`BUDGET`] on
+/// top of that is the guard.
+const LANDING: Duration = RAMP_CEILING.saturating_add(BUDGET);
 
 /// How long a refused rebuild is watched for a marker, an emission or a
 /// `subscribed()`. A bounded negative: a runtime too slow to retry in this
@@ -122,9 +138,11 @@ fn install_capture() {
 /// the quota, waited for.
 ///
 /// The task logs a failed attempt at the 1st, 2nd, 4th, 8th, … of a streak,
-/// so a refusal that comes after an attempt or two that failed for another
-/// reason (the second test's dead connection) is logged by the 2nd or the
-/// 4th. Hence the longer budget.
+/// and only those. Both tests arrange for the refusal to be the streak's 1st
+/// or 2nd attempt, so it is always logged and comes within one ramp step:
+/// the first test's replacement goes in before the task can try it, and the
+/// second's goes in with at most one attempt, on the dead connection, made
+/// ahead of it (see there). The deadline is a liveness guard.
 async fn refusal_for(dest: &str) -> String {
     let needle = format!("dest={dest:?} ");
     let deadline = tokio::time::Instant::now() + Duration::from_mins(1);
@@ -282,7 +300,9 @@ async fn assert_landed<S>(sub: &SignalSubscription, items: &mut S)
 where
     S: Stream<Item = SignalItem> + Unpin,
 {
-    within("subscribed() once the quota has room", sub.subscribed()).await;
+    tokio::time::timeout(LANDING, sub.subscribed())
+        .await
+        .expect("timed out waiting for subscribed() once the quota has room");
     // `unconstrained` so tokio's cooperative budget cannot answer for the
     // channel. The marker is queued before the rebuild counts as subscribed,
     // so it must already be there: no wait.
@@ -320,8 +340,10 @@ where
 ///
 /// **Falsification:**
 /// - Make `unsubscribed()` latch (answer the state it was asked in), or
-///   delete the `live.send_replace(false)` after the drain in
-///   `run_subscription`: step 3 times out.
+///   delete the `rule.publish_torn_down()` after the drain in
+///   `run_subscription`: step 3 times out. Moving that write into the
+///   subscribe-error arm instead leaves this test green, since every rebuild
+///   here is refused; the second test is the one that sees it.
 /// - Send `Resubscribed` on the task's subscribe-error arm: step 4 fails on
 ///   the marker.
 #[tokio::test(flavor = "multi_thread")]
@@ -414,9 +436,30 @@ async fn a_rule_refused_after_a_reconnect_reads_as_unsubscribed_until_it_lands()
 /// Noticing the death is left to the subscription task, through its stream
 /// ending.
 ///
-/// **Falsification:** delete the `live.send_replace(false)` after the drain
-/// in `run_subscription` and step 3 times out; send `Resubscribed` on the
-/// subscribe-error arm and step 4 fails.
+/// **The pool's lock is held from before the restart until the replacement
+/// is queued to go in**, so the task can make no attempt in between. That
+/// buys two things:
+///
+/// - **Step 2 sees the teardown's own write.** No attempt can fail while the
+///   lock is held, so the loss reads as one only if the task publishes it
+///   the moment its stream ends, before any attempt. Where a rebuild would
+///   land first time, nothing else would publish it.
+/// - **Step 3 does not depend on how long the restart takes.** The install
+///   is queued on the lock before the lock is let go, and the lock is FIFO,
+///   so at most one attempt (on the dead connection, if the task queued
+///   first) comes ahead of it, and that attempt's own clean-up queues behind
+///   it. The refusal is then the 1st or 2nd attempt of the task's streak,
+///   which the task always logs, and the streak is short when the quota gets
+///   room. Without the lock, a slow restart let the task fail on the dead
+///   connection for as long as it took, into attempts it does not log, and
+///   the next attempt after the release could be up to the ramp's 30 s
+///   ceiling away.
+///
+/// **Falsification:**
+/// - Move the `rule.publish_torn_down()` after the drain in
+///   `run_subscription` into the subscribe-error arm, or delete it: step 2
+///   times out.
+/// - Send `Resubscribed` on the subscribe-error arm: step 4 fails.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rule_refused_after_a_real_daemon_restart_reads_as_unsubscribed_until_it_lands() {
     install_capture();
@@ -443,19 +486,36 @@ async fn a_rule_refused_after_a_real_daemon_restart_reads_as_unsubscribed_until_
     let (_first, first) = newcomer(&guard_a.address).await;
     owner_change_of(&mut items, &first).await;
 
-    // 2. The daemon restarts. The subscription task notices on its own: its
-    // stream ends.
+    // 2. The daemon restarts, with the pool's lock held so the task can make
+    // no attempt on either bus. It notices on its own (its stream ends), and
+    // the teardown alone must read as the rule going.
+    let held = shared.hold_lock_for_test().await;
     let (conn_b, guard_b) = restart_on_same_address(guard_a).await;
-    within("unsubscribed() after the daemon died", gone).await;
+    within(
+        "unsubscribed() after the daemon died, with every attempt held at the pool's lock",
+        gone,
+    )
+    .await;
     assert!(
         !sub.is_subscribed(),
         "is_subscribed() read true after the daemon died"
     );
 
     // 3. The replacement, its quota used up, goes in where the supervisor
-    // would put it, and the rebuild on it is refused.
+    // would put it, and the rebuild on it is refused. The install is queued on
+    // the lock before the lock is let go: polled once, it waits in the lock's
+    // queue (`unconstrained`, so tokio's budget cannot stop it before it gets
+    // there).
     let filler = use_up_quota(&conn_b).await;
-    shared.install_fresh_connection_for_test(conn_b).await;
+    let mut install = std::pin::pin!(tokio::task::unconstrained(
+        shared.install_fresh_connection_for_test(conn_b)
+    ));
+    assert!(
+        install.as_mut().now_or_never().is_none(),
+        "the replacement went in while the test held the pool's lock"
+    );
+    drop(held);
+    within("the replacement's install", install).await;
     let line = refusal_for(BUS).await;
     assert!(line.contains(COULD_NOT), "{line}");
     assert!(

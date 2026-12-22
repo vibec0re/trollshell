@@ -1229,9 +1229,9 @@ mod system_tests {
     use super::*;
 
     use crate::wifi::DaemonChange;
-    use crate::wifi::nm_registrar::run_registrar;
+    use crate::wifi::nm_registrar::{Answer, Ask, Wake, attempt_via, run_registrar};
     use crate::wifi_backend::NM_BUS_NAME;
-    use crate::wifi_nm::{NM_AGENT_IDENTIFIER, ensure_nm_agent_registered_via};
+    use crate::wifi_nm::NM_AGENT_IDENTIFIER;
     use futures_util::StreamExt as _;
     use hytte_bus::SignalItem;
     use hytte_bus::test_support::SharedConnection;
@@ -1243,7 +1243,7 @@ mod system_tests {
     use tempfile::TempDir;
     use tokio::io::{AsyncBufReadExt, BufReader};
     use tokio::process::{Child, Command};
-    use tokio::sync::{Mutex as AsyncMutex, Notify};
+    use tokio::sync::Mutex as AsyncMutex;
     use zbus::Connection;
     use zbus::connection::Builder;
 
@@ -2451,17 +2451,19 @@ mod system_tests {
         panic!("the NameOwnerChanged subscription never went live within {DBUS_REPLY_BUDGET:?}");
     }
 
-    /// The renewal half of `wifi::watch_for_daemon_changes`: every item that
-    /// `DaemonChange` says may have cost the registration wakes the registrar.
+    /// The renewal half of `wifi::watch_for_daemon_changes` with the rule in:
+    /// every item that `DaemonChange` says may have cost the registration
+    /// wakes the registrar for a renewal, as `wifi::follow_daemon_changes`
+    /// does on a healthy bus.
     fn forward_renewals(
         sub: &hytte_bus::SignalSubscription,
-        wake: Arc<Notify>,
+        wake: Arc<Wake>,
     ) -> tokio::task::JoinHandle<()> {
         let mut items = sub.items();
         tokio::spawn(async move {
             while let Some(item) = items.next().await {
                 if DaemonChange::of(&item).is_some_and(DaemonChange::renews_nm_registration) {
-                    wake.notify_one();
+                    wake.ask(Ask::Renew);
                 }
             }
         })
@@ -2469,27 +2471,26 @@ mod system_tests {
 
     /// A registration attempt, boxed: the production future is unnameable, and
     /// a closure's return type cannot be `impl Future`.
-    type Attempt = std::pin::Pin<Box<dyn Future<Output = Result<(), hytte_bus::BusError>> + Send>>;
+    type Attempt = std::pin::Pin<Box<dyn Future<Output = Answer<hytte_bus::BusError>> + Send>>;
 
-    /// The production registration (`ensure_nm_agent_registered_via`) over
-    /// `shared` instead of the pooled system connection, counting attempts as
-    /// they *finish* — so a test can wait for one to have failed, not merely
-    /// to have been sent.
+    /// The production attempt (`nm_registrar::attempt_via`: a renewal through
+    /// `ensure_nm_agent_registered_via`, or a check) over `shared` instead of
+    /// the pooled system connection, counting attempts as they *finish* — so
+    /// a test can wait for one to have failed, not merely to have been sent.
     fn register_over(
         shared: &SharedConnection,
         finished: &Arc<AtomicU32>,
-    ) -> impl Fn() -> Attempt + Send + use<> {
+    ) -> impl Fn(Ask) -> Attempt + Send + use<> {
         let shared = shared.clone();
         let finished = finished.clone();
-        move || {
+        move |how| {
             let shared = shared.clone();
             let finished = finished.clone();
             Box::pin(async move {
-                let outcome =
-                    ensure_nm_agent_registered_via(|| hytte_bus::call_with(&shared, NM_BUS_NAME))
-                        .await;
+                let answer =
+                    attempt_via(how, move || hytte_bus::call_with(&shared, NM_BUS_NAME)).await;
                 finished.fetch_add(1, AtomicOrdering::SeqCst);
-                outcome
+                answer
             })
         }
     }
@@ -2523,7 +2524,7 @@ mod system_tests {
         let shared = SharedConnection::for_test_system(conn);
         let sub = live_name_owner_changed(&guard, &shared).await;
 
-        let wake = Arc::new(Notify::new());
+        let wake = Arc::new(Wake::default());
         let attempts = Arc::new(AtomicU32::new(0));
         let forwarder = forward_renewals(&sub, wake.clone());
         let registrar = tokio::spawn(run_registrar(
@@ -2611,7 +2612,7 @@ mod system_tests {
         let shared = SharedConnection::for_test_system(before.clone());
         let sub = live_name_owner_changed(&guard, &shared).await;
 
-        let wake = Arc::new(Notify::new());
+        let wake = Arc::new(Wake::default());
         let attempts = Arc::new(AtomicU32::new(0));
         let forwarder = forward_renewals(&sub, wake.clone());
         let registrar = tokio::spawn(run_registrar(
@@ -2675,7 +2676,7 @@ mod system_tests {
 
         let (conn, shell) = shell_connection(&guard).await;
         let shared = SharedConnection::for_test_system(conn);
-        let wake = Arc::new(Notify::new());
+        let wake = Arc::new(Wake::default());
         let attempts = Arc::new(AtomicU32::new(0));
         let registrar = tokio::spawn(run_registrar(
             wake.clone(),
@@ -2689,7 +2690,7 @@ mod system_tests {
         .await;
 
         // What a `DaemonChange::Hole` does, with nothing actually lost.
-        wake.notify_one();
+        wake.ask(Ask::Renew);
         eventually("the renewal", async || {
             attempts.load(AtomicOrdering::SeqCst) == 2
         })

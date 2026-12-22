@@ -20,8 +20,8 @@ use super::parse::{
     removed_from_event,
 };
 use super::types::{Adapter, PromptRequest, Station, StationState, WifiNetwork};
-use super::{AGENT_PATH, IwdPaths};
-use crate::handshake::Handshake;
+use super::{AGENT_PATH, IwdPaths, RULE_RECHECK};
+use crate::handshake::{Handshake, RuleWatch};
 use crate::retry;
 
 // ── Subscriptions ─────────────────────────────────────────────────────────────
@@ -76,7 +76,7 @@ struct PropsWatch<'a, E, H> {
 /// [`run_wifi_watcher`] holds for its whole life. The station's and the
 /// adapter's are made per discovery, since their paths come from the
 /// snapshot, and each is `None` when the snapshot had no such object.
-struct IwdStreams<'a, O, E, H> {
+struct IwdStreams<'a, O, E, H, W> {
     /// iwd's owner: [`name_owner_changed`].
     owner: &'a mut O,
     /// `InterfacesAdded` on iwd's root object.
@@ -89,6 +89,10 @@ struct IwdStreams<'a, O, E, H> {
     /// iwd emits the adapter's changes at the adapter's path
     /// ([`properties_signal`]): the station's never carried `Powered`.
     adapter: Option<PropsWatch<'a, E, H>>,
+    /// The subscriptions behind `owner`, `added` and `removed`, in that
+    /// order, for whether their match rules are in (#1710): the pump
+    /// re-checks iwd's agent on a timer while one is out ([`LongLived`]).
+    rules: [&'a W; 3],
 }
 
 /// `Some` when all three parts are.
@@ -119,6 +123,16 @@ struct IwdCalls<R, S, A> {
 
 /// How long discovery waits before trying again when iwd did not answer.
 const DISCOVERY_RETRY: Duration = Duration::from_secs(5);
+
+/// How long a discovery pass waits for the bus to have the watcher's three
+/// long-lived match rules before it takes its snapshot without the missing
+/// one ([`open_discovery`], #1710). Each is an `AddMatch` round trip that
+/// takes milliseconds, and `hytte-bus` retries a refused one from 250 ms, so
+/// this is far past both on a loaded box; `bluetooth`'s `FOLD_RULES_DEADLINE`
+/// is the same number for the same wait. On a bus that refuses a rule, iwd
+/// has no agent until it passes, so it is kept short next to someone reaching
+/// for a network.
+const DISCOVERY_RULES_DEADLINE: Duration = Duration::from_secs(5);
 
 /// How long a pass whose snapshot failed with `error` sleeps before the next
 /// pass.
@@ -553,14 +567,30 @@ struct Opened<O, E, T> {
 ///    seen it yet still answers for its dead rule, and its `Resubscribed`
 ///    marker covers that pass instead ([`run_wifi_watcher`]). The wait is
 ///    made here, on the subscriptions themselves, so the caller cannot leave
-///    it out.
+///    it out. It gives up after [`DISCOVERY_RULES_DEADLINE`] (#1710), and
+///    the pass goes on without the missing rule: see below.
 /// 5. The snapshot (`discover`).
+///
+/// **The wait for the rules has a deadline** (#1710). A bus can refuse one
+/// of the three for good, past its match-rule quota or by a policy, and
+/// after a reconnect of our own connection it can refuse one and take the
+/// others, whose markers send the pump back here. Until #1710 the wait had
+/// no deadline, so a pass stalled here with no snapshot and no agent
+/// registered: iwd answered `NoAgent` for every network that needs a
+/// passphrase, for as long as the bus refused the rule. Past the deadline the
+/// pass takes its snapshot without the rule, and its pump, which finds the
+/// rule out, re-checks iwd's agent on a timer and rediscovers once the rule
+/// lands ([`LongLived`]), since an iwd change made before it reached nobody.
+/// `overdue` is the deadline's log line: one `warn!` when a pass first goes
+/// on without a rule, `debug!` while later ones do, and an `info!` once a
+/// pass has every rule in time again.
 async fn open_discovery<O, E, T, H, W, WF, D, DF>(
     first: &mut bool,
     take_owner: impl FnOnce() -> O,
     wait: W,
     take_iwd: impl FnOnce() -> (E, E),
     subscriptions: [&H; 3],
+    overdue: &mut retry::FailureLatch,
     discover: D,
 ) -> Opened<O, E, T>
 where
@@ -575,8 +605,31 @@ where
         owner = wait(owner).await;
     }
     let (added, removed) = take_iwd();
-    for subscription in subscriptions {
-        subscription.subscribed().await;
+    let in_time = tokio::time::timeout(DISCOVERY_RULES_DEADLINE, async {
+        for subscription in subscriptions {
+            subscription.subscribed().await;
+        }
+    })
+    .await
+    .is_ok();
+    match overdue.record(in_time) {
+        retry::Report::Quiet => {}
+        retry::Report::Opened => tracing::warn!(
+            deadline = ?DISCOVERY_RULES_DEADLINE,
+            "wifi: the bus has not installed every one of the iwd watcher's match rules; \
+             discovering without the missing one. iwd's agent is re-checked on a timer until \
+             it is in, and discovery runs again once it is; this line does not repeat while \
+             the bus keeps refusing it"
+        ),
+        retry::Report::Repeating => tracing::debug!(
+            deadline = ?DISCOVERY_RULES_DEADLINE,
+            "wifi: an iwd match rule is still not installed; discovering without it"
+        ),
+        retry::Report::Recovered => {
+            tracing::info!(
+                "wifi: the bus has installed every one of the iwd watcher's rules again"
+            );
+        }
     }
     let snapshot = discover().await;
     Opened {
@@ -651,11 +704,14 @@ async fn reread_adapter(adapter_path: Option<&str>, adapter_mutable: &Mutable<Op
 ///
 /// "Before its first snapshot" holds on the bus, not only in this function's
 /// order: [`open_discovery`] waits for the bus to have all three match rules
-/// (`hytte-bus`'s handshake) before it asks for a snapshot. That wait has no
-/// deadline. A subscription to `net.connman.iwd` does not need iwd to be
-/// running, so it does not hold up the first discovery; with the system bus
-/// itself down the watcher waits here, where discovery would have failed and
-/// retried.
+/// (`hytte-bus`'s handshake) before it asks for a snapshot. A subscription to
+/// `net.connman.iwd` does not need iwd to be running, so it does not hold up
+/// the first discovery. Since #1710 that wait has a deadline
+/// ([`DISCOVERY_RULES_DEADLINE`]): a bus that refuses one of the rules costs
+/// the pass that rule, not its snapshot and the agent's registration, and the
+/// pass's pump re-checks the agent on a timer until the rule lands. With the
+/// system bus itself down the snapshot past the deadline fails, and the next
+/// pass retries it ([`discovery_retry`]).
 ///
 /// The handshake covers each subscription's **first** rule. A rule that dies
 /// and is rebuilt is covered by its `Resubscribed` marker, which is why all
@@ -665,7 +721,10 @@ async fn reread_adapter(adapter_path: Option<&str>, adapter_mutable: &Mutable<Op
 /// connection whose death one of the subscription tasks had not yet seen
 /// when the next pass asked: that pass's handshake answers for the dead rule,
 /// and its snapshot can predate the rebuilt one. The marker that rebuild
-/// sends is what says to snapshot again (#1645 review).
+/// sends is what says to snapshot again (#1645 review). A rebuild the bus
+/// refuses sends no marker at all, so while one of the three rules is out
+/// the pump re-checks iwd's agent on a timer instead, and rediscovers once
+/// the rule is back (#1710, [`pump_iwd_events`]' "A rule that goes").
 ///
 /// The station's own `PropertiesChanged` follows the same rules on the
 /// pass's own subscription: waited for, then the station read again live
@@ -750,6 +809,9 @@ pub(super) async fn run_wifi_watcher(
     // Whether a snapshot of this watcher's has been answered: the wait's
     // "to start" or "to return" (#1688).
     let mut seen = Seen::Never;
+    // Passes that went on without one of the three rules (#1710): the
+    // deadline's log line.
+    let mut overdue = retry::FailureLatch::new();
     let clear = || {
         clear_published(
             &station_mutable,
@@ -775,6 +837,7 @@ pub(super) async fn run_wifi_watcher(
             },
             || (added_sub.items(), removed_sub.items()),
             [&owner_sub, &added_sub, &removed_sub],
+            &mut overdue,
             // Read when the snapshot is asked for, after the wait's clear.
             || discover_station(&station_mutable, &adapter_mutable),
         )
@@ -833,6 +896,7 @@ pub(super) async fn run_wifi_watcher(
                     adapter_items.as_mut(),
                     adapter_sub.as_ref(),
                 ),
+                rules: [&owner_sub, &added_sub, &removed_sub],
             },
             IwdCalls {
                 register: || register_iwd_agent(AGENT_PATH),
@@ -1046,8 +1110,58 @@ where
 /// The other arms cannot starve: each but the one-shot re-reads is a bus
 /// signal taking one bounded step per item, with a bounded receiver whose
 /// overrun is a marker that ends the pass.
-async fn pump_iwd_events<O, E, H, R, RF, S, SF, A, AF>(
-    streams: IwdStreams<'_, O, E, H>,
+///
+/// # A rule that goes (#1710)
+///
+/// Everything above reaches the pump through the three long-lived
+/// subscriptions' match rules (`streams.rules`), and a rule can be out: a
+/// reconnect of our own system-bus connection takes them all down, and the
+/// bus can refuse one on the new connection (past its match-rule quota, or by
+/// a policy), or a pass can start without one ([`open_discovery`]'s
+/// deadline). With a rule out, nothing it carries arrives, and no
+/// `Resubscribed` marker either, since `hytte-bus` queues that only once a
+/// rebuild lands, which may be never. iwd keys our agent to our unique name
+/// and drops it when that name leaves the bus, so after a reconnect whose
+/// rules were all refused iwd had no agent for good: the marker that would
+/// have sent the pump back to discovery, and the registration with it, never
+/// came.
+///
+/// So the pump waits for a rule to go beside its events
+/// ([`LongLived::one_goes`]), and while one is out it re-checks iwd's agent
+/// on a timer ([`RULE_RECHECK`]: every 10 s three times, then every minute):
+/// one `RegisterAgent` attempt, sent `no_auto_start()` like every other
+/// ([`recheck_agent`]). Its answer is the question:
+///
+/// - `AlreadyExists`: iwd holds this connection's agent, and nothing changed.
+/// - **Taken fresh**: iwd held no agent for this connection, so iwd changed
+///   hands or our unique name did, and the owner change, or the marker, that
+///   said so reached nobody. That is what [`IwdOwner::Hole`] stands for, and
+///   the pump rediscovers, keeping the state, as for one. The registration
+///   the next pass makes is answered `AlreadyExists` and says "registered".
+/// - **No owner**: iwd has left, unseen. The pump rediscovers, and the pass's
+///   wait for iwd ([`wait_for_iwd`]) clears what was published and asks the
+///   bus on its own timer, which needs no rule.
+///
+/// A pass with no station has no agent to re-check, and its re-check never
+/// goes out. One whose own registration is still on its ramp sends none
+/// either: that registration is the re-check. On an ordinary reconnect the
+/// rules are back, behind their markers, long before the first re-check is
+/// due, so none goes out; with every rule in, no timer is armed.
+///
+/// The rules landing, all of them, ends the pass ([`LongLived::back`]): a
+/// first landing comes with no marker, and an iwd change made before it
+/// reached nobody. A return after a loss comes behind its markers, which end
+/// the pass the same way, once. An iwd that leaves while a rule is out is
+/// waited for by the next pass's wait for iwd, not here: the owner change the
+/// pump would wait for may never be delivered.
+///
+/// The pump waits for a rule to go only while all three read as in, and for
+/// them to come back only while one is out: both waits read the state, and
+/// one armed on every pass would resolve at once on every pass for the whole
+/// outage (the "In a loop" rule of
+/// [`SignalSubscription::unsubscribed`](hytte_bus::SignalSubscription::unsubscribed)).
+async fn pump_iwd_events<O, E, H, W, R, RF, S, SF, A, AF>(
+    streams: IwdStreams<'_, O, E, H, W>,
     calls: IwdCalls<R, S, A>,
     station_mutable: &Mutable<Option<Station>>,
     networks_mutable: &Mutable<Vec<WifiNetwork>>,
@@ -1058,6 +1172,7 @@ async fn pump_iwd_events<O, E, H, R, RF, S, SF, A, AF>(
     O: Stream<Item = SignalItem> + Unpin,
     E: Stream<Item = SignalItem> + Unpin,
     H: Handshake,
+    W: RuleWatch,
     R: Fn() -> RF,
     RF: Future<Output = Result<(), hytte_bus::BusError>>,
     S: Fn() -> SF,
@@ -1065,15 +1180,20 @@ async fn pump_iwd_events<O, E, H, R, RF, S, SF, A, AF>(
     A: Fn() -> AF,
     AF: Future<Output = ()>,
 {
-    // Set once iwd has exited. From then on nothing that would call iwd is
-    // polled. Anything still queued came from the dead daemon, and acting on
-    // it would call `net.connman.iwd`, which D-Bus-activates a stopped iwd.
-    // An atomic only because the watcher's future must be `Send`: one task
-    // reads and writes it.
-    let iwd_gone = AtomicBool::new(false);
-    // Nothing to register for without a station: see this function's doc.
+    // What the event loop and the registration beside it share, in one
+    // task: atomics only because the watcher's future must be `Send`.
+    let beside = Beside {
+        // Set once iwd has exited. From then on nothing that would call iwd
+        // is polled. Anything still queued came from the dead daemon, and
+        // acting on it would call `net.connman.iwd`, which D-Bus-activates a
+        // stopped iwd.
+        iwd_gone: AtomicBool::new(false),
+        // Nothing to register for without a station: see this function's
+        // doc.
+        registering: AtomicBool::new(streams.station.is_some()),
+    };
     let registration = streams.station.is_some().then(|| {
-        register_agent_until_accepted(calls.register, super::nm_registrar::REGISTER_RETRY)
+        register_agent_until_accepted(&calls.register, super::nm_registrar::REGISTER_RETRY)
     });
     let published = Published {
         station: station_mutable,
@@ -1084,11 +1204,213 @@ async fn pump_iwd_events<O, E, H, R, RF, S, SF, A, AF>(
     };
     let events = pump_events(
         streams,
-        (calls.reread_station, calls.reread_adapter),
+        PumpCalls {
+            reread_station: calls.reread_station,
+            reread_adapter: calls.reread_adapter,
+            register: &calls.register,
+        },
         published,
-        &iwd_gone,
+        &beside,
     );
-    beside_registration(events, registration, &iwd_gone).await;
+    beside_registration(events, registration, &beside).await;
+}
+
+/// What [`pump_events`] and the registration [`beside_registration`] polls
+/// beside it share. One task reads and writes both.
+struct Beside {
+    /// iwd has exited ([`IwdOwner::Lost`]): nothing that would call iwd is
+    /// polled any more.
+    iwd_gone: AtomicBool,
+    /// The pass's own registration is still running, on its ramp: a re-check
+    /// while a rule is out sends nothing then ([`recheck_agent`]).
+    registering: AtomicBool,
+}
+
+/// The calls [`pump_events`] makes: the two re-reads, and one registration
+/// attempt for a re-check while a rule is out ([`recheck_agent`]).
+struct PumpCalls<'r, S, A, R> {
+    /// [`IwdCalls::reread_station`].
+    reread_station: S,
+    /// [`IwdCalls::reread_adapter`].
+    reread_adapter: A,
+    /// [`IwdCalls::register`], which the pass's own registration calls too.
+    register: &'r R,
+}
+
+/// The pump's view of the watcher's three long-lived match rules
+/// ([`IwdStreams::rules`], #1710), and the re-check that runs while one is
+/// out: see [`pump_iwd_events`]' "A rule that goes".
+struct LongLived<'a, W> {
+    /// iwd's owner and its two `ObjectManager` signals.
+    rules: [&'a W; 3],
+    /// `Some` while one of the rules is out: when the next re-check is due.
+    due: Option<tokio::time::Instant>,
+    /// How many re-checks have gone out since the rule went
+    /// ([`super::RuleRecheck::after`]).
+    rechecks: u32,
+    /// The re-checks' failures, for their log line.
+    failures: retry::FailureLatch,
+}
+
+impl<'a, W: RuleWatch> LongLived<'a, W> {
+    /// The pump's start: out when a rule is already, a pass that went on past
+    /// [`open_discovery`]'s deadline.
+    fn new(rules: [&'a W; 3]) -> Self {
+        let mut long_lived = Self {
+            rules,
+            due: None,
+            rechecks: 0,
+            failures: retry::FailureLatch::new(),
+        };
+        if !long_lived.all_in() {
+            long_lived.went();
+        }
+        long_lived
+    }
+
+    /// Whether every rule reads as in now.
+    fn all_in(&self) -> bool {
+        self.rules.iter().all(|rule| rule.is_subscribed())
+    }
+
+    /// Whether the pump has seen a rule go (or started without one).
+    fn is_out(&self) -> bool {
+        self.due.is_some()
+    }
+
+    /// A rule has gone: re-check on the timer from its start.
+    fn went(&mut self) {
+        self.rechecks = 0;
+        self.due = Some(tokio::time::Instant::now() + RULE_RECHECK.after(0));
+    }
+
+    /// [`Self::one_goes`] resolved: re-check on the timer from now on, or,
+    /// with iwd gone (`iwd_gone`), `true` for the pump to rediscover, since
+    /// the next pass's wait for iwd waits without the rule.
+    fn went_unless(&mut self, iwd_gone: bool) -> bool {
+        if iwd_gone {
+            tracing::debug!(
+                "wifi: the bus has lost an iwd match rule while iwd is gone; rediscovering, \
+                 which waits for iwd without it"
+            );
+            return true;
+        }
+        tracing::debug!(
+            every = ?RULE_RECHECK.after(0),
+            "wifi: the bus has lost an iwd match rule; re-checking iwd's agent on a timer \
+             until it is back"
+        );
+        self.went();
+        false
+    }
+
+    /// [`Self::back`] resolved: `true` for the pump to rediscover when every
+    /// rule is still in.
+    fn is_back(&self) -> bool {
+        let back = self.all_in();
+        if back {
+            tracing::debug!("wifi: the bus has installed the iwd match rules again; rediscovering");
+        }
+        back
+    }
+
+    /// Resolves once one of the rules has gone. Only waited for while all
+    /// three are in.
+    async fn one_goes(&self) {
+        let [owner, added, removed] = self.rules;
+        tokio::select! {
+            () = owner.unsubscribed() => {}
+            () = added.unsubscribed() => {}
+            () = removed.unsubscribed() => {}
+        }
+    }
+
+    /// Resolves once each rule has been in since this was called; the caller
+    /// checks they still all are. Only waited for while one is out.
+    async fn back(&self) {
+        for rule in self.rules {
+            rule.subscribed().await;
+        }
+    }
+}
+
+/// `future`, or never when there is none: an arm that is not armed at all,
+/// rather than one built and left unpolled.
+async fn or_never<F: Future<Output = ()>>(future: Option<F>) {
+    match future {
+        Some(future) => future.await,
+        None => std::future::pending().await,
+    }
+}
+
+/// One re-check of iwd's agent while one of the watcher's rules is out
+/// (#1710; [`pump_iwd_events`]' "A rule that goes"), and the next one timed.
+/// `true` when the pump is to rediscover.
+async fn recheck_agent<W, R, RF>(
+    long_lived: &mut LongLived<'_, W>,
+    register: &R,
+    registering: &AtomicBool,
+) -> bool
+where
+    R: Fn() -> RF,
+    RF: Future<Output = Result<(), hytte_bus::BusError>>,
+{
+    long_lived.rechecks = long_lived.rechecks.saturating_add(1);
+    let rechecks = long_lived.rechecks;
+    long_lived.due = Some(tokio::time::Instant::now() + RULE_RECHECK.after(rechecks));
+    if registering.load(Ordering::Relaxed) {
+        tracing::debug!(
+            rechecks,
+            "wifi: an iwd match rule is out, and the pass's own registration is still retrying; \
+             that is the re-check"
+        );
+        return false;
+    }
+    let outcome = register().await;
+    match outcome {
+        Ok(()) => {
+            tracing::debug!(
+                rechecks,
+                "wifi: iwd took the agent fresh on a re-check while an iwd match rule is out, so \
+                 iwd or this connection changed hands unseen; rediscovering"
+            );
+            true
+        }
+        Err(e) if is_already_registered(&e) => {
+            if long_lived.failures.record(true) == retry::Report::Recovered {
+                tracing::info!(
+                    rechecks,
+                    "wifi: iwd holds the agent at a re-check after earlier re-checks failed"
+                );
+            } else {
+                tracing::debug!(rechecks, "wifi: iwd still holds the agent at a re-check");
+            }
+            false
+        }
+        Err(e) if e.is_no_owner() => {
+            tracing::debug!(
+                rechecks,
+                "wifi: iwd has no owner at a re-check while an iwd match rule is out; \
+                 rediscovering, which waits for iwd"
+            );
+            true
+        }
+        Err(e) => {
+            if long_lived.failures.record(false) == retry::Report::Opened {
+                tracing::warn!(
+                    rechecks,
+                    error = %e,
+                    "iwd RegisterAgent failed on a re-check while the bus has lost one of the \
+                     iwd watcher's match rules — iwd may not be able to ask this shell for a \
+                     passphrase. Re-checking on a timer; this line does not repeat while the \
+                     failure does"
+                );
+            } else {
+                tracing::debug!(rechecks, error = %e, "wifi: iwd re-check still failing");
+            }
+            false
+        }
+    }
 }
 
 /// What the watcher publishes, and the paths the commands address it by,
@@ -1148,7 +1470,7 @@ impl Published<'_> {
 async fn beside_registration(
     events: impl Future<Output = ()>,
     registration: Option<impl Future<Output = ()>>,
-    iwd_gone: &AtomicBool,
+    beside: &Beside,
 ) {
     let mut events = std::pin::pin!(events);
     let mut registration = std::pin::pin!(registration);
@@ -1158,7 +1480,7 @@ async fn beside_registration(
         if events.as_mut().poll(cx).is_ready() {
             return Poll::Ready(());
         }
-        if iwd_gone.load(Ordering::Relaxed) {
+        if beside.iwd_gone.load(Ordering::Relaxed) {
             registration.set(None);
         }
         let done = registration
@@ -1168,6 +1490,10 @@ async fn beside_registration(
         if done {
             registration.set(None);
         }
+        beside.registering.store(
+            registration.as_ref().as_pin_ref().is_some(),
+            Ordering::Relaxed,
+        );
         Poll::Pending
     })
     .await;
@@ -1176,27 +1502,34 @@ async fn beside_registration(
 /// [`pump_iwd_events`]' event loop: every arm but the registration, which
 /// runs beside it ([`beside_registration`]). Returns when the pump does; see
 /// that function's doc for why each arm does what it does.
-async fn pump_events<O, E, H, S, SF, A, AF>(
-    streams: IwdStreams<'_, O, E, H>,
-    (reread_station, reread_adapter): (S, A),
+async fn pump_events<O, E, H, W, S, SF, A, AF, R, RF>(
+    streams: IwdStreams<'_, O, E, H, W>,
+    calls: PumpCalls<'_, S, A, R>,
     published: Published<'_>,
-    iwd_gone: &AtomicBool,
+    beside: &Beside,
 ) where
     O: Stream<Item = SignalItem> + Unpin,
     E: Stream<Item = SignalItem> + Unpin,
     H: Handshake,
+    W: RuleWatch,
     S: Fn() -> SF,
     SF: Future<Output = ()>,
     A: Fn() -> AF,
     AF: Future<Output = ()>,
+    R: Fn() -> RF,
+    RF: Future<Output = Result<(), hytte_bus::BusError>>,
 {
     let Published {
         station: station_mutable,
         networks: networks_mutable,
-        prompts: prompts_mutable,
         adapter: adapter_mutable,
-        paths,
+        ..
     } = published;
+    let PumpCalls {
+        reread_station,
+        reread_adapter,
+        register,
+    } = calls;
     // What the pass publishes, by path, and the receivers for it. Either
     // object's removal ends the pass.
     let (station_path, mut station_items, station_rule) = watch_parts(streams.station);
@@ -1205,9 +1538,17 @@ async fn pump_events<O, E, H, S, SF, A, AF>(
     let mut station_read = false;
     let mut adapter_installed = std::pin::pin!(installed(adapter_rule));
     let mut adapter_read = false;
+    let mut long_lived = LongLived::new(streams.rules);
 
     loop {
-        let gone = iwd_gone.load(Ordering::Relaxed);
+        let gone = beside.iwd_gone.load(Ordering::Relaxed);
+        let out = long_lived.is_out();
+        // The re-check's timer, only while a rule is out and there is an
+        // agent to re-check (#1710).
+        let recheck = long_lived
+            .due
+            .filter(|_| station_path.is_some() && !gone)
+            .map(tokio::time::sleep_until);
         tokio::select! {
             // Owner first: see `pump_iwd_events`' doc.
             biased;
@@ -1218,11 +1559,33 @@ async fn pump_events<O, E, H, S, SF, A, AF>(
                 tracing::info!(?change, "iwd changed hands");
                 // Before the clear, which can wait for the paths' lock: the
                 // registration beside this loop is polled meanwhile (#1661).
-                iwd_gone.store(change == IwdOwner::Lost, Ordering::Relaxed);
+                beside.iwd_gone.store(change == IwdOwner::Lost, Ordering::Relaxed);
                 if reaction.clear {
                     published.clear().await;
                 }
-                if reaction.rediscover {
+                // With a rule out, the next pass's wait for iwd waits for
+                // the new owner: it asks the bus on a timer, and the owner
+                // change this pump would wait for may never come (#1710).
+                if reaction.rediscover || out {
+                    return;
+                }
+            }
+            // A rule going (#1710): re-check on a timer from now on. With
+            // iwd gone, the next pass's wait for iwd does the waiting.
+            () = or_never((!out).then(|| long_lived.one_goes())) => {
+                if long_lived.went_unless(gone) {
+                    return;
+                }
+            }
+            // Every rule in again (#1710): a change made while one was out
+            // reached nobody, so rediscover, keeping the state.
+            () = or_never(out.then(|| long_lived.back())) => {
+                if long_lived.is_back() {
+                    return;
+                }
+            }
+            () = or_never(recheck) => {
+                if recheck_agent(&mut long_lived, register, &beside.registering).await {
                     return;
                 }
             }
@@ -1254,26 +1617,8 @@ async fn pump_events<O, E, H, S, SF, A, AF>(
             // left.
             Some(item) = streams.removed.next(), if !gone => {
                 let Some(evt) = event_or_hole(&item, "InterfacesRemoved") else { return };
-                match removed_from_event(&evt.body, station_path, adapter_path) {
-                    Removed::Adapter => {
-                        tracing::warn!(path = adapter_path, "iwd adapter removed — rewatching");
-                        published.clear().await;
-                        tokio::time::sleep(REMOVAL_PAUSE).await;
-                        return;
-                    }
-                    Removed::Station => {
-                        tracing::info!(
-                            path = station_path,
-                            "iwd station removed; keeping the adapter and rewatching"
-                        );
-                        clear_station_side(station_mutable, networks_mutable, prompts_mutable, paths)
-                            .await;
-                        tokio::time::sleep(REMOVAL_PAUSE).await;
-                        return;
-                    }
-                    Removed::Other => if let Some(path) = station_path {
-                        refresh_networks(path, station_mutable, networks_mutable).await;
-                    },
+                if apply_removal(evt, station_path, adapter_path, published).await {
+                    return;
                 }
             }
             Some(item) = streams.added.next(), if !gone => {
@@ -1287,9 +1632,53 @@ async fn pump_events<O, E, H, S, SF, A, AF>(
                     None => {}
                 }
             }
-            // Every stream has ended (or iwd is gone and the owner stream has
-            // ended): nothing is left to wait on here, so start over.
-            else => return,
+            // No `else`: the rule arms above are never disabled, so a
+            // stream that ends disables only its own arm (#1710). The
+            // receivers end only with their subscriptions, which the watcher
+            // holds for its life.
+        }
+    }
+}
+
+/// Apply one `InterfacesRemoved` to what the pass publishes: the adapter's
+/// object clears everything, the station's interface the station's side,
+/// and either pauses ([`REMOVAL_PAUSE`]); any other object reads the network
+/// list again. `true` when the pass is to end and rediscover. The pump's
+/// arm until #1710 moved it here, unchanged, to keep the loop under clippy's
+/// line limit; see [`pump_iwd_events`]' doc for why each does what it does.
+async fn apply_removal(
+    evt: &hytte_bus::SignalEvent,
+    station_path: Option<&str>,
+    adapter_path: Option<&str>,
+    published: Published<'_>,
+) -> bool {
+    match removed_from_event(&evt.body, station_path, adapter_path) {
+        Removed::Adapter => {
+            tracing::warn!(path = adapter_path, "iwd adapter removed — rewatching");
+            published.clear().await;
+            tokio::time::sleep(REMOVAL_PAUSE).await;
+            true
+        }
+        Removed::Station => {
+            tracing::info!(
+                path = station_path,
+                "iwd station removed; keeping the adapter and rewatching"
+            );
+            clear_station_side(
+                published.station,
+                published.networks,
+                published.prompts,
+                published.paths,
+            )
+            .await;
+            tokio::time::sleep(REMOVAL_PAUSE).await;
+            true
+        }
+        Removed::Other => {
+            if let Some(path) = station_path {
+                refresh_networks(path, published.station, published.networks).await;
+            }
+            false
         }
     }
 }
@@ -1358,7 +1747,7 @@ mod tests {
         next_iwd_owner, open_discovery, owner_reaction, pump_iwd_events,
         register_agent_until_accepted, wait_for_owner,
     };
-    use crate::handshake::Handshake;
+    use crate::handshake::{Handshake, RuleWatch};
     use crate::retry;
     use futures_util::StreamExt;
     use hytte_bus::{BusError, SignalEvent, SignalItem};
@@ -1373,6 +1762,29 @@ mod tests {
         initial: Duration::from_secs(1),
         max_backoff: Duration::from_secs(4),
     };
+
+    /// A long-lived subscription whose match rule is installed, and stays so.
+    struct Installed;
+
+    impl Handshake for Installed {
+        fn subscribed(&self) -> impl Future<Output = ()> {
+            std::future::ready(())
+        }
+    }
+
+    impl RuleWatch for Installed {
+        fn unsubscribed(&self) -> impl Future<Output = ()> {
+            std::future::pending()
+        }
+
+        fn is_subscribed(&self) -> bool {
+            true
+        }
+    }
+
+    /// The pump's three long-lived rules, all in for good: the healthy bus
+    /// every test before #1710 ran on.
+    const IN: [&Installed; 3] = [&Installed, &Installed, &Installed];
 
     fn refused(name: &str) -> BusError {
         BusError::Permanent {
@@ -1764,6 +2176,7 @@ mod tests {
                     ((), ())
                 },
                 subscriptions,
+                &mut retry::FailureLatch::new(),
                 || {
                     log.borrow_mut().push("snapshot");
                     async { Some(()) }
@@ -1854,6 +2267,7 @@ mod tests {
         let paths = IwdPaths::default();
         let pump = pump_iwd_events(
             IwdStreams {
+                rules: IN,
                 owner: &mut owner,
                 added: &mut added,
                 removed: &mut removed,
@@ -1946,6 +2360,7 @@ mod tests {
         let paths = IwdPaths::default();
         let pump = pump_iwd_events(
             IwdStreams {
+                rules: IN,
                 owner: &mut owner,
                 added: &mut added,
                 removed: &mut removed,
@@ -2033,6 +2448,7 @@ mod tests {
         let paths = IwdPaths::default();
         let pump = pump_iwd_events(
             IwdStreams {
+                rules: IN,
                 owner: &mut owner,
                 added: &mut added,
                 removed: &mut removed,
@@ -2113,6 +2529,7 @@ mod tests {
                 Duration::from_secs(5),
                 pump_iwd_events(
                     IwdStreams {
+                        rules: IN,
                         owner: &mut owner,
                         added: &mut added,
                         removed: &mut removed,
@@ -2194,6 +2611,7 @@ mod tests {
             Duration::from_secs(5),
             pump_iwd_events(
                 IwdStreams {
+                    rules: IN,
                     owner: &mut owner,
                     added: &mut added,
                     removed: &mut removed,
@@ -2289,6 +2707,7 @@ mod tests {
                     Duration::from_mins(1),
                     pump_iwd_events(
                         IwdStreams {
+                            rules: IN,
                             owner: &mut owner,
                             added: &mut added,
                             removed: &mut removed,
@@ -2586,6 +3005,7 @@ mod tests {
             Duration::from_mins(1),
             pump_iwd_events(
                 IwdStreams {
+                    rules: IN,
                     owner: &mut owner,
                     added: &mut added,
                     removed: &mut removed,
@@ -2675,6 +3095,7 @@ mod tests {
         let pump = async {
             pump_iwd_events(
                 IwdStreams {
+                    rules: IN,
                     owner: &mut owner,
                     added: &mut added,
                     removed: &mut removed,
@@ -2779,6 +3200,7 @@ mod tests {
         let pump = async {
             pump_iwd_events(
                 IwdStreams {
+                    rules: IN,
                     owner: &mut owner,
                     added: &mut added,
                     removed: &mut removed,
@@ -2867,6 +3289,7 @@ mod tests {
         let pump = async {
             pump_iwd_events(
                 IwdStreams {
+                    rules: IN,
                     owner: &mut owner,
                     added: &mut added,
                     removed: &mut removed,
@@ -2943,6 +3366,7 @@ mod tests {
             Duration::from_mins(1),
             pump_iwd_events(
                 IwdStreams {
+                    rules: IN,
                     owner: &mut owner,
                     added: &mut added,
                     removed: &mut removed,
@@ -2992,6 +3416,7 @@ mod tests {
             Duration::from_hours(1),
             pump_iwd_events(
                 IwdStreams {
+                    rules: IN,
                     owner: &mut owner,
                     added: &mut added,
                     removed: &mut removed,
@@ -3272,6 +3697,730 @@ mod tests {
             prompt_wakes.next().now_or_never().is_none(),
             "the prompt woke"
         );
+    }
+}
+
+/// The pump and the discovery pass with a long-lived match rule out (#1710):
+/// lost on a reconnect and refused on the new connection, or refused for
+/// good. Everything runs under paused time over doubles of the three
+/// subscriptions; `real_bus`' W13 runs the production watcher through the
+/// same cases against a broker's match-rule quota.
+#[cfg(test)]
+mod rule_lost_tests {
+    use super::{
+        Adapter, DISCOVERY_RULES_DEADLINE, IwdCalls, IwdPaths, IwdStreams, Mutable, PropsWatch,
+        Station, open_discovery, pump_iwd_events,
+    };
+    use crate::handshake::{Handshake, RuleWatch};
+    use crate::retry;
+    use futures_util::StreamExt;
+    use hytte_bus::{BusError, SignalEvent, SignalItem};
+    use std::cell::{Cell, RefCell};
+    use std::collections::VecDeque;
+    use std::time::Duration;
+
+    /// How many waits for a rule to go [`Gate`] lets the pump arm before it
+    /// fails the test. The pump arms one per pass with every rule in, and the
+    /// tests here make a handful of passes.
+    ///
+    /// The limit is what can see a busy loop at all. A pump that arms that
+    /// wait while a rule is out has it resolve at once, on every pass, for
+    /// the whole outage (`hytte-bus`'s "In a loop" rule). tokio's budget
+    /// makes such a loop yield, but it wakes itself as it does, so the
+    /// runtime is never idle and paused time never moves: no timeout here
+    /// would end for an assertion to look at the count.
+    const ARM_LIMIT: u32 = 100;
+
+    /// A long-lived subscription whose match rule is in while the test holds
+    /// its gate open (`true`), and out while it holds it shut: the state
+    /// `hytte-bus` publishes, read the same three ways. It counts the waits
+    /// for the rule to go that the pump arms, failing past [`ARM_LIMIT`]. A
+    /// test keeps the sender alive for as long as the pump runs.
+    struct Gate {
+        installed: tokio::sync::watch::Receiver<bool>,
+        armed: Cell<u32>,
+        waited: Cell<u32>,
+    }
+
+    impl Gate {
+        fn new(installed: tokio::sync::watch::Receiver<bool>) -> Self {
+            Self {
+                installed,
+                armed: Cell::new(0),
+                waited: Cell::new(0),
+            }
+        }
+    }
+
+    /// How many waits for a rule to be in [`Gate`] lets the pump make before
+    /// it fails the test: the pump makes one per pass with a rule out (the
+    /// rules-back arm), a few dozen in ten minutes. A pass that loops with a
+    /// rule out, without calling anything (a re-check whose due time never
+    /// moves while the pass's registration retries, or a rules-back arm that
+    /// never ends the pass), makes one per turn, and this is what can see it.
+    const WAIT_LIMIT: u32 = 200;
+
+    impl Handshake for Gate {
+        fn subscribed(&self) -> impl Future<Output = ()> {
+            let waited = self.waited.get() + 1;
+            assert!(
+                waited <= WAIT_LIMIT,
+                "the wait for a rule to be in was made {waited} times: a busy loop"
+            );
+            self.waited.set(waited);
+            let mut installed = self.installed.clone();
+            async move {
+                installed
+                    .wait_for(|installed| *installed)
+                    .await
+                    .expect("the test keeps the rule's sender alive");
+            }
+        }
+    }
+
+    impl RuleWatch for Gate {
+        fn unsubscribed(&self) -> impl Future<Output = ()> {
+            let armed = self.armed.get() + 1;
+            assert!(
+                armed <= ARM_LIMIT,
+                "the wait for a rule to go was armed {armed} times: a busy loop"
+            );
+            self.armed.set(armed);
+            let mut installed = self.installed.clone();
+            async move {
+                installed
+                    .wait_for(|installed| !*installed)
+                    .await
+                    .expect("the test keeps the rule's sender alive");
+            }
+        }
+
+        fn is_subscribed(&self) -> bool {
+            *self.installed.borrow()
+        }
+    }
+
+    /// A station subscription whose rule is in.
+    struct StationIn;
+
+    impl Handshake for StationIn {
+        fn subscribed(&self) -> impl Future<Output = ()> {
+            std::future::ready(())
+        }
+    }
+
+    fn refused(name: &str) -> BusError {
+        BusError::Permanent {
+            reason: name.rsplit('.').next().unwrap_or(name).to_owned(),
+            dbus_name: Some(name.to_owned()),
+        }
+    }
+
+    /// iwd answering that it already holds this connection's agent.
+    fn held() -> Result<(), BusError> {
+        Err(refused("net.connman.iwd.AlreadyExists"))
+    }
+
+    /// The bus answering that nothing owns iwd's name.
+    fn no_owner() -> Result<(), BusError> {
+        Err(refused("org.freedesktop.DBus.Error.NameHasNoOwner"))
+    }
+
+    fn secs(s: u64) -> Duration {
+        Duration::from_secs(s)
+    }
+
+    /// What one run of [`run_pump`] saw, each instant from the pump's start.
+    struct Run {
+        /// When the pump returned to discovery, if it did.
+        ended: Option<Duration>,
+        /// When each `RegisterAgent` went out.
+        sent: Vec<Duration>,
+        /// The station as the pump left it.
+        station: Option<Station>,
+    }
+
+    /// Run a pump whose three long-lived rules are `rules`, over quiet
+    /// streams (the owner's is `owner`), with a station unless `station` is
+    /// false (its own rule in) and no adapter, for at most `budget` of paused
+    /// time while `drive` runs beside it. `RegisterAgent` is answered from
+    /// `answers` in order, then `AlreadyExists`.
+    async fn run_pump(
+        rules: [&Gate; 3],
+        station: bool,
+        owner: futures_util::stream::LocalBoxStream<'static, SignalItem>,
+        answers: Vec<Result<(), BusError>>,
+        budget: Duration,
+        drive: impl Future<Output = ()>,
+    ) -> Run {
+        let started = tokio::time::Instant::now();
+        let answers = RefCell::new(VecDeque::from(answers));
+        let sent = RefCell::new(Vec::new());
+        let ended = Cell::new(None);
+        let quiet = || futures_util::stream::pending::<SignalItem>().boxed_local();
+        let mut owner = owner;
+        let (mut added, mut removed, mut station_items) = (quiet(), quiet(), quiet());
+        let station_state = Mutable::new(Some(Station::default()));
+        let pump = async {
+            pump_iwd_events(
+                IwdStreams {
+                    owner: &mut owner,
+                    added: &mut added,
+                    removed: &mut removed,
+                    station: station.then_some(PropsWatch {
+                        path: "/net/connman/iwd/0/4",
+                        items: &mut station_items,
+                        rule: &StationIn,
+                    }),
+                    adapter: None,
+                    rules,
+                },
+                IwdCalls {
+                    register: || {
+                        let mut sent = sent.borrow_mut();
+                        sent.push(started.elapsed());
+                        assert!(
+                            sent.len() <= REGISTER_LIMIT,
+                            "RegisterAgent went out {} times: a busy loop ({sent:?})",
+                            sent.len()
+                        );
+                        let answer = answers.borrow_mut().pop_front().unwrap_or_else(held);
+                        async move { answer }
+                    },
+                    reread_station: || std::future::ready(()),
+                    reread_adapter: || std::future::ready(()),
+                },
+                &station_state,
+                &Mutable::new(Vec::new()),
+                &Mutable::new(None),
+                &Mutable::new(Some(Adapter::default())),
+                &IwdPaths::default(),
+            )
+            .await;
+            ended.set(Some(started.elapsed()));
+        };
+        let _ = tokio::time::timeout(budget, futures_util::future::join(pump, drive)).await;
+        Run {
+            ended: ended.get(),
+            sent: sent.into_inner(),
+            station: station_state.get_cloned(),
+        }
+    }
+
+    /// How many `RegisterAgent`s [`run_pump`] lets a pump send before it
+    /// fails the test: a re-check whose due time is not moved on goes out at
+    /// once on every pass, and, as for [`ARM_LIMIT`], such a loop never lets
+    /// paused time move. Ten minutes with a rule out is 13.
+    const REGISTER_LIMIT: usize = 100;
+
+    /// `rules` all over one gate, so they go and come back together, the
+    /// way a reconnect takes them.
+    fn three(gate: &Gate) -> [&Gate; 3] {
+        [gate, gate, gate]
+    }
+
+    fn quiet_owner() -> futures_util::stream::LocalBoxStream<'static, SignalItem> {
+        futures_util::stream::pending().boxed_local()
+    }
+
+    /// The #1710 case: the rules are in, a reconnect costs them and the bus
+    /// refuses them on the new connection. With no marker coming, the pump
+    /// re-checks iwd's agent on the timer ([`super::RULE_RECHECK`]: 10 s
+    /// three times, then a minute) for as long as they are out, iwd
+    /// answering that it holds the agent each time, and rediscovers once they
+    /// are back. It arms the wait for a rule to go once, before the loss.
+    ///
+    /// **Falsification:** drop the loss arm (`LongLived::one_goes`) and
+    /// nothing but the pass's own registration goes out; time the next
+    /// re-check without the schedule's back-off and the 95 s one comes at
+    /// 45 s; drop the rules-back arm and the pump never ends; arm the wait
+    /// for a rule to go on every pass (drop its `!out`) and the arm limit
+    /// fails.
+    #[tokio::test(start_paused = true)]
+    async fn a_rule_lost_is_rechecked_on_a_timer_until_it_is_back() {
+        let (rule_tx, rule_rx) = tokio::sync::watch::channel(true);
+        let gate = Gate::new(rule_rx);
+        let run = run_pump(
+            three(&gate),
+            true,
+            quiet_owner(),
+            vec![Ok(())],
+            secs(600),
+            async {
+                tokio::time::sleep(secs(5)).await;
+                rule_tx.send_replace(false);
+                tokio::time::sleep(secs(195)).await;
+                rule_tx.send_replace(true);
+            },
+        )
+        .await;
+        assert_eq!(
+            run.sent,
+            [0, 15, 25, 35, 95, 155].map(secs),
+            "the pass's registration, then a re-check on the timer while the rules are out"
+        );
+        assert_eq!(
+            run.ended,
+            Some(secs(200)),
+            "the rules' return ends the pass"
+        );
+        assert!(run.station.is_some(), "rediscovering keeps the state");
+        assert_eq!(gate.armed.get(), ARMED_BEFORE_THE_LOSS);
+    }
+
+    /// A rule the bus never installs again: the re-checks go on, a minute
+    /// apart after the first three, for as long as the pump runs, and the
+    /// wait for a rule to go is not armed again (no busy loop).
+    ///
+    /// **Falsification:** arm the wait for a rule to go whatever the state
+    /// and the arm limit fails; never move the re-check's due time on and the
+    /// pump re-checks over and over at one instant, so the count runs away;
+    /// stop after one re-check and the count is 2.
+    #[tokio::test(start_paused = true)]
+    async fn a_rule_lost_for_good_keeps_rechecking_without_spinning() {
+        let (rule_tx, rule_rx) = tokio::sync::watch::channel(true);
+        let gate = Gate::new(rule_rx);
+        let run = run_pump(
+            three(&gate),
+            true,
+            quiet_owner(),
+            vec![Ok(())],
+            secs(600),
+            async {
+                tokio::time::sleep(secs(5)).await;
+                rule_tx.send_replace(false);
+                std::future::pending::<()>().await;
+            },
+        )
+        .await;
+        let mut expected = vec![secs(0), secs(15), secs(25), secs(35)];
+        expected.extend((1..=9).map(|n| secs(35 + 60 * n)));
+        assert_eq!(run.sent, expected);
+        assert_eq!(
+            run.ended, None,
+            "nothing ends the pass while the rules are out"
+        );
+        assert_eq!(gate.armed.get(), ARMED_BEFORE_THE_LOSS);
+    }
+
+    /// How many waits for a rule to go a [`run_pump`] with a station arms
+    /// before a loss: one per rule on each of its two passes with the rules
+    /// in (the station's re-read ends the first). None after it.
+    const ARMED_BEFORE_THE_LOSS: u32 = 6;
+
+    /// A re-check iwd takes fresh says iwd held no agent for this
+    /// connection: iwd or this connection changed hands, unseen. The pump
+    /// rediscovers at once, keeping the state, as for a hole.
+    ///
+    /// **Falsification:** read a fresh answer as "registered" and the pass
+    /// runs on to the next re-check; clear the state and the station goes.
+    #[tokio::test(start_paused = true)]
+    async fn a_recheck_iwd_takes_fresh_rediscovers() {
+        let (rule_tx, rule_rx) = tokio::sync::watch::channel(true);
+        let gate = Gate::new(rule_rx);
+        let run = run_pump(
+            three(&gate),
+            true,
+            quiet_owner(),
+            vec![Ok(()), Ok(())],
+            secs(600),
+            async {
+                tokio::time::sleep(secs(5)).await;
+                rule_tx.send_replace(false);
+                std::future::pending::<()>().await;
+            },
+        )
+        .await;
+        assert_eq!(run.sent, [0, 15].map(secs));
+        assert_eq!(run.ended, Some(secs(15)));
+        assert!(run.station.is_some(), "rediscovering keeps the state");
+    }
+
+    /// A re-check the bus answers with no owner says iwd left, unseen. The
+    /// pump rediscovers, and the next pass's wait for iwd clears and waits
+    /// on its own timer.
+    ///
+    /// **Falsification:** drop the no-owner arm and the answer is a failure,
+    /// so the pass runs on to the next re-check.
+    #[tokio::test(start_paused = true)]
+    async fn a_recheck_that_finds_no_iwd_rediscovers() {
+        let (rule_tx, rule_rx) = tokio::sync::watch::channel(true);
+        let gate = Gate::new(rule_rx);
+        let run = run_pump(
+            three(&gate),
+            true,
+            quiet_owner(),
+            vec![Ok(()), no_owner()],
+            secs(600),
+            async {
+                tokio::time::sleep(secs(5)).await;
+                rule_tx.send_replace(false);
+                std::future::pending::<()>().await;
+            },
+        )
+        .await;
+        assert_eq!(run.sent, [0, 15].map(secs));
+        assert_eq!(run.ended, Some(secs(15)));
+    }
+
+    /// An ordinary reconnect: the rules go and are back before the first
+    /// re-check is due. Nothing goes out for it, and the rules' return ends
+    /// the pass, as their markers do in production.
+    ///
+    /// **Falsification:** re-check on the loss itself and a second
+    /// registration goes out at 5 s.
+    #[tokio::test(start_paused = true)]
+    async fn rules_back_before_the_first_recheck_send_nothing() {
+        let (rule_tx, rule_rx) = tokio::sync::watch::channel(true);
+        let gate = Gate::new(rule_rx);
+        let run = run_pump(
+            three(&gate),
+            true,
+            quiet_owner(),
+            vec![Ok(())],
+            secs(600),
+            async {
+                tokio::time::sleep(secs(5)).await;
+                rule_tx.send_replace(false);
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                rule_tx.send_replace(true);
+            },
+        )
+        .await;
+        assert_eq!(run.sent, [secs(0)]);
+        assert_eq!(run.ended, Some(Duration::from_millis(5300)));
+    }
+
+    /// **A healthy bus is unchanged.** With every rule in, the pump makes
+    /// the pass's one registration and nothing on a timer, for an hour, and
+    /// does not end.
+    ///
+    /// **Falsification:** arm the re-check with the rules in (`due` set at
+    /// the start, or the timer's filter dropped) and re-checks go out; end
+    /// the pass on the rules being in (drop `out` from the rules-back arm)
+    /// and it ends at once.
+    #[tokio::test(start_paused = true)]
+    async fn with_every_rule_in_nothing_is_rechecked() {
+        let (_rule_tx, rule_rx) = tokio::sync::watch::channel(true);
+        let gate = Gate::new(rule_rx);
+        let run = run_pump(
+            three(&gate),
+            true,
+            quiet_owner(),
+            vec![Ok(())],
+            Duration::from_hours(1),
+            std::future::pending::<()>(),
+        )
+        .await;
+        assert_eq!(run.sent, [secs(0)]);
+        assert_eq!(run.ended, None);
+    }
+
+    /// One rule out of three is enough: the bus refused `InterfacesAdded`'s
+    /// on the new connection and took the other two, which in production
+    /// end the pass with their markers; without them the re-check covers
+    /// it. Here only the one goes.
+    ///
+    /// **Falsification:** wait for all three to go (`join` instead of
+    /// `select`) and nothing is re-checked.
+    #[tokio::test(start_paused = true)]
+    async fn one_rule_out_of_three_is_rechecked() {
+        let (_in_tx, in_rx) = tokio::sync::watch::channel(true);
+        let (out_tx, out_rx) = tokio::sync::watch::channel(true);
+        let (owner_rule, removed_rule) = (Gate::new(in_rx.clone()), Gate::new(in_rx));
+        let added_rule = Gate::new(out_rx);
+        let run = run_pump(
+            [&owner_rule, &added_rule, &removed_rule],
+            true,
+            quiet_owner(),
+            vec![Ok(())],
+            secs(40),
+            async {
+                tokio::time::sleep(secs(5)).await;
+                out_tx.send_replace(false);
+                std::future::pending::<()>().await;
+            },
+        )
+        .await;
+        assert_eq!(run.sent, [0, 15, 25, 35].map(secs));
+    }
+
+    /// A pass with no station has no agent, so its re-check never goes out;
+    /// the rules' return still ends it.
+    ///
+    /// **Falsification:** drop the station from the timer's filter and
+    /// `RegisterAgent` goes out from a pass with no station.
+    #[tokio::test(start_paused = true)]
+    async fn a_pass_with_no_station_sends_no_recheck() {
+        let (rule_tx, rule_rx) = tokio::sync::watch::channel(true);
+        let gate = Gate::new(rule_rx);
+        let run = run_pump(
+            three(&gate),
+            false,
+            quiet_owner(),
+            Vec::new(),
+            secs(600),
+            async {
+                tokio::time::sleep(secs(5)).await;
+                rule_tx.send_replace(false);
+                tokio::time::sleep(secs(295)).await;
+                rule_tx.send_replace(true);
+            },
+        )
+        .await;
+        assert!(run.sent.is_empty(), "{:?}", run.sent);
+        assert_eq!(run.ended, Some(secs(300)));
+    }
+
+    /// A pass that starts with a rule out, past `open_discovery`'s deadline:
+    /// it re-checks from its start, and ends once the rule lands, since a
+    /// first landing comes with no marker and a change before it reached
+    /// nobody.
+    ///
+    /// **Falsification:** start the pump in its with-the-rules-in wait
+    /// whatever they read (drop `LongLived::new`'s check) and nothing is
+    /// re-checked; drop the rules-back arm and the pass never ends.
+    #[tokio::test(start_paused = true)]
+    async fn a_pass_started_without_a_rule_rechecks_and_ends_when_it_lands() {
+        let (rule_tx, rule_rx) = tokio::sync::watch::channel(false);
+        let gate = Gate::new(rule_rx);
+        let run = run_pump(
+            three(&gate),
+            true,
+            quiet_owner(),
+            vec![Ok(())],
+            secs(600),
+            async {
+                tokio::time::sleep(secs(45)).await;
+                rule_tx.send_replace(true);
+            },
+        )
+        .await;
+        assert_eq!(run.sent, [0, 10, 20, 30].map(secs));
+        assert_eq!(run.ended, Some(secs(45)));
+        assert_eq!(
+            gate.armed.get(),
+            0,
+            "the wait for a rule to go is never armed"
+        );
+    }
+
+    /// While the pass's own registration is still on its ramp (iwd refusing
+    /// it), a re-check sends nothing: that registration is the re-check. The
+    /// first re-check after it is done goes out on time. The ramp is the
+    /// shipped `REGISTER_RETRY`, which the pump does not take as an argument,
+    /// so its instants are read off the policy here, and its refusals are as
+    /// many as it takes to outlast the first re-check.
+    ///
+    /// **Falsification:** re-check whatever the registration is doing and a
+    /// `RegisterAgent` goes out at 10 s beside the ramp's.
+    #[tokio::test(start_paused = true)]
+    async fn a_recheck_while_the_passs_registration_retries_sends_nothing() {
+        let first_recheck = super::RULE_RECHECK.after(0);
+        let policy = super::super::nm_registrar::REGISTER_RETRY;
+        // The ramp's attempts, refused until one comes past the first
+        // re-check, which is taken.
+        let mut ramp = vec![Duration::ZERO];
+        let mut attempt = 1;
+        while *ramp.last().expect("an attempt") <= first_recheck {
+            let retry::Step::Retry { after } = policy.step(&Err::<(), ()>(()), attempt) else {
+                panic!("the shipped ramp gave up");
+            };
+            ramp.push(*ramp.last().expect("an attempt") + after);
+            attempt += 1;
+        }
+        let taken = *ramp.last().expect("an attempt");
+        let attempts = ramp.len();
+        let mut answers: Vec<_> = ramp[1..]
+            .iter()
+            .map(|_| Err(refused("net.connman.iwd.Failed")))
+            .collect();
+        answers.push(Ok(()));
+        let budget = taken + secs(21);
+
+        let (_rule_tx, rule_rx) = tokio::sync::watch::channel(false);
+        let gate = Gate::new(rule_rx);
+        let run = run_pump(
+            three(&gate),
+            true,
+            quiet_owner(),
+            answers,
+            budget,
+            std::future::pending::<()>(),
+        )
+        .await;
+        // The re-checks every 10 s from the pass's start, the ones before the
+        // registration was taken sending nothing.
+        let mut expected = ramp;
+        expected.extend(
+            (1..=3)
+                .map(|n| first_recheck * n)
+                .filter(|at| *at > taken && *at < budget),
+        );
+        assert!(
+            expected.len() > attempts,
+            "no re-check fell after the ramp, so this shows nothing: {expected:?}"
+        );
+        assert_eq!(run.sent, expected);
+    }
+
+    /// iwd's `Lost` read while a rule is out: the state is cleared, and the
+    /// pump leaves the waiting for the new owner to the next pass's wait for
+    /// iwd, which asks the bus on a timer, rather than wait here for an owner
+    /// change the bus may not deliver.
+    ///
+    /// **Falsification:** wait here as with the rules in and the pump does
+    /// not end.
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_iwd_with_a_rule_out_is_left_to_discovery() {
+        let (_rule_tx, rule_rx) = tokio::sync::watch::channel(false);
+        let gate = Gate::new(rule_rx);
+        let (owner_tx, owner_rx) = tokio::sync::mpsc::unbounded_channel();
+        let owner = futures_util::stream::unfold(owner_rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        })
+        .boxed_local();
+        let run = run_pump(three(&gate), true, owner, vec![Ok(())], secs(600), async {
+            tokio::time::sleep(secs(3)).await;
+            owner_tx.send(lost()).expect("the pump reads the owner");
+            std::future::pending::<()>().await;
+        })
+        .await;
+        assert_eq!(run.ended, Some(secs(3)));
+        assert!(run.station.is_none(), "iwd's exit clears the state");
+        assert_eq!(run.sent, [secs(0)]);
+    }
+
+    /// A rule lost while iwd is gone: the pump was waiting for iwd's new
+    /// owner on the owner stream, which the loss may have silenced, so it
+    /// leaves the waiting to the next pass's wait for iwd.
+    ///
+    /// **Falsification:** handle the loss as with iwd running and the pump
+    /// waits on.
+    #[tokio::test(start_paused = true)]
+    async fn a_rule_lost_while_iwd_is_gone_is_left_to_discovery() {
+        let (rule_tx, rule_rx) = tokio::sync::watch::channel(true);
+        let gate = Gate::new(rule_rx);
+        let owner = futures_util::stream::iter([lost()])
+            .chain(futures_util::stream::pending())
+            .boxed_local();
+        let run = run_pump(three(&gate), true, owner, Vec::new(), secs(600), async {
+            tokio::time::sleep(secs(5)).await;
+            rule_tx.send_replace(false);
+            std::future::pending::<()>().await;
+        })
+        .await;
+        assert_eq!(run.ended, Some(secs(5)));
+        assert!(run.sent.is_empty(), "iwd was called after it left");
+    }
+
+    /// A re-check that fails is said once at `warn!` and then quietly while
+    /// the failure repeats, and `AlreadyExists` after it retracts it at
+    /// `info!`.
+    ///
+    /// **Falsification:** warn on every failed re-check and the count is 3.
+    #[tokio::test(start_paused = true)]
+    async fn a_failing_recheck_warns_once() {
+        let (_rule_tx, rule_rx) = tokio::sync::watch::channel(false);
+        let gate = Gate::new(rule_rx);
+        let denied = || Err(refused("org.freedesktop.DBus.Error.AccessDenied"));
+        let (captured, guard) = hytte_config::test_support::capture();
+        let run = run_pump(
+            three(&gate),
+            true,
+            quiet_owner(),
+            vec![Ok(()), denied(), denied(), denied(), held()],
+            secs(100),
+            std::future::pending::<()>(),
+        )
+        .await;
+        drop(guard);
+        assert_eq!(run.sent, [0, 10, 20, 30, 90].map(secs));
+        let said = |level| {
+            captured
+                .messages_at(level)
+                .into_iter()
+                .filter(|m| m.contains("re-check"))
+                .count()
+        };
+        assert_eq!(said(tracing::Level::WARN), 1);
+        assert_eq!(said(tracing::Level::INFO), 1, "the retraction");
+    }
+
+    fn lost() -> SignalItem {
+        let body = zbus::Message::signal(
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "NameOwnerChanged",
+        )
+        .build(&("net.connman.iwd", ":1.7", ""))
+        .expect("build NameOwnerChanged");
+        SignalItem::Event(SignalEvent {
+            body,
+            sender: None,
+            timestamp: std::time::SystemTime::now(),
+        })
+    }
+
+    /// A discovery pass whose rules the bus will not all install waits for
+    /// them up to its deadline, then takes its snapshot without the missing
+    /// one (#1710). Until #1710 it waited for good, with no snapshot and no
+    /// agent registered. The first such pass says so at `warn!`, a second at
+    /// `debug!`, and a pass with every rule in time again at `info!`.
+    ///
+    /// **Falsification:** drop the deadline and the first pass never takes
+    /// its snapshot; warn on every overdue pass and the second one does too.
+    #[tokio::test(start_paused = true)]
+    async fn a_discovery_pass_goes_on_past_its_deadline_without_a_rule() {
+        let (_in_tx, in_rx) = tokio::sync::watch::channel(true);
+        let (out_tx, out_rx) = tokio::sync::watch::channel(false);
+        let (owner_rule, removed_rule) = (Gate::new(in_rx.clone()), Gate::new(in_rx));
+        let added_rule = Gate::new(out_rx);
+        let mut overdue = retry::FailureLatch::new();
+        let mut first = true;
+        let (captured, guard) = hytte_config::test_support::capture();
+        let mut snapshots = Vec::new();
+        for pass in 0..3 {
+            if pass == 2 {
+                out_tx.send_replace(true);
+            }
+            let started = tokio::time::Instant::now();
+            tokio::time::timeout(
+                secs(60),
+                open_discovery(
+                    &mut first,
+                    || (),
+                    |owner| async move { owner },
+                    || ((), ()),
+                    [&owner_rule, &added_rule, &removed_rule],
+                    &mut overdue,
+                    || async { started.elapsed() },
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("pass {pass} never took its snapshot"));
+            snapshots.push(started.elapsed());
+        }
+        drop(guard);
+        assert_eq!(
+            snapshots,
+            [
+                DISCOVERY_RULES_DEADLINE,
+                DISCOVERY_RULES_DEADLINE,
+                Duration::ZERO
+            ],
+            "the snapshot past the deadline while a rule is out, and at once once it is in"
+        );
+        let said = |level| {
+            captured
+                .messages_at(level)
+                .into_iter()
+                .filter(|m| m.contains("match rule") || m.contains("watcher's rules"))
+                .count()
+        };
+        assert_eq!(said(tracing::Level::WARN), 1);
+        assert_eq!(said(tracing::Level::DEBUG), 1);
+        assert_eq!(said(tracing::Level::INFO), 1);
     }
 }
 

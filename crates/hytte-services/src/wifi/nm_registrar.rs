@@ -61,8 +61,8 @@
 //! registration. An attempt NM registers sets it. The `wifi` watch clears it
 //! when it sees its match rule go ([`Wake::lost`]), since that is how a
 //! reconnect of the system connection reaches it, and a reconnect brings a
-//! unique name NM holds nothing for. An attempt that finds NM gone, or that
-//! NM refuses, clears it too.
+//! unique name NM holds nothing for. An attempt bound for the ramp clears it
+//! too: a check that finds NM gone, or a renewal that fails.
 //!
 //! A check parks only while that fact holds: NM registered it fresh, or
 //! refused it as already registered after this connection had registered.
@@ -194,7 +194,7 @@ pub(super) struct Wake {
     notify: Notify,
     renew: AtomicBool,
     /// Set by an attempt NM registered; cleared by [`Self::lost`] and by an
-    /// attempt that found NM gone or that NM refused ([`Self::note`]).
+    /// attempt bound for the ramp ([`Self::note`]).
     registered: AtomicBool,
 }
 

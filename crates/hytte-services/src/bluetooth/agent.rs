@@ -3425,10 +3425,11 @@ mod registration_tests {
     /// the marker's registration and nothing from the timer; a second loss
     /// after it is re-checked as the first would have been.
     ///
-    /// **Falsification:** leave the loop in the wait for the rule once it is
-    /// back after a loss (the return arm leaving `before_rule` set), and the
-    /// first loss's re-check still goes out; stop waiting for the rule to go
-    /// after a first loss, and the second is never re-checked.
+    /// **Falsification:** let the rule's return repeat the registration
+    /// after a loss (ignore `rule_lost`), and the ordinary reconnect costs
+    /// two registrations; stop waiting for the rule to go after a first loss
+    /// (arm the loss arm only while `!rule_lost`), and the second loss is
+    /// never re-checked.
     #[tokio::test(start_paused = true)]
     async fn a_rule_that_comes_back_is_watched_for_going_again() {
         let start = tokio::time::Instant::now();

@@ -2523,6 +2523,41 @@ mod tests {
         assert_eq!(seen.handled, [(20, NM_OWNED), (25, NM_OWNED)]);
     }
 
+    /// **#1742 review, NIT-2.** A second outage in one session starts the
+    /// ladder and the hole afresh: its first re-check is 10 s after its own
+    /// loss, as the first outage's was, and it owes its own hole. Kept from
+    /// the first outage, the out-state's stale due time would fire that
+    /// re-check at the loss itself, so even an ordinary reconnect after an
+    /// earlier long outage would renew at once as well as at its marker.
+    ///
+    /// **Falsification:** keep the out-state across the rule's return (drop
+    /// `out = RuleOut::default()`, the review's Y5) and the second outage's
+    /// first re-check comes at 100 s, at the loss.
+    #[tokio::test(start_paused = true)]
+    async fn a_second_outage_starts_afresh() {
+        let (seen, _) = follow(
+            true,
+            vec![
+                Step::Rule(5, false),
+                Step::Item(30, SignalItem::Resubscribed),
+                Step::Rule(30, true),
+                Step::Rule(100, false),
+            ],
+            vec![Reply::Owner(":1.5")],
+            115,
+        )
+        .await;
+        assert_eq!(
+            seen.handled,
+            [
+                (15, DaemonChange::Hole),
+                (30, DaemonChange::Hole),
+                (110, DaemonChange::Hole)
+            ]
+        );
+        assert_eq!(seen.asked, [15, 25, 110]);
+    }
+
     /// **#1742 review, LOW-3, through the loop.** The review's scenario: a
     /// reconnect slower than the first re-check makes that re-check's
     /// question fail (`hytte-bus`'s deadline), and a later one fails

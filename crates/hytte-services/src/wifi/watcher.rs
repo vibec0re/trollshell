@@ -89,11 +89,37 @@ struct IwdStreams<'a, O, E, H, W> {
     /// iwd emits the adapter's changes at the adapter's path
     /// ([`properties_signal`]): the station's never carried `Powered`.
     adapter: Option<PropsWatch<'a, E, H>>,
-    /// The subscriptions behind `owner`, `added` and `removed`, in that
-    /// order, for whether their match rules are in (#1710): the pump
-    /// re-checks iwd's agent on a timer while one is out ([`LongLived`]).
-    rules: [&'a W; 3],
+    /// The subscriptions behind `owner`, `added` and `removed`, for whether
+    /// their match rules are in (#1710): the pump re-checks iwd's agent on a
+    /// timer while one is out ([`LongLived`]).
+    rules: Rules<'a, W>,
 }
+
+/// The watcher's three long-lived subscriptions as one pass's pump reads
+/// them (#1710; [`pump_iwd_events`]' "A rule that goes").
+struct Rules<'a, W> {
+    /// iwd's owner, `InterfacesAdded` and `InterfacesRemoved`, in that
+    /// order.
+    watches: [&'a W; 3],
+    /// The pass's discovery went on without one of them, past
+    /// [`DISCOVERY_RULES_DEADLINE`] ([`open_discovery`]). The pump then
+    /// starts as with a rule out, whatever the rules read by then: one
+    /// that landed while the snapshot was taken may have landed after iwd
+    /// answered it, and a change iwd made between the two reached nobody
+    /// (#1742 review). Its landing is what has to end the pass, and with no
+    /// marker behind a first landing nothing else would.
+    overdue: bool,
+}
+
+// By hand rather than derived: a derive would ask `W: Copy` of the
+// subscription, and only references to it are held.
+impl<W> Clone for Rules<'_, W> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<W> Copy for Rules<'_, W> {}
 
 /// `Some` when all three parts are.
 fn props_watch<'a, E, H>(
@@ -529,7 +555,7 @@ async fn clear_station_side(
 }
 
 /// What [`open_discovery`] hands the rest of a discovery pass.
-struct Opened<O, E, T> {
+struct Opened<'r, O, E, T, H> {
     /// The pass's owner receiver, after the wait (if any) read it.
     owner: O,
     /// The pass's `InterfacesAdded` receiver.
@@ -538,6 +564,12 @@ struct Opened<O, E, T> {
     removed: E,
     /// The snapshot: [`discover_station`]'s answer in production.
     snapshot: T,
+    /// The three long-lived subscriptions the pass waited for, for its pump,
+    /// with whether the wait went past [`DISCOVERY_RULES_DEADLINE`]
+    /// ([`Rules::overdue`], #1710). Handed over from here rather than built
+    /// again by the caller, so the pump starts from what this pass's wait
+    /// found.
+    rules: Rules<'r, H>,
 }
 
 /// Open one discovery pass, in the order #1551 needs, with every step
@@ -578,23 +610,30 @@ struct Opened<O, E, T> {
 /// no deadline, so a pass stalled here with no snapshot and no agent
 /// registered: iwd answered `NoAgent` for every network that needs a
 /// passphrase, for as long as the bus refused the rule. Past the deadline the
-/// pass takes its snapshot without the rule, and its pump, which finds the
-/// rule out, re-checks iwd's agent on a timer and rediscovers once the rule
-/// lands ([`LongLived`]), since an iwd change made before it reached nobody.
-/// `overdue` is the deadline's log line: one `warn!` when a pass first goes
-/// on without a rule, `debug!` while later ones do, and an `info!` once a
-/// pass has every rule in time again.
-async fn open_discovery<O, E, T, H, W, WF, D, DF>(
+/// pass takes its snapshot without the rule, and says so in the rules it
+/// hands its pump ([`Opened::rules`]). The pump then starts as with the rule
+/// out ([`Rules::overdue`]): it re-checks iwd's agent on a timer and
+/// rediscovers once all three rules are in ([`LongLived`]), since an iwd
+/// change made before the landing reached nobody. That holds when the rule
+/// lands before the pump starts, too, while the snapshot or the network read
+/// is in flight (#1742 review): iwd may have answered the snapshot before the
+/// landing, and the pump then rediscovers at once. A connection that takes
+/// longer than the deadline to come up gets there with no rule refused at
+/// all, the rules and the snapshot racing on it, and that pass costs one
+/// snapshot more. `overdue` is the deadline's log line: one `warn!` when a
+/// pass first goes on without a rule, `debug!` while later ones do, and an
+/// `info!` once a pass has every rule in time again.
+async fn open_discovery<'r, O, E, T, H, W, WF, D, DF>(
     first: &mut bool,
     take_owner: impl FnOnce() -> O,
     wait: W,
     take_iwd: impl FnOnce() -> (E, E),
-    subscriptions: [&H; 3],
+    subscriptions: [&'r H; 3],
     overdue: &mut retry::FailureLatch,
     discover: D,
-) -> Opened<O, E, T>
+) -> Opened<'r, O, E, T, H>
 where
-    H: Handshake,
+    H: RuleWatch,
     W: FnOnce(O) -> WF,
     WF: Future<Output = O>,
     D: FnOnce() -> DF,
@@ -616,10 +655,10 @@ where
         retry::Report::Quiet => {}
         retry::Report::Opened => tracing::warn!(
             deadline = ?DISCOVERY_RULES_DEADLINE,
-            "wifi: the bus has not installed every one of the iwd watcher's match rules; \
-             discovering without the missing one. iwd's agent is re-checked on a timer until \
-             it is in, and discovery runs again once it is; this line does not repeat while \
-             the bus keeps refusing it"
+            "wifi: the bus has not installed every one of the iwd watcher's match rules in \
+             time; discovering without the missing one. Discovery runs again once the bus has \
+             them all, and until then a pass with a station re-checks iwd's agent on a timer; \
+             this line does not repeat while the bus keeps refusing it"
         ),
         retry::Report::Repeating => tracing::debug!(
             deadline = ?DISCOVERY_RULES_DEADLINE,
@@ -637,6 +676,10 @@ where
         added,
         removed,
         snapshot,
+        rules: Rules {
+            watches: subscriptions,
+            overdue: !in_time,
+        },
     }
 }
 
@@ -828,6 +871,7 @@ pub(super) async fn run_wifi_watcher(
             added: mut added_items,
             removed: mut removed_items,
             snapshot,
+            rules,
         } = open_discovery(
             &mut first_discovery,
             || owner_sub.items(),
@@ -896,7 +940,9 @@ pub(super) async fn run_wifi_watcher(
                     adapter_items.as_mut(),
                     adapter_sub.as_ref(),
                 ),
-                rules: [&owner_sub, &added_sub, &removed_sub],
+                // The subscriptions the pass's discovery waited for, and
+                // whether that wait was overdue.
+                rules,
             },
             IwdCalls {
                 register: || register_iwd_agent(AGENT_PATH),
@@ -1150,8 +1196,12 @@ where
 ///
 /// The rules landing, all of them, ends the pass ([`LongLived::back`]): a
 /// first landing comes with no marker, and an iwd change made before it
-/// reached nobody. A return after a loss comes behind its markers, which end
-/// the pass the same way, once. An iwd that leaves while a rule is out is
+/// reached nobody. A pass whose discovery went on past the deadline starts
+/// out even when the rule landed before the pump started
+/// ([`Rules::overdue`], #1742 review), since that landing may have come after
+/// iwd answered the snapshot, so it ends at once. A return after a loss
+/// comes behind its markers, which end the pass the same way, once. An iwd
+/// that leaves while a rule is out is
 /// waited for by the next pass's wait for iwd, not here: the owner change the
 /// pump would wait for may never be delivered.
 ///
@@ -1253,16 +1303,21 @@ struct LongLived<'a, W> {
 }
 
 impl<'a, W: RuleWatch> LongLived<'a, W> {
-    /// The pump's start: out when a rule is already, a pass that went on past
-    /// [`open_discovery`]'s deadline.
-    fn new(rules: [&'a W; 3]) -> Self {
+    /// The pump's start: out when a rule is out now, and out when the pass's
+    /// discovery went on past [`open_discovery`]'s deadline whatever the
+    /// rules read now ([`Rules::overdue`]). A rule that landed since then is
+    /// one whose landing has to end the pass, and [`Self::back`] then
+    /// resolves at once (#1742 review). On time with every rule in, as on a
+    /// healthy bus, it starts in, with no re-check timed.
+    fn new(rules: Rules<'a, W>) -> Self {
+        let Rules { watches, overdue } = rules;
         let mut long_lived = Self {
-            rules,
+            rules: watches,
             due: None,
             rechecks: 0,
             failures: retry::FailureLatch::new(),
         };
-        if !long_lived.all_in() {
+        if overdue || !long_lived.all_in() {
             long_lived.went();
         }
         long_lived
@@ -1742,10 +1797,10 @@ fn apply_adapter_event(
 mod tests {
     use super::{
         Adapter, DISCOVERY_RETRY, IWD_RECHECK, IwdCalls, IwdOwner, IwdPaths, IwdStreams, Mutable,
-        OwnerReaction, PropsWatch, REMOVAL_PAUSE, Seen, Station, StationState, apply_adapter_event,
-        decode_properties_changed, discovery_retry, handle_station_props_event, iwd_owner_change,
-        next_iwd_owner, open_discovery, owner_reaction, pump_iwd_events,
-        register_agent_until_accepted, wait_for_owner,
+        OwnerReaction, PropsWatch, REMOVAL_PAUSE, Rules, Seen, Station, StationState,
+        apply_adapter_event, decode_properties_changed, discovery_retry,
+        handle_station_props_event, iwd_owner_change, next_iwd_owner, open_discovery,
+        owner_reaction, pump_iwd_events, register_agent_until_accepted, wait_for_owner,
     };
     use crate::handshake::{Handshake, RuleWatch};
     use crate::retry;
@@ -1782,9 +1837,12 @@ mod tests {
         }
     }
 
-    /// The pump's three long-lived rules, all in for good: the healthy bus
-    /// every test before #1710 ran on.
-    const IN: [&Installed; 3] = [&Installed, &Installed, &Installed];
+    /// The pump's three long-lived rules, all in for good and in time: the
+    /// healthy bus every test before #1710 ran on.
+    const IN: Rules<'static, Installed> = Rules {
+        watches: [&Installed, &Installed, &Installed],
+        overdue: false,
+    };
 
     fn refused(name: &str) -> BusError {
         BusError::Permanent {
@@ -2153,6 +2211,17 @@ mod tests {
                     tokio::task::yield_now().await;
                     log.borrow_mut().push(name);
                 }
+            }
+        }
+        // `open_discovery` hands its pump the subscriptions, which the pump
+        // reads as `RuleWatch`es; nothing here reads them that way.
+        impl RuleWatch for Recording<'_> {
+            fn unsubscribed(&self) -> impl Future<Output = ()> {
+                std::future::pending()
+            }
+
+            fn is_subscribed(&self) -> bool {
+                true
             }
         }
 
@@ -3709,7 +3778,7 @@ mod tests {
 mod rule_lost_tests {
     use super::{
         Adapter, DISCOVERY_RULES_DEADLINE, IwdCalls, IwdPaths, IwdStreams, Mutable, PropsWatch,
-        Station, open_discovery, pump_iwd_events,
+        Rules, Station, open_discovery, pump_iwd_events,
     };
     use crate::handshake::{Handshake, RuleWatch};
     use crate::retry;
@@ -3846,7 +3915,7 @@ mod rule_lost_tests {
     /// time while `drive` runs beside it. `RegisterAgent` is answered from
     /// `answers` in order, then `AlreadyExists`.
     async fn run_pump(
-        rules: [&Gate; 3],
+        rules: Rules<'_, Gate>,
         station: bool,
         owner: futures_util::stream::LocalBoxStream<'static, SignalItem>,
         answers: Vec<Result<(), BusError>>,
@@ -3913,10 +3982,18 @@ mod rule_lost_tests {
     /// paused time move. Ten minutes with a rule out is 13.
     const REGISTER_LIMIT: usize = 100;
 
-    /// `rules` all over one gate, so they go and come back together, the
+    /// `watches` as a pass whose discovery had them all in time sees them.
+    fn on_time(watches: [&Gate; 3]) -> Rules<'_, Gate> {
+        Rules {
+            watches,
+            overdue: false,
+        }
+    }
+
+    /// The rules all over one gate, so they go and come back together, the
     /// way a reconnect takes them.
-    fn three(gate: &Gate) -> [&Gate; 3] {
-        [gate, gate, gate]
+    fn three(gate: &Gate) -> Rules<'_, Gate> {
+        on_time([gate; 3])
     }
 
     fn quiet_owner() -> futures_util::stream::LocalBoxStream<'static, SignalItem> {
@@ -4130,7 +4207,7 @@ mod rule_lost_tests {
         let (owner_rule, removed_rule) = (Gate::new(in_rx.clone()), Gate::new(in_rx));
         let added_rule = Gate::new(out_rx);
         let run = run_pump(
-            [&owner_rule, &added_rule, &removed_rule],
+            on_time([&owner_rule, &added_rule, &removed_rule]),
             true,
             quiet_owner(),
             vec![Ok(())],
@@ -4380,12 +4457,13 @@ mod rule_lost_tests {
         let mut first = true;
         let (captured, guard) = hytte_config::test_support::capture();
         let mut snapshots = Vec::new();
+        let mut in_time = Vec::new();
         for pass in 0..3 {
             if pass == 2 {
                 out_tx.send_replace(true);
             }
             let started = tokio::time::Instant::now();
-            tokio::time::timeout(
+            let opened = tokio::time::timeout(
                 secs(60),
                 open_discovery(
                     &mut first,
@@ -4400,8 +4478,14 @@ mod rule_lost_tests {
             .await
             .unwrap_or_else(|_| panic!("pass {pass} never took its snapshot"));
             snapshots.push(started.elapsed());
+            in_time.push(!opened.rules.overdue);
         }
         drop(guard);
+        assert_eq!(
+            in_time,
+            [false, false, true],
+            "the pass says whether it had every rule in time, for its pump"
+        );
         assert_eq!(
             snapshots,
             [
@@ -4421,6 +4505,100 @@ mod rule_lost_tests {
         assert_eq!(said(tracing::Level::WARN), 1);
         assert_eq!(said(tracing::Level::DEBUG), 1);
         assert_eq!(said(tracing::Level::INFO), 1);
+    }
+
+    /// Open one discovery pass over `watches`, its snapshot `discover`, and
+    /// hand its pump the rules the pass hands over, as `run_wifi_watcher`
+    /// does. Returns how long the pass took to open and what the pump did,
+    /// the pump driven as [`run_pump`] drives it, with a station, iwd
+    /// answering its registration, for an hour.
+    async fn open_then_pump<DF: Future<Output = ()>>(
+        watches: [&Gate; 3],
+        discover: impl FnOnce() -> DF,
+    ) -> (Duration, Run) {
+        let mut overdue = retry::FailureLatch::new();
+        let mut first = true;
+        let started = tokio::time::Instant::now();
+        let opened = open_discovery(
+            &mut first,
+            || (),
+            |owner| async move { owner },
+            || ((), ()),
+            watches,
+            &mut overdue,
+            discover,
+        )
+        .await;
+        let opening = started.elapsed();
+        let run = run_pump(
+            opened.rules,
+            true,
+            quiet_owner(),
+            vec![Ok(())],
+            Duration::from_hours(1),
+            std::future::pending::<()>(),
+        )
+        .await;
+        (opening, run)
+    }
+
+    /// **#1742 review, LOW-1.** A pass goes on past its deadline without
+    /// `InterfacesAdded`, and the rule lands while the snapshot is in flight,
+    /// before the pump starts: what a refused rule `hytte-bus` retries can
+    /// do, and what a healthy bus whose connection takes longer than the
+    /// deadline to come up does, the rules and the snapshot racing on it.
+    /// iwd may have answered the snapshot before the landing, so a change it
+    /// made between the two reached nobody, and no marker follows a first
+    /// landing. The pump starts as with the rule out and ends at once, to
+    /// rediscover, sending nothing first.
+    ///
+    /// **Falsification:** start the pump from what the rules read alone
+    /// (drop `Rules::overdue` from `LongLived::new`), or have `open_discovery`
+    /// hand over its rules as on time, and the pump runs on as on a healthy
+    /// bus, the change unseen.
+    #[tokio::test(start_paused = true)]
+    async fn a_rule_landing_during_an_overdue_snapshot_rediscovers() {
+        let (_in_tx, in_rx) = tokio::sync::watch::channel(true);
+        let (out_tx, out_rx) = tokio::sync::watch::channel(false);
+        let (owner_rule, removed_rule) = (Gate::new(in_rx.clone()), Gate::new(in_rx));
+        let added_rule = Gate::new(out_rx);
+        let (opening, run) = open_then_pump([&owner_rule, &added_rule, &removed_rule], || async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            out_tx.send_replace(true);
+        })
+        .await;
+        assert!(
+            opening >= DISCOVERY_RULES_DEADLINE,
+            "the pass did not go past its deadline ({opening:?}), so this shows nothing"
+        );
+        assert!(
+            added_rule.is_subscribed(),
+            "the rule did not land before the pump started, so this shows nothing"
+        );
+        assert_eq!(
+            run.ended,
+            Some(Duration::ZERO),
+            "the overdue pass whose rule landed before its pump started did not rediscover"
+        );
+        assert!(run.sent.is_empty(), "{:?}", run.sent);
+        assert!(run.station.is_some(), "rediscovering keeps the state");
+    }
+
+    /// The counterpart on a healthy bus: a pass with every rule in time
+    /// starts its pump in, so it makes the pass's one registration, times no
+    /// re-check and does not end. Nothing the deadline's flag added reaches
+    /// it.
+    ///
+    /// **Falsification:** start every pump out (`overdue: true`) and it ends
+    /// at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_pass_with_every_rule_in_time_starts_its_pump_in() {
+        let (_rule_tx, rule_rx) = tokio::sync::watch::channel(true);
+        let gate = Gate::new(rule_rx);
+        let (opening, run) = open_then_pump([&gate; 3], || std::future::ready(())).await;
+        assert_eq!(opening, Duration::ZERO);
+        assert_eq!(run.sent, [secs(0)]);
+        assert_eq!(run.ended, None);
     }
 }
 

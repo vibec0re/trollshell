@@ -4200,4 +4200,89 @@ mod rule_lost_real_bus {
         assert_eq!(nm.holder().as_deref(), Some(new_name.as_str()));
         following.abort();
     }
+
+    /// **#1746 review, LOW-2 (N2 to N4): the production wake still renews.**
+    /// With the rule in, NM's name gaining an owner is read off the stream
+    /// and asks for a renewal, through every production hop:
+    /// `follow_committed`, `renew_nm_registration`, `NmAgentLive::ask` and
+    /// the registrar. The scripted NM takes its name again while keeping its
+    /// registry, which a restarted NM would not, so that the two kinds differ
+    /// on the wire: the renewal's escalation of NM's "already registered" is
+    /// `Unregister` and a second registration, and a check would send
+    /// neither.
+    ///
+    /// **Falsification:** turn every wake into a check at any of those hops
+    /// and no `Unregister` comes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_nm_owner_change_with_the_rule_in_renews() {
+        let bus = broker(1).await;
+        let (nm_conn, nm) = fake_nm(&bus.address).await;
+        let conn = hytte_bus::test_support::connect(&bus.address)
+            .await
+            .expect("connect the shell");
+        let name = conn.unique_name().expect("a unique name").to_string();
+        let shared = SharedConnection::for_test_system(conn);
+        let sub = hytte_bus::signals_with(&shared, "org.freedesktop.DBus")
+            .at_path("/org/freedesktop/DBus")
+            .iface("org.freedesktop.DBus")
+            .signal("NameOwnerChanged")
+            .start();
+        tokio::time::timeout(BUDGET, sub.subscribed())
+            .await
+            .expect("the broker installs the rule");
+
+        let started = Instant::now();
+        let ctx = nm_committed(&shared);
+        let (following, reprobed) = spawn_following(&sub, &shared, &ctx);
+        let took = NmCall::Took(name.clone());
+        until("the start-up registration", BUDGET, || {
+            nm.count_since(&took, started) == 1
+        })
+        .await;
+
+        let retaken = Instant::now();
+        nm_conn
+            .call_method(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                Some("org.freedesktop.DBus"),
+                "ReleaseName",
+                &(NM_BUS_NAME,),
+            )
+            .await
+            .expect("the scripted NM releases its name");
+        nm_conn
+            .call_method(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                Some("org.freedesktop.DBus"),
+                "RequestName",
+                &(NM_BUS_NAME, 0_u32),
+            )
+            .await
+            .expect("the scripted NM takes its name again");
+
+        until("the renewal's Unregister", BUDGET, || {
+            nm.count_since(&NmCall::Unregister(name.clone()), retaken) == 1
+        })
+        .await;
+        until("the renewal's second registration", BUDGET, || {
+            nm.count_since(&took, retaken) == 1
+        })
+        .await;
+        assert!(
+            reprobed
+                .lock()
+                .expect("reprobed")
+                .iter()
+                .any(|(_, change)| *change == DaemonChange::Owner { nm_appeared: true }),
+            "the owner change was not read off the stream"
+        );
+        assert!(
+            sub.is_subscribed(),
+            "the rule went, so this test shows nothing"
+        );
+        assert_eq!(nm.holder().as_deref(), Some(name.as_str()));
+        following.abort();
+    }
 }

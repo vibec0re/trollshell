@@ -1248,6 +1248,30 @@ mod tests {
         assert_eq!(captured.warnings().len(), 1, "{:?}", captured.warnings());
     }
 
+    /// **#1746 review, LOW-2 (N1).** A renewal wake is spent by the one
+    /// attempt it asked for: a check asked for after it is a check. If the
+    /// renewal flag were never cleared, the first renewal wake of a session
+    /// (any NM restart, any ordinary reconnect's marker) would make every
+    /// later check a renewal, and every re-check of every later outage would
+    /// send `Unregister`, the bug #1743 closes.
+    ///
+    /// **Falsification:** read the flag without clearing it in `Wake::take`
+    /// and the 20 s attempt is a renewal.
+    #[tokio::test(start_paused = true)]
+    async fn a_renewal_is_spent_by_the_one_attempt_it_asked_for() {
+        let attempts = scripted(
+            vec![],
+            vec![(10_000, Ask::Renew), (20_000, Ask::Check)],
+            FAST_RETRY,
+            Duration::from_mins(1),
+        )
+        .await;
+        assert_eq!(
+            attempts,
+            [(10, Ask::Renew), (10_010, Ask::Renew), (20_010, Ask::Check)]
+        );
+    }
+
     /// A renewal asked for while a check is on the ramp wins: an NM that
     /// restarts while a check is waiting out its backoff gets the renewal it
     /// asked for. The check's own retry stays a check.

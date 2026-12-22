@@ -4114,8 +4114,7 @@ mod tests {
         bus.owner.set(Some(":1.4"));
         let state = state();
         let (_owner_tx, owner) = owner_stream();
-        let ended = fold_beside(Duration::from_mins(1), &state, &bus, &rule, owner, async {})
-            .await;
+        let ended = fold_beside(Duration::from_mins(1), &state, &bus, &rule, owner, async {}).await;
         assert_eq!(ended, None);
         assert_eq!(
             bus.managed_reads.get(),

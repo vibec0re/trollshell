@@ -291,7 +291,7 @@ async fn after_the_bus_dies_subscribed_waits_for_the_replacement_rule() {
     let (conn_b, guard_b) = restart_on_same_address(guard_a).await;
     within(
         "the subscription task to notice its bus died",
-        sub.unsubscribed_for_test(),
+        sub.unsubscribed(),
     )
     .await;
     // Pending, and staying pending through the task's failed attempts:

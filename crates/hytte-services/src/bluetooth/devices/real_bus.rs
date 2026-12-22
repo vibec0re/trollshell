@@ -1881,7 +1881,8 @@ fn exits(captured: &hytte_config::test_support::Captured) -> Vec<Option<String>>
         .into_iter()
         .filter(|e| {
             e.level == tracing::Level::INFO
-                && e.message.contains("bluetoothd exited (org.bluez has no owner)")
+                && e.message
+                    .contains("bluetoothd exited (org.bluez has no owner)")
         })
         .map(|e| e.fields.get("via").cloned())
         .collect()
@@ -1920,7 +1921,8 @@ async fn r9_an_owner_rule_lost_on_a_reconnect_still_sees_bluetoothd_exit() {
     let adapter_m = Mutable::new(None);
     let devices_m = Mutable::new(Vec::new());
     let watch = spawn_listen_logged(&adapter_m, &devices_m, &captured);
-    let no_room = reconnect_without_room_for_the_owner_rule(&address, &fake, &probe, &adapter_m).await;
+    let no_room =
+        reconnect_without_room_for_the_owner_rule(&address, &fake, &probe, &adapter_m).await;
 
     // bluetoothd exits.
     let released = std::time::Instant::now();
@@ -1986,7 +1988,8 @@ async fn r10_an_owner_rule_lost_on_a_reconnect_still_sees_bluetoothd_change_hand
     let adapter_m = Mutable::new(None);
     let devices_m = Mutable::new(Vec::new());
     let watch = spawn_listen_logged(&adapter_m, &devices_m, &captured);
-    let no_room = reconnect_without_room_for_the_owner_rule(&address, &fake, &probe, &adapter_m).await;
+    let no_room =
+        reconnect_without_room_for_the_owner_rule(&address, &fake, &probe, &adapter_m).await;
 
     // bluetoothd changes hands.
     let next = serve_bluez(&address, adapter_with_named_devices(2, "Renamed")).await;
@@ -2026,11 +2029,10 @@ async fn r10_an_owner_rule_lost_on_a_reconnect_still_sees_bluetoothd_change_hand
         .await
         .expect("the filler's RemoveMatch");
     let back = tokio::time::timeout(LANDING, async {
-        while !captured
-            .events()
-            .iter()
-            .any(|e| e.message.contains("installed the NameOwnerChanged rule again"))
-        {
+        while !captured.events().iter().any(|e| {
+            e.message
+                .contains("installed the NameOwnerChanged rule again")
+        }) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
@@ -2074,7 +2076,8 @@ async fn r10_an_owner_rule_lost_on_a_reconnect_still_sees_bluetoothd_change_hand
 /// re-check and the watch never ends.
 #[tokio::test(flavor = "multi_thread")]
 async fn r11_a_bus_that_refuses_the_owner_rule_from_the_start_is_watched_on_the_timer() {
-    const TEST: &str = "r11_a_bus_that_refuses_the_owner_rule_from_the_start_is_watched_on_the_timer";
+    const TEST: &str =
+        "r11_a_bus_that_refuses_the_owner_rule_from_the_start_is_watched_on_the_timer";
     let Some(address) = in_child(TEST) else {
         return run_in_child(
             TEST,

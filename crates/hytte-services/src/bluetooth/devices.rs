@@ -229,7 +229,9 @@ pub(super) async fn listen(
     // #1736): until then it had no deadline, so a bus that refused this one
     // rule kept the panel empty for good with bluetoothd running. Past the
     // deadline the snapshot goes out without the rule, and the fold asks
-    // the bus for bluetoothd's owner on a timer until the rule lands.
+    // the bus for bluetoothd's owner on a timer until the rule lands. With
+    // the system bus down, the snapshot then fails into the supervised
+    // loop's backoff, where it used to wait here for the bus.
     let ((owner_rule, owner_items), managed) = subscribe_then_snapshot(
         || {
             let sub = name_owner_changed();
@@ -729,7 +731,10 @@ async fn recheck_owner<B: FoldBus>(
     match fallback.answered(answer) {
         Rechecked::Exited => {
             // The same line as the owner stream's `Lost`, said once.
-            tracing::info!(via = "re-check", "bluetoothd exited (org.bluez has no owner)");
+            tracing::info!(
+                via = "re-check",
+                "bluetoothd exited (org.bluez has no owner)"
+            );
             return Some(ListenEnd::DaemonExited);
         }
         Rechecked::First => {
@@ -3648,21 +3653,14 @@ mod tests {
         let state = state();
         let (_owner_tx, owner) = owner_stream();
 
-        let ended = fold_beside(
-            Duration::from_mins(10),
-            &state,
-            &bus,
-            &rule,
-            owner,
-            async {
-                tokio::time::sleep(LOST_AT).await;
-                // The reconnect costs the rule, and the bus refuses it.
-                installed.send_replace(false);
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                // bluetoothd exits, and nothing says so.
-                bus.owner.set(None);
-            },
-        )
+        let ended = fold_beside(Duration::from_mins(10), &state, &bus, &rule, owner, async {
+            tokio::time::sleep(LOST_AT).await;
+            // The reconnect costs the rule, and the bus refuses it.
+            installed.send_replace(false);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            // bluetoothd exits, and nothing says so.
+            bus.owner.set(None);
+        })
         .await;
 
         assert_eq!(ended, Some(ListenEnd::DaemonExited));
@@ -3713,22 +3711,15 @@ mod tests {
         let state = state();
         let (_owner_tx, owner) = owner_stream();
 
-        let ended = fold_beside(
-            Duration::from_secs(65),
-            &state,
-            &bus,
-            &rule,
-            owner,
-            async {
-                tokio::time::sleep(LOST_AT).await;
-                installed.send_replace(false);
-                tokio::time::sleep_until(start + CHANGED_AT).await;
-                // bluetoothd restarts: a new owner, whose device reads
-                // differently.
-                bus.owner.set(Some(":1.9"));
-                bus.held.borrow_mut().get_mut(PHONE).expect("held").alias = "Phone (new)";
-            },
-        )
+        let ended = fold_beside(Duration::from_secs(65), &state, &bus, &rule, owner, async {
+            tokio::time::sleep(LOST_AT).await;
+            installed.send_replace(false);
+            tokio::time::sleep_until(start + CHANGED_AT).await;
+            // bluetoothd restarts: a new owner, whose device reads
+            // differently.
+            bus.owner.set(Some(":1.9"));
+            bus.held.borrow_mut().get_mut(PHONE).expect("held").alias = "Phone (new)";
+        })
         .await;
 
         assert_eq!(ended, None, "the watch goes on with the new bluetoothd");
@@ -3770,17 +3761,10 @@ mod tests {
         let state = state();
         let (_owner_tx, owner) = owner_stream();
 
-        let ended = fold_beside(
-            Duration::from_mins(10),
-            &state,
-            &bus,
-            &rule,
-            owner,
-            async {
-                tokio::time::sleep(LOST_AT).await;
-                installed.send_replace(false);
-            },
-        )
+        let ended = fold_beside(Duration::from_mins(10), &state, &bus, &rule, owner, async {
+            tokio::time::sleep(LOST_AT).await;
+            installed.send_replace(false);
+        })
         .await;
 
         assert_eq!(ended, None);
@@ -3822,34 +3806,27 @@ mod tests {
         let state = state();
         let (owner_tx, owner) = owner_stream();
 
-        let ended = fold_beside(
-            Duration::from_mins(10),
-            &state,
-            &bus,
-            &rule,
-            owner,
-            async {
-                tokio::time::sleep_until(start + LOST_AT).await;
-                installed.send_replace(false);
-                tokio::time::sleep_until(start + BACK_AT).await;
-                installed.send_replace(true);
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                assert_eq!(
-                    bus.managed_reads.get(),
-                    0,
-                    "the rule's return alone re-synced: a return after a loss comes behind its \
+        let ended = fold_beside(Duration::from_mins(10), &state, &bus, &rule, owner, async {
+            tokio::time::sleep_until(start + LOST_AT).await;
+            installed.send_replace(false);
+            tokio::time::sleep_until(start + BACK_AT).await;
+            installed.send_replace(true);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(
+                bus.managed_reads.get(),
+                0,
+                "the rule's return alone re-synced: a return after a loss comes behind its \
                      marker"
-                );
-                tokio::time::sleep_until(start + MARKER_AT).await;
-                owner_tx
-                    .send(SignalItem::Resubscribed)
-                    .expect("the fold reads the owner stream");
-                tokio::time::sleep_until(start + LOST_AGAIN_AT).await;
-                installed.send_replace(false);
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                bus.owner.set(None);
-            },
-        )
+            );
+            tokio::time::sleep_until(start + MARKER_AT).await;
+            owner_tx
+                .send(SignalItem::Resubscribed)
+                .expect("the fold reads the owner stream");
+            tokio::time::sleep_until(start + LOST_AGAIN_AT).await;
+            installed.send_replace(false);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            bus.owner.set(None);
+        })
         .await;
 
         assert_eq!(ended, Some(ListenEnd::DaemonExited));
@@ -3881,17 +3858,10 @@ mod tests {
         let state = state();
         let (_owner_tx, owner) = owner_stream();
 
-        let ended = fold_beside(
-            Duration::from_mins(10),
-            &state,
-            &bus,
-            &rule,
-            owner,
-            async {
-                tokio::time::sleep(LANDS_AT).await;
-                installed.send_replace(true);
-            },
-        )
+        let ended = fold_beside(Duration::from_mins(10), &state, &bus, &rule, owner, async {
+            tokio::time::sleep(LANDS_AT).await;
+            installed.send_replace(true);
+        })
         .await;
 
         assert_eq!(ended, None);
@@ -3933,19 +3903,12 @@ mod tests {
         let state = state();
         let (owner_tx, owner) = owner_stream();
 
-        let ended = fold_beside(
-            Duration::from_mins(10),
-            &state,
-            &bus,
-            &rule,
-            owner,
-            async {
-                tokio::time::sleep(Duration::from_mins(1)).await;
-                owner_tx
-                    .send(noc_item("org.freedesktop.UPower", "", ":1.3"))
-                    .expect("the fold reads the owner stream");
-            },
-        )
+        let ended = fold_beside(Duration::from_mins(10), &state, &bus, &rule, owner, async {
+            tokio::time::sleep(Duration::from_mins(1)).await;
+            owner_tx
+                .send(noc_item("org.freedesktop.UPower", "", ":1.3"))
+                .expect("the fold reads the owner stream");
+        })
         .await;
 
         assert_eq!(ended, None);

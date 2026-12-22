@@ -911,18 +911,21 @@ fn agent_wake(item: &SignalItem) -> Option<AgentWake> {
 ///   by the time the rule reads as in again the marker is waiting, and it is
 ///   what registers ([`AgentWake::Register`]). The repeat on the rule is
 ///   for the first landing only, which comes with no marker.
-/// - **The first re-check is owed** ([`Pass::Owed`]): it goes out on the
-///   new connection, under a unique name bluetoothd holds no agent for, so
-///   it is the first registration there, and one bluetoothd takes is said
-///   at `info!`. Once one is taken, the re-checks after it are repeats again.
+/// - **The re-checks are repeats** ([`Pass::Repeat`]) once a registration was
+///   taken: the one that was cut off by the loss said its own `info!`, and a
+///   later one on the new connection that bluetoothd takes fresh says it too
+///   ([`Registered::Fresh`]). One after a registration that met no owner is
+///   still owed.
 ///
 /// The loop does not wait for the rule to go while it waits for it to come
 /// back: the loss is a state, not an event, and a wait on it armed on every
 /// pass would resolve at once on every pass for the whole outage (the
 /// "In a loop" rule of
 /// [`SignalSubscription::unsubscribed`](hytte_bus::SignalSubscription::unsubscribed)).
-/// It is armed again only once the rule is back, or a registration reads it
-/// in.
+/// It is armed again once the rule is back, and by both `Gone` arms while it
+/// is still out (they clear `before_rule` whatever the rule says): the loss
+/// arm then runs once more for each buffered item, one extra pass apiece,
+/// not a spin.
 ///
 /// A loss is seen only if it lasts until the loop next waits. A teardown and
 /// a rebuild that both land while a registration is in flight are missed,
@@ -955,7 +958,7 @@ async fn agent_loop<W, S, R, RF, H, HF>(
     let mut rule_lost = false;
     // How the last registration that ran to its end was answered, which
     // decides how its repeat is logged ([`Pass::repeating`]). A loss of the
-    // rule sets it back to `NotTaken`: see the loss arm below.
+    // rule leaves it alone: see the loss arm below.
     let mut last = Answer::NotTaken;
     // While the rule is out: when the next re-check is due, and how many
     // have gone out since the last owner signal ([`RULE_RECHECK`]).
@@ -1009,12 +1012,10 @@ async fn agent_loop<W, S, R, RF, H, HF>(
                         rule_lost = true;
                         rechecks = 0;
                         recheck_due = None;
-                        // The rule goes only with this process's connection,
-                        // so every registration from here on goes out on its
-                        // replacement, under a unique name bluetoothd holds
-                        // no agent for: none of them has been taken yet, and
-                        // the first re-check is owed.
-                        last = Answer::NotTaken;
+                        // `last` stays as it was: a registration the loop has
+                        // already seen taken on the new connection said its
+                        // own `info!`, so the re-checks after the loss are
+                        // repeats (#1737 review, LOW-1).
                         continue;
                     }
                     item = owner_items.next() => item,
@@ -1081,8 +1082,7 @@ async fn agent_loop<W, S, R, RF, H, HF>(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Pass {
     /// The start-up registration, one an [`AgentWake::Register`] asked for,
-    /// the repeat of a registration that met no owner, or the first re-check
-    /// after the bus lost the owner rule (#1710). A success is the
+    /// or the repeat of a registration that met no owner. A success is the
     /// "bluetooth pairing agent registered" line at `info!`.
     Owed,
     /// A registration made again because the one before it went out before
@@ -1122,10 +1122,6 @@ enum Answer {
     /// It did not: bluetoothd is not running (the bus answered that nothing
     /// owns `org.bluez`, or a retry's question found no owner). The ramp
     /// giving up would end here too, but it is unbounded.
-    ///
-    /// [`agent_loop`] also reads a loss of the owner rule as this: the rule
-    /// goes only with this process's connection, and bluetoothd holds no
-    /// agent for the unique name that replaces it (#1710).
     NotTaken,
 }
 
@@ -3271,8 +3267,9 @@ mod registration_tests {
     ///
     /// - the loss itself sends nothing;
     /// - the first re-check, `RULE_RECHECK.first` later, registers on the new
-    ///   connection as a `Pass::Owed`: bluetoothd holds no agent for its
-    ///   unique name, so it is the first registration there, said at `info!`;
+    ///   connection as a `Pass::Repeat`, since the start-up registration was
+    ///   taken; bluetoothd holds no agent for the new unique name, so it takes
+    ///   this one fresh, which is said at `info!` whatever the pass;
     /// - the next is a `Pass::Repeat`, which bluetoothd already holds;
     /// - once the rule is back, its `Resubscribed` marker, queued ahead of it
     ///   as `hytte-bus` queues it, registers once, and the rule's return
@@ -3283,8 +3280,8 @@ mod registration_tests {
     /// **Falsification:** remove the loss arm from the wait with the rule
     /// in, and no re-check comes. Let the rule's return repeat the
     /// registration after a loss (ignore `rule_lost`), and the return makes two,
-    /// one past the script. Leave `last` alone at the loss, and the first
-    /// re-check goes out as a `Pass::Repeat`.
+    /// one past the script. Set `last` back to `NotTaken` at the loss, and the
+    /// first re-check goes out as a `Pass::Owed` (#1737 review, LOW-1).
     #[tokio::test(start_paused = true)]
     async fn a_rule_lost_after_registering_is_rechecked_until_its_marker_registers() {
         // The start-up registration; the two re-checks while the rule is
@@ -3339,7 +3336,111 @@ mod registration_tests {
             () = check => {}
         }
         drop(guard);
-        assert_eq!(passes(&captured), ["Owed", "Owed", "Repeat", "Owed"]);
+        assert_eq!(passes(&captured), ["Owed", "Repeat", "Repeat", "Owed"]);
+    }
+
+    /// A registration retried across the reconnect, taken on the new
+    /// connection, and then the rule's loss: one registration, one `info!`
+    /// line (#1737 review, LOW-1). The start-up attempt fails with the dying
+    /// connection, the ramp retries onto the new one and bluetoothd takes it
+    /// (`registered after earlier attempts failed`); the loss that follows
+    /// leaves `last` alone, so the first re-check is a repeat, and
+    /// bluetoothd's `AlreadyExists` for it is a `debug!`.
+    ///
+    /// **Falsification:** set `last` back to `NotTaken` in the loss arm, and
+    /// the re-check is owed, so the same registration is said a second time
+    /// at `info!`.
+    #[tokio::test(start_paused = true)]
+    async fn a_retry_across_the_reconnect_is_said_once_when_the_rule_is_lost() {
+        let script = Script::new([
+            Err(refused("org.freedesktop.DBus.Error.Disconnected")),
+            FRESH,
+            HELD,
+        ]);
+        let (installed_tx, installed_rx) = tokio::sync::watch::channel(true);
+        let rule = Gated(installed_rx);
+        let (_tx, mut items) = futures_channel::mpsc::unbounded::<SignalItem>();
+        let (captured, guard) = hytte_config::test_support::capture();
+        let looping = agent_loop(
+            &rule,
+            &mut items,
+            || script.register(),
+            || async { Ok(true) },
+            TEST_RAMP,
+        );
+        let check = async {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            assert_eq!(
+                script.made(),
+                1,
+                "the start-up attempt failed with the connection"
+            );
+            installed_tx.send_replace(false);
+            tokio::time::sleep(Duration::from_secs(15)).await;
+            assert_eq!(script.made(), 3, "the retry and the first re-check");
+        };
+        tokio::select! {
+            () = looping => panic!("the loop never ends"),
+            () = check => {}
+        }
+        drop(guard);
+        assert_eq!(
+            captured.messages_at(tracing::Level::INFO),
+            ["bluetooth pairing agent registered after earlier attempts failed"],
+            "one registration, one line"
+        );
+        assert_eq!(passes(&captured), ["Owed", "Repeat"]);
+    }
+
+    /// A registration cut off by a wake after bluetoothd took it still says
+    /// its `info!` line (#1737 review, NIT-1). The in-flight `RegisterAgent`
+    /// is dropped on the wake before its answer is read, so nothing was
+    /// logged; the `Owed` registration that follows is answered
+    /// `AlreadyExists`, and its line is the only one for that bluetoothd.
+    ///
+    /// **Falsification:** log on the answer alone (`Held` at `debug!`
+    /// whatever the pass), and bluetoothd is never said to have been
+    /// registered with.
+    #[tokio::test(start_paused = true)]
+    async fn a_registration_cut_off_by_a_wake_after_bluetoothd_took_it_is_still_said() {
+        let made = Cell::new(0_u32);
+        let (tx, mut items) = futures_channel::mpsc::unbounded::<SignalItem>();
+        let (captured, guard) = hytte_config::test_support::capture();
+        let looping = agent_loop(
+            &Installed,
+            &mut items,
+            || {
+                made.set(made.get() + 1);
+                let first = made.get() == 1;
+                async move {
+                    if first {
+                        // bluetoothd took it; the answer never gets read.
+                        std::future::pending::<Result<Registered, BusError>>().await
+                    } else {
+                        HELD
+                    }
+                }
+            },
+            || async { Ok(true) },
+            TEST_RAMP,
+        );
+        let check = async {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            assert_eq!(made.get(), 1, "the start-up registration is in flight");
+            tx.unbounded_send(noc_item("org.bluez", ":1.6", ":1.7"))
+                .expect("loop is listening");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            assert_eq!(made.get(), 2, "the wake registered again");
+        };
+        tokio::select! {
+            () = looping => panic!("the loop never ends"),
+            () = check => {}
+        }
+        drop(guard);
+        assert_eq!(
+            captured.messages_at(tracing::Level::INFO),
+            ["bluetooth pairing agent registered"]
+        );
     }
 
     /// A rule lost for good keeps the agent registered on the re-check for
@@ -3355,8 +3456,7 @@ mod registration_tests {
     /// **Falsification:** arm the wait for the rule to go in the wait for
     /// the rule as well, or let the loss leave the loop in the wait with the
     /// rule in, and `Counted` fails the test as a busy loop. Owe every
-    /// re-check after a loss (`Pass::Owed`, rather than the first through
-    /// `last`), and every one is said at `info!`.
+    /// re-check after a loss (`Pass::Owed`), and every one is said at `info!`.
     #[tokio::test(start_paused = true)]
     async fn a_rule_lost_for_good_is_rechecked_without_spinning() {
         let start = tokio::time::Instant::now();

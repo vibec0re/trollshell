@@ -885,10 +885,10 @@ async fn a_registration_bluetoothd_already_holds_is_told_from_a_fresh_one() {
 /// ([`fake_bluez_without_rules`]), and the calls the agent makes add none.
 /// The replacement connection is built the way the supervisor builds one,
 /// and its one rule is spent on a filler ([`use_up_quota`]) before it is
-/// installed where the supervisor installs one. The swap is one step under
-/// the pool's lock, so the subscription task's rebuild can only go to the
-/// new connection, and be refused there; no failed attempt on a dead
-/// connection comes in between.
+/// installed where the supervisor installs one. The hook drops the pool.s lock before it
+/// bumps the epoch, but the connection is swapped first, so the rebuild the
+/// epoch starts can only find the new connection, and be refused there; no
+/// failed attempt on a dead connection comes in between.
 ///
 /// **Falsification:** remove the loss arm from `agent_loop`'s wait with the
 /// rule in, and the new connection never registers while the filler is

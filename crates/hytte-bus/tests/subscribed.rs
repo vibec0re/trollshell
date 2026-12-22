@@ -99,8 +99,8 @@ where
 /// made right after is delivered: every time, with no retry and no delay.
 ///
 /// **Falsification:** make the subscription task report subscribed before
-/// `receive_signal` has returned (move `live.send_replace(true)` above the
-/// `with_conn` in `run_subscription`) and rounds lose their emission: the
+/// `receive_signal` has returned (move `rule.publish_installed(&tx)` above
+/// the `with_conn` in `run_subscription`) and rounds lose their emission: the
 /// first value read is the sentinel, or nothing arrives at all.
 /// [`without_the_handshake_an_emission_right_after_start_is_lost`] is the
 /// same loop minus the await, kept in the tree as the standing proof that
@@ -259,6 +259,42 @@ async fn subscribed_stays_pending_once_every_handle_is_gone() {
     );
 }
 
+/// The mirror of [`subscribed_stays_pending_once_every_handle_is_gone`]: an
+/// `unsubscribed()` future made while the rule is in does not read the
+/// subscription's end as a loss. The handles go, the task exits without
+/// publishing anything, the watch closes, and the future stays pending
+/// (`unsubscribed()`'s "Once the handles are gone").
+///
+/// **Falsification:** publish "no rule" on the task's way out (on the
+/// `NoSubscribers` arm of `run_subscription`), or resolve `unsubscribed()` on
+/// the closed arm of `wait_for_live`, and the future resolves.
+#[tokio::test(flavor = "multi_thread")]
+async fn unsubscribed_stays_pending_once_every_handle_is_gone() {
+    let (conn, _guard) = ephemeral_bus().await;
+    let shared = SharedConnection::for_test_session(conn);
+    let sub = subscribe(&shared, "Ping");
+    within("subscribed()", sub.subscribed()).await;
+    let done = sub
+        .task_done_receiver()
+        .await
+        .expect("the first take of the exit probe");
+    let wait = sub.unsubscribed();
+    drop(sub);
+    within("the subscription task to exit", done)
+        .await
+        .expect("the task reported its exit");
+    // As in the test above: the watch closes as the task returns, right after
+    // it reported the exit, and anything it published on its way out came
+    // before that report.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), wait)
+            .await
+            .is_err(),
+        "unsubscribed() resolved after every handle was dropped with the rule in, so the \
+         subscription's end read as a loss"
+    );
+}
+
 /// "Subscribed" is about the current match rule, not a latch: once the task
 /// has seen its bus die, `subscribed()` is pending until the replacement
 /// rule is installed, and stays pending through the task's failed attempts
@@ -271,7 +307,7 @@ async fn subscribed_stays_pending_once_every_handle_is_gone() {
 /// window it has to hit. The replacement connection is installed by hand
 /// once the pending assertion is made.
 ///
-/// **Falsification:** delete the `live.send_replace(false)` after the drain
+/// **Falsification:** delete the `rule.publish_torn_down()` after the drain
 /// in `run_subscription` (never re-arm) and the wait for the task to notice
 /// times out. Were that wait removed too, `subscribed()` would answer for the
 /// dead rule and the emission below would be routed before the new one. Set
@@ -291,7 +327,7 @@ async fn after_the_bus_dies_subscribed_waits_for_the_replacement_rule() {
     let (conn_b, guard_b) = restart_on_same_address(guard_a).await;
     within(
         "the subscription task to notice its bus died",
-        sub.unsubscribed_for_test(),
+        sub.unsubscribed(),
     )
     .await;
     // Pending, and staying pending through the task's failed attempts:

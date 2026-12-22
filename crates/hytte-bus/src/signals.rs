@@ -120,9 +120,12 @@ impl Drop for SignalSubscription {
 struct SubInner {
     sender: tokio::sync::broadcast::Sender<Arc<SignalItem>>,
     /// Whether the subscription task currently holds an installed match rule.
-    /// Written only by the task (it has a clone of this sender); read by
-    /// [`SignalSubscription::subscribed`].
-    live: tokio::sync::watch::Sender<bool>,
+    /// The receiving end of the task's [`RuleState`](rule_state::RuleState),
+    /// which holds the only sender, so the handles can read the state and
+    /// nothing but the task can write it. Read by
+    /// [`SignalSubscription::subscribed`], [`SignalSubscription::unsubscribed`]
+    /// and [`SignalSubscription::is_subscribed`].
+    live: tokio::sync::watch::Receiver<bool>,
     /// A oneshot receiver that resolves when the internal task exits.
     /// Exposed via `task_done_receiver()` for integration tests.
     task_done_rx: tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
@@ -245,6 +248,20 @@ impl SignalSubscription {
     /// the rebuild counts as subscribed, so a receiver taken earlier has the
     /// marker by the time this resolves again.
     ///
+    /// The other direction is [`Self::unsubscribed`], and
+    /// [`Self::is_subscribed`] reads the same state without waiting (#1710).
+    /// A consumer that has seen this resolve is not told, by it or by
+    /// [`Self::items`], when the rule goes. No marker comes with a teardown,
+    /// and none while the bus refuses the rebuild, because the marker is
+    /// queued only once a rebuild lands, which against a quota or a policy may
+    /// be never. Through those two alone, a rule refused after a reconnect
+    /// looks exactly like a quiet peer. A consumer that must notice it waits
+    /// on `unsubscribed()` beside its items, as that method's "In a loop"
+    /// section describes. Both futures are level-triggered, so the same care
+    /// applies to this one: a loop that has seen it resolve does not re-arm
+    /// it until it has seen `unsubscribed()` resolve, or it spins for as long
+    /// as the rule is in.
+    ///
     /// One window stays open by nature: a connection that has died but whose
     /// death the task has not seen yet still reads as subscribed. That is the
     /// case the marker covers. A receiver taken before the state was read
@@ -281,23 +298,119 @@ impl SignalSubscription {
         self.wait_for_live(true)
     }
 
-    /// Resolves once the subscription task holds **no** installed match rule:
-    /// before its first `AddMatch` has been answered, or between a teardown it
-    /// has seen and the rebuild. The other edge of [`Self::subscribed`], for
-    /// integration tests that need to know the task has noticed a dead bus
-    /// without guessing a delay.
-    #[doc(hidden)]
-    pub fn unsubscribed_for_test(&self) -> impl Future<Output = ()> + Send + use<> {
+    /// Resolves while the subscription task holds **no** installed match rule:
+    /// the other edge of [`Self::subscribed`] (#1710).
+    ///
+    /// No rule is installed before the first `AddMatch` has been answered, and
+    /// again from the moment the task sees its stream end or the connection's
+    /// epoch advance until a rebuild lands, through every attempt on the way
+    /// that fails or that the bus refuses. The last of those is the case
+    /// nothing else in this API surfaces (only the task's `warn!` reaches the
+    /// journal). A rule that was in, went with a reconnect and is then
+    /// refused on the new connection (past the broker's
+    /// `max_match_rules_per_connection`, or by a bus or LSM policy) sends
+    /// nothing on [`Self::items`] until a retry lands. The task retries on the
+    /// crate's backoff ramp with no deadline, so against a quota that may be
+    /// never.
+    ///
+    /// Like `subscribed()` it reads the current state and does not latch.
+    /// Each call returns a fresh future that resolves at once while no rule
+    /// is installed. While a handle is alive, exactly one of a fresh
+    /// `subscribed()` and a fresh `unsubscribed()` resolves at once, and
+    /// [`Self::is_subscribed`] says which.
+    ///
+    /// A future made while a rule is installed resolves once the task has
+    /// published the rule's loss, **if the state still says so when the
+    /// future is next polled**. It reads the state when it wakes, not the
+    /// history, so a teardown and a rebuild that both land while it is not
+    /// being polled are missed. The two are at least the task's 50 ms pause
+    /// and one `AddMatch` apart, which a `select!` arm's body can outlast.
+    /// Such a flap is never silent: the rebuild's
+    /// [`SignalItem::Resubscribed`] marker reports it on `items()`. So a
+    /// consumer can rely on this to see a loss that lasts, not every loss.
+    ///
+    /// # In a loop
+    ///
+    /// Being level-triggered, it keeps resolving at once for as long as the
+    /// rule is out. A `select!` loop that arms it on every pass therefore
+    /// spins for the whole outage. A consumer that has seen it resolve
+    /// switches mode instead: it stops arming `unsubscribed()`, runs whatever
+    /// fallback it has for the outage (a re-check timer, say) beside a wait on
+    /// `subscribed()`, and arms `unsubscribed()` again only once
+    /// `subscribed()` has resolved.
+    ///
+    /// Two things it does not say:
+    ///
+    /// - **That the connection died.** It shares `subscribed()`'s open
+    ///   window: a connection that has died but whose death the task has not
+    ///   seen yet still reads as subscribed.
+    /// - **That there is a hole to re-read.** The emissions missed while the
+    ///   rule was out are reported by the [`SignalItem::Resubscribed`] marker,
+    ///   queued before the replacement counts as subscribed, so every
+    ///   receiver taken before the loss has it (or a [`SignalItem::Lagged`])
+    ///   waiting by the time `subscribed()` resolves again. What a consumer
+    ///   does on this edge is switch on whatever fallback it has for a bus
+    ///   that tells it nothing, such as a timer or a question, until then.
+    ///
+    /// # Safe beside an in-flight call
+    ///
+    /// This and `subscribed()` are plain [`tokio::sync::watch`] waits on
+    /// state the subscription task publishes. Neither takes the pool's lock
+    /// or zbus's write lock, so either can be a `select!` arm beside a call on
+    /// the same bus, or be left unpolled, without the self-deadlock the crate
+    /// docs describe (#1657).
+    ///
+    /// # Once the handles are gone
+    ///
+    /// A future that outlives every [`SignalSubscription`] handle is asking
+    /// about a subscription that no longer exists. The task exits without
+    /// publishing anything and the watch closes, so the future answers the
+    /// last state the task published, for good: it resolves if that was "no
+    /// rule" (the first `AddMatch` not yet answered, or an outage), and never
+    /// otherwise. Dropping a subscription whose rule is in is not reported as
+    /// a loss. `subscribed()` answers from the same last state.
+    ///
+    /// `+ use<>` for the reason [`Self::events`] carries it.
+    pub fn unsubscribed(&self) -> impl Future<Output = ()> + Send + use<> {
         self.wait_for_live(false)
     }
 
+    /// Whether the subscription task holds an installed match rule right now:
+    /// the state [`Self::subscribed`] and [`Self::unsubscribed`] wait on, read
+    /// without waiting (#1710). `true` exactly when a fresh `subscribed()`
+    /// would resolve at once, `false` exactly when a fresh `unsubscribed()`
+    /// would.
+    ///
+    /// Prefer it to polling one of those futures once with `now_or_never`.
+    /// tokio budgets a `watch` wait (`cooperative`), so on a task that has
+    /// spent its budget that poll answers `Pending` before the watch is even
+    /// looked at, and a rule that is in reads as one that is not. A plain read
+    /// has no budget to spend.
+    ///
+    /// It holds the watch's read lock for the length of the read and takes
+    /// nothing else, so it is as safe beside an in-flight call as the two
+    /// futures.
+    ///
+    /// It needs a handle, and the task runs for as long as any handle is
+    /// alive, so it reads a running task's state. Were the task itself to die
+    /// under a live handle (a panic, or the runtime shutting down), this
+    /// would keep answering the last state the task published.
+    #[must_use]
+    pub fn is_subscribed(&self) -> bool {
+        *self.inner.live.borrow()
+    }
+
     fn wait_for_live(&self, want: bool) -> impl Future<Output = ()> + Send + use<> {
-        let mut live = self.inner.live.subscribe();
+        let mut live = self.inner.live.clone();
         async move {
             let closed = live.wait_for(|live| *live == want).await.is_err();
             if closed {
-                // Every sender is gone: the handles and the task. Nothing will
-                // ever install a rule, so this must not read as "subscribed".
+                // The task is gone, and the last state it published is not
+                // `want`: `wait_for` checks that state before it reports the
+                // close. Nothing can change it again, so stay pending. A
+                // `subscribed()` made before any rule was installed must not
+                // read as subscribed, and an `unsubscribed()` made while the
+                // rule was in must not read the subscription's end as a loss.
                 std::future::pending::<()>().await;
             }
         }
@@ -321,8 +434,8 @@ struct RunCtx {
     iface: String,
     signal_name: String,
     tx: tokio::sync::broadcast::Sender<Arc<SignalItem>>,
-    /// The task's end of [`SubInner::live`].
-    live: tokio::sync::watch::Sender<bool>,
+    /// The task's end of [`SubInner::live`], and the only way it can write it.
+    rule: rule_state::RuleState,
     /// Live-handle tracker. When every `SignalSubscription` clone has been
     /// dropped, `all_dropped()` becomes true — the definitive signal that no
     /// consumer will ever call `events()` again and the task can exit.
@@ -373,11 +486,11 @@ impl SignalsBuilder {
         let (tx, _) = tokio::sync::broadcast::channel(64);
         let (task_done_tx, task_done_rx) = tokio::sync::oneshot::channel::<()>();
         let tracker = HandleTracker::new();
-        let (live, _) = tokio::sync::watch::channel(false);
+        let (rule, live) = rule_state::RuleState::channel();
 
         let inner = Arc::new(SubInner {
             sender: tx.clone(),
-            live: live.clone(),
+            live,
             task_done_rx: tokio::sync::Mutex::new(Some(task_done_rx)),
         });
         let sub = SignalSubscription {
@@ -391,7 +504,7 @@ impl SignalsBuilder {
             iface: self.iface,
             signal_name: self.signal,
             tx,
-            live,
+            rule,
             tracker,
             task_done_tx,
         };
@@ -496,6 +609,82 @@ async fn drain_signal_stream(
     }
 }
 
+/// The subscription task's rule state, in a module of its own so that nothing
+/// else in this file can write it (#1735 review). The handles hold only a
+/// receiver ([`SubInner::live`]), and [`RuleState`](rule_state::RuleState)'s
+/// sender is private to this module, so `run_subscription` publishes through
+/// [`publish_installed`](rule_state::RuleState::publish_installed) and
+/// [`publish_torn_down`](rule_state::RuleState::publish_torn_down) or not at
+/// all. That makes the order `publish_installed` keeps the only order
+/// there is: a write of "installed" at its call site, ahead of the marker,
+/// does not compile, and no test against a bus could have seen it.
+mod rule_state {
+    use super::SignalItem;
+    use std::sync::Arc;
+
+    pub(super) struct RuleState {
+        live: tokio::sync::watch::Sender<bool>,
+        /// Whether a rule has ever been installed, so the
+        /// [`SignalItem::Resubscribed`] marker goes out for the rebuilds only.
+        installed_before: bool,
+    }
+
+    impl RuleState {
+        /// A state that reads "no rule", and the receiver the handles read it
+        /// through. Nothing is installed until the first `AddMatch` has been
+        /// answered.
+        pub(super) fn channel() -> (Self, tokio::sync::watch::Receiver<bool>) {
+            let (live, rx) = tokio::sync::watch::channel(false);
+            let state = Self {
+                live,
+                installed_before: false,
+            };
+            (state, rx)
+        }
+
+        /// Publish a subscribe that succeeded: a rebuild's
+        /// [`SignalItem::Resubscribed`] marker first, then the handshake.
+        ///
+        /// The marker tells consumers the subscription behind them is a new
+        /// one, so a fold over emissions can re-read the state it was tracking
+        /// (#1173). It goes out after the subscribe succeeded and before any
+        /// event from it is pushed, so the marker and the events it precedes
+        /// are one ordered sequence on one channel. Never on the first
+        /// subscription: there is no history to have missed. `send` failing
+        /// means nobody is listening, which is fine.
+        ///
+        /// The handshake (#1551): `receive_signal` has returned, so the bus
+        /// has answered the `AddMatch` and the stream exists. After the
+        /// marker, so a receiver that waits on
+        /// [`SignalSubscription::subscribed`](super::SignalSubscription::subscribed)
+        /// across a rebuild already has its `Resubscribed` queued when the
+        /// wait ends.
+        ///
+        /// The two writes have no await between them, so a reader on another
+        /// thread sees both long before it could catch one without the other,
+        /// and no test against a bus can tell the two orders apart.
+        /// `the_marker_is_queued_before_the_rebuild_counts_as_subscribed`
+        /// stops this between the two writes instead.
+        pub(super) fn publish_installed(
+            &mut self,
+            tx: &tokio::sync::broadcast::Sender<Arc<SignalItem>>,
+        ) {
+            if self.installed_before {
+                let _ = tx.send(Arc::new(SignalItem::Resubscribed));
+            }
+            self.installed_before = true;
+            self.live.send_replace(true);
+        }
+
+        /// Publish that the rule is gone: its stream ended, or its connection
+        /// was replaced. No marker: the next [`Self::publish_installed`] sends
+        /// the one for this hole.
+        pub(super) fn publish_torn_down(&self) {
+            self.live.send_replace(false);
+        }
+    }
+}
+
 async fn run_subscription(ctx: RunCtx) {
     let RunCtx {
         shared,
@@ -504,7 +693,7 @@ async fn run_subscription(ctx: RunCtx) {
         iface,
         signal_name,
         tx,
-        live,
+        mut rule,
         tracker,
         task_done_tx,
     } = ctx;
@@ -513,9 +702,6 @@ async fn run_subscription(ctx: RunCtx) {
     // that will not answer actually backs off instead of resetting to 250 ms
     // every time round. Cleared by a successful subscribe.
     let mut failures = FailureStreak::default();
-    // Whether a subscription has ever been established, so the `Resubscribed`
-    // marker is emitted for the re-subscriptions only.
-    let mut subscribed_before = false;
 
     loop {
         // Exit cleanly if all handles have been dropped (checked at each reconnect boundary).
@@ -579,24 +765,9 @@ async fn run_subscription(ctx: RunCtx) {
         let stream = match stream_result {
             Ok(s) => {
                 failures.reset();
-                // Tell consumers the subscription behind them is a new one, so
-                // a fold over emissions can re-read the state it was tracking
-                // (#1173). Deliberately *after* the subscribe succeeded and
-                // *before* any event from it is pushed, so the marker and the
-                // events it precedes are one ordered sequence on one channel.
-                // Never on the first subscription — there is no history to have
-                // missed. `send` failing means nobody is listening, which is
-                // fine.
-                if subscribed_before {
-                    let _ = tx.send(Arc::new(SignalItem::Resubscribed));
-                }
-                subscribed_before = true;
-                // The handshake (#1551): `receive_signal` has returned, so the
-                // bus has answered the `AddMatch` and the stream exists. After
-                // the marker above, so a receiver that waits on
-                // `subscribed()` across a rebuild already has its
-                // `Resubscribed` queued when the wait ends.
-                live.send_replace(true);
+                // After the subscribe succeeded and before any event from it
+                // is pushed: see `RuleState::publish_installed`.
+                rule.publish_installed(&tx);
                 s
             }
             Err(e) => {
@@ -627,6 +798,8 @@ async fn run_subscription(ctx: RunCtx) {
         .await;
 
         if matches!(outcome, DrainOutcome::NoSubscribers) {
+            // Nothing is published on the way out: a future that outlives the
+            // handles answers the last state (`unsubscribed()`'s doc).
             let _ = task_done_tx.send(());
             return;
         }
@@ -634,7 +807,10 @@ async fn run_subscription(ctx: RunCtx) {
         // This rule is gone (stream ended) or on a connection that has been
         // replaced (epoch advanced). Re-arm the handshake, so `subscribed()`
         // waits for the replacement rule instead of answering for this one.
-        live.send_replace(false);
+        // Here, before the pause and before any attempt at a rebuild, so the
+        // loss reads as one even when the first rebuild lands: `rule_lost.rs`'
+        // second test holds the pool's lock so that no attempt can be made.
+        rule.publish_torn_down();
 
         // Brief pause before re-subscribing to avoid a tight loop when the bus
         // is cycling rapidly.
@@ -644,6 +820,7 @@ async fn run_subscription(ctx: RunCtx) {
 
 #[cfg(test)]
 mod tests {
+    use super::rule_state::RuleState;
     use super::{SignalEvent, SignalItem, SignalSubscription, SubInner};
     use futures_util::StreamExt;
     use std::sync::Arc;
@@ -662,15 +839,26 @@ mod tests {
     }
 
     fn subscription(tx: broadcast::Sender<Arc<SignalItem>>) -> SignalSubscription {
+        subscription_with_rule(tx).0
+    }
+
+    /// A handle with no task behind it, and the task's end of its rule state,
+    /// so a test can make the task's writes itself. Dropping the
+    /// [`RuleState`] is the task's exit: it closes the watch.
+    fn subscription_with_rule(
+        tx: broadcast::Sender<Arc<SignalItem>>,
+    ) -> (SignalSubscription, RuleState) {
         let (_done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
-        SignalSubscription {
+        let (rule, live) = RuleState::channel();
+        let sub = SignalSubscription {
             inner: Arc::new(SubInner {
                 sender: tx,
-                live: tokio::sync::watch::channel(false).0,
+                live,
                 task_done_rx: tokio::sync::Mutex::new(Some(done_rx)),
             }),
             tracker: crate::handle::HandleTracker::new(),
-        }
+        };
+        (sub, rule)
     }
 
     fn value_of(evt: &SignalEvent) -> u32 {
@@ -763,6 +951,245 @@ mod tests {
             markers, 1,
             "the consumer lagged past the Resubscribed marker and was never \
              told to re-read (#1197 review)"
+        );
+    }
+
+    /// #1710: `subscribed()`, `unsubscribed()` and `is_subscribed()` are three
+    /// readings of one state. The test makes the task's own writes, through
+    /// its [`RuleState`] (none yet, a rule landing, a teardown, a rebuild
+    /// landing, a second teardown). At every step exactly one of the two
+    /// futures resolves at once, and `is_subscribed()` names that one. A
+    /// future made in one state resolves once the state flips, so neither
+    /// latches.
+    ///
+    /// A plain `#[test]` with no runtime on purpose: outside a runtime tokio's
+    /// cooperative budget is unconstrained, so each `now_or_never` here reads
+    /// the watch rather than the budget.
+    ///
+    /// **Falsification:** return a constant from `is_subscribed()` and one of
+    /// the two states reddens. Make `unsubscribed()` wait for the watch's next
+    /// change instead of reading it and the very first step does. Do that to
+    /// `subscribed()` and the first step still passes, since `subscribed()` is
+    /// not meant to resolve there anyway; "the first rule landed" is where it
+    /// reddens. Make `publish_torn_down` write `true` and the wait just before
+    /// "the task saw its stream end" does.
+    #[test]
+    fn exactly_one_edge_resolves_and_is_subscribed_names_it() {
+        use futures_util::FutureExt;
+
+        let (tx, _keep) = broadcast::channel::<Arc<SignalItem>>(4);
+        let (sub, mut rule) = subscription_with_rule(tx.clone());
+
+        let assert_state = |want: bool, step: &str| {
+            let up = sub.subscribed().now_or_never().is_some();
+            let down = sub.unsubscribed().now_or_never().is_some();
+            assert_ne!(
+                up, down,
+                "{step}: exactly one of subscribed() ({up}) and unsubscribed() ({down}) must \
+                 resolve"
+            );
+            assert_eq!(up, want, "{step}: subscribed() resolved = {up}");
+            assert_eq!(
+                sub.is_subscribed(),
+                want,
+                "{step}: is_subscribed() disagrees with the future that resolved"
+            );
+        };
+
+        assert_state(false, "before the first AddMatch is answered");
+
+        let mut landing = std::pin::pin!(sub.subscribed());
+        assert!(landing.as_mut().now_or_never().is_none());
+        rule.publish_installed(&tx);
+        assert!(
+            landing.now_or_never().is_some(),
+            "a subscribed() made before the rule landed must resolve once it has"
+        );
+        assert_state(true, "the first rule landed");
+
+        let mut going = std::pin::pin!(sub.unsubscribed());
+        assert!(going.as_mut().now_or_never().is_none());
+        rule.publish_torn_down();
+        assert!(
+            going.now_or_never().is_some(),
+            "an unsubscribed() made while the rule was in must resolve once the task saw it go"
+        );
+        assert_state(false, "the task saw its stream end");
+
+        rule.publish_installed(&tx);
+        assert_state(true, "the rebuild landed");
+
+        rule.publish_torn_down();
+        assert_state(false, "the epoch advanced again");
+    }
+
+    /// The order `subscribed()`'s doc promises across a rebuild: the
+    /// `Resubscribed` marker is queued before the rebuild counts as subscribed
+    /// (#1551), so every receiver taken before a loss has it waiting by the
+    /// time `subscribed()` resolves again (#1710).
+    ///
+    /// `publish_installed` makes the two writes with no await between them,
+    /// so a reader on another thread sees both long before it could catch one
+    /// without the other: `tests/rule_lost.rs` stays green with them swapped.
+    /// This test stops the writer between them instead. A read guard on the
+    /// watch, held here, keeps `send_replace` from completing (tokio documents
+    /// that an outstanding borrow blocks the producer), so the publishing
+    /// thread parks at the handshake, and whatever it sent before that is
+    /// already on the channel. Nothing here touches the watch while the guard
+    /// is held, which would deadlock behind the waiting writer.
+    ///
+    /// It pins the order inside `publish_installed` only, and that is enough:
+    /// the task cannot write the state any other way (`rule_state`'s doc).
+    ///
+    /// **Falsification:** swap the two writes in `publish_installed` and the
+    /// marker never arrives while the handshake is held back. Send the marker
+    /// on the first install too and the first assertion reddens.
+    #[test]
+    fn the_marker_is_queued_before_the_rebuild_counts_as_subscribed() {
+        use tokio::sync::broadcast::error::TryRecvError;
+
+        let (tx, mut rx) = broadcast::channel::<Arc<SignalItem>>(4);
+        let (mut rule, live) = RuleState::channel();
+
+        // The first subscription has no history to have missed: no marker.
+        rule.publish_installed(&tx);
+        let first = rx.try_recv();
+        assert!(
+            matches!(first, Err(TryRecvError::Empty)),
+            "the first subscription queued a marker: {first:?}"
+        );
+        assert!(
+            *live.borrow(),
+            "the first install did not count as subscribed"
+        );
+        rule.publish_torn_down();
+
+        let (marker, parked) = std::thread::scope(|scope| {
+            let held = live.borrow();
+            let publisher = scope.spawn(|| rule.publish_installed(&tx));
+            // A liveness bound, not a latency one: the marker is sent as soon
+            // as the thread runs, and only a swapped order waits this out.
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            let marker = loop {
+                match rx.try_recv() {
+                    Ok(item) => break Some(item),
+                    Err(TryRecvError::Empty) if std::time::Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(_) => break None,
+                }
+            };
+            let parked = !publisher.is_finished();
+            drop(held);
+            publisher.join().expect("the publishing thread");
+            (marker, parked)
+        });
+
+        assert!(
+            matches!(marker.as_deref(), Some(SignalItem::Resubscribed)),
+            "the rebuild counted as subscribed before its Resubscribed marker was queued; got \
+             {marker:?}"
+        );
+        assert!(
+            parked,
+            "the publisher was not held at the handshake, so this test proved nothing about \
+             the order"
+        );
+        assert!(
+            *live.borrow(),
+            "the rebuild must count as subscribed once it is let through"
+        );
+    }
+
+    /// A future that outlives the subscription answers the last state the
+    /// task published, for good (`unsubscribed()`'s "Once the handles are
+    /// gone"). The handles go, then the task's end of the watch (its exit),
+    /// so the watch closes.
+    ///
+    /// The real task publishes nothing on its way out, which this cannot see:
+    /// `tests/subscribed.rs`' `unsubscribed_stays_pending_once_every_handle_is_gone`
+    /// pins that against a bus.
+    ///
+    /// **Falsification:** resolve `unsubscribed()` on the closed arm of
+    /// `wait_for_live` and the first half reddens; resolve `subscribed()`
+    /// there and the second half does.
+    #[test]
+    fn a_future_that_outlives_the_subscription_answers_its_last_state() {
+        use futures_util::FutureExt;
+
+        let (tx, _keep) = broadcast::channel::<Arc<SignalItem>>(4);
+
+        // The rule was in when the subscription went.
+        let (sub, mut rule) = subscription_with_rule(tx.clone());
+        rule.publish_installed(&tx);
+        let (up, down) = (sub.subscribed(), sub.unsubscribed());
+        drop(sub);
+        drop(rule);
+        assert!(
+            down.now_or_never().is_none(),
+            "an unsubscribed() made while the rule was in read the subscription's end as a loss"
+        );
+        assert!(
+            up.now_or_never().is_some(),
+            "a subscribed() made while the rule was in did not resolve on the last state"
+        );
+
+        // No rule had landed when it went.
+        let (sub, rule) = subscription_with_rule(tx);
+        let (up, down) = (sub.subscribed(), sub.unsubscribed());
+        drop(sub);
+        drop(rule);
+        assert!(
+            up.now_or_never().is_none(),
+            "a subscribed() made before any rule landed read the closed watch as subscribed"
+        );
+        assert!(
+            down.now_or_never().is_some(),
+            "an unsubscribed() made before any rule landed did not resolve on the last state"
+        );
+    }
+
+    /// The reason `is_subscribed()` exists: on a task that has spent tokio's
+    /// cooperative budget, a one-shot poll of `subscribed()` answers `Pending`
+    /// before it looks at the watch, so a rule that is in reads as out. The
+    /// plain read does not spend budget. A consumer reaches this in a busy
+    /// `select!` loop, which is where `is_subscribed()` is meant to be read.
+    ///
+    /// The test spends the budget on ready polls (its own `#[tokio::test]`
+    /// task is budgeted like any other), checks that it is spent and that the
+    /// one-shot poll now lies, then reads the state.
+    ///
+    /// **Falsification:** implement `is_subscribed()` as
+    /// `subscribed().now_or_never().is_some()` and the last assertion
+    /// reddens.
+    #[tokio::test]
+    async fn is_subscribed_reads_the_state_on_a_spent_budget() {
+        use futures_util::FutureExt;
+
+        let (tx, _keep) = broadcast::channel::<Arc<SignalItem>>(4);
+        let (sub, mut rule) = subscription_with_rule(tx.clone());
+        rule.publish_installed(&tx);
+
+        let mut polls = 0u32;
+        while tokio::task::coop::has_budget_remaining() {
+            assert!(
+                sub.subscribed().now_or_never().is_some(),
+                "subscribed() was pending on an installed rule with budget left"
+            );
+            polls += 1;
+            assert!(
+                polls < 100_000,
+                "tokio never ran this task out of budget, so this test proves nothing"
+            );
+        }
+        assert!(
+            sub.subscribed().now_or_never().is_none(),
+            "with the budget spent, a one-shot poll of subscribed() still read the watch, so \
+             this test proves nothing"
+        );
+        assert!(
+            sub.is_subscribed(),
+            "is_subscribed() read the spent budget instead of the state"
         );
     }
 }

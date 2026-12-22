@@ -440,7 +440,10 @@ const BLUEZ_RECHECK: std::time::Duration = std::time::Duration::from_secs(10);
 /// bluetoothd that was running, or started later, was never picked up.
 /// Without the rule, nothing wakes the wait, and the [`BLUEZ_RECHECK`]
 /// re-ask is what finds the owner. With the system bus down the question
-/// then fails every [`BLUEZ_RECHECK`], at `debug!`, where it used to wait.
+/// then fails at `debug!` and is asked again, where it used to wait. Each
+/// failure takes about 5 s, not none: `call()`'s `RetryPolicy::Once` waits up
+/// to that long for a reconnect before its second attempt fails, so the
+/// questions come about 15 s apart (#1741 review).
 pub(super) async fn wait_for_bluez(backoff: std::time::Duration) {
     wait_for_bluez_with(
         backoff,
@@ -678,7 +681,11 @@ enum Rechecked {
     /// tell whether it is the bluetoothd its state came from.
     First,
     /// An owner other than the last answer's: bluetoothd changed hands, as
-    /// an owner `Appeared` says. Re-sync.
+    /// an owner `Appeared` says. Re-sync. Only that: the cleanup a `Lost`
+    /// runs (action markers, the pair prompt, the pending agent reply) is
+    /// skipped even when the old daemon is known to be gone, so a pair prompt
+    /// from it can stay up. A marker's re-sync does the same today (#1741
+    /// review).
     NewOwner,
     /// The owner the last answer found. Nothing to do.
     Same,
@@ -833,7 +840,10 @@ const RESYNC_WAKE_QUEUE: usize = 8;
 ///
 /// [`arm_once_subscribed`] arms it once too, when every subscription is in
 /// place (#1551), and once before that if they take longer than
-/// [`FOLD_RULES_DEADLINE`] (#1651 review).
+/// [`FOLD_RULES_DEADLINE`] (#1651 review). Since #1736 the owner rule's
+/// state arms it as well: the first answer of the re-check (and each answer
+/// naming a different owner), and the owner rule's first landing after
+/// [`listen`]'s deadline ([`owner_rule_back`]).
 ///
 /// The shape is `networkd_nm`'s wake channel (`DeviceWatches`'s `wake_tx` and
 /// the watcher's `while wake_rx.try_recv().is_ok() {}` drain), which is why
@@ -1317,8 +1327,9 @@ struct FoldQueues {
 /// overrun becomes one `Lagged` marker, which only arms the resync); the
 /// owner rule's arms are ready once per move of the rule, and its re-check
 /// once per [`BLUEZ_RECHECK`]; the resync queue is drained whole on each
-/// turn and refilled only by markers, a new owner and a re-announced
-/// adapter. So an arm waits for the backlog queued above it, not for a
+/// turn and refilled only by markers, a new owner, a re-announced adapter,
+/// and the owner rule's own state (the re-check's first answer, and a first
+/// landing after `listen`'s deadline, #1736). So an arm waits for the backlog queued above it, not for a
 /// stream, and the only stream that could keep the arms above it busy is at
 /// the bottom.
 async fn fold<B, W, O, S>(

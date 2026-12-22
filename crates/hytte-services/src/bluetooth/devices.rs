@@ -551,7 +551,16 @@ async fn bluez_owner() -> Result<Option<String>, BusError> {
         .args(("org.bluez".to_string(),))
         .send::<String>()
         .await;
-    match owner {
+    owner_from(owner)
+}
+
+/// Read one reply to [`bluez_owner`]'s question: the owner, `None` for the
+/// bus's `NameHasNoOwner` and an error for anything else. A question the bus
+/// did not answer (a deadline, a bus that is down, a refusal) is not "nobody
+/// owns it": that would end the watch, and clear the panel, with bluetoothd
+/// running (#1741 review).
+fn owner_from(reply: Result<String, BusError>) -> Result<Option<String>, BusError> {
+    match reply {
         Ok(owner) => Ok(Some(owner)),
         Err(e) if e.is_no_owner() => Ok(None),
         Err(e) => Err(e),
@@ -4022,6 +4031,90 @@ mod tests {
         ));
         assert!(matches!(recheck.answered(owner(":1.9")), Rechecked::Same));
         assert!(matches!(recheck.answered(Ok(None)), Rechecked::Exited));
+    }
+
+    /// How a failed `GetNameOwner` reads (#1741 review): only the bus's own
+    /// "nobody owns it" is `None`, which ends the watch. Every other failure
+    /// is an error, so the fold asks again and keeps its list.
+    ///
+    /// **Falsification:** read every error as `Ok(None)` and the second half
+    /// goes red.
+    #[test]
+    fn only_the_buss_no_owner_reads_as_no_owner() {
+        let named = |name: &str| BusError::Permanent {
+            reason: name.to_owned(),
+            dbus_name: Some(name.to_owned()),
+        };
+        assert_eq!(
+            owner_from(Ok(":1.4".to_owned())).unwrap(),
+            Some(":1.4".to_owned())
+        );
+        for name in [
+            "org.freedesktop.DBus.Error.NameHasNoOwner",
+            "org.freedesktop.DBus.Error.ServiceUnknown",
+        ] {
+            assert_eq!(owner_from(Err(named(name))).unwrap(), None, "{name}");
+        }
+        let unanswered = [
+            (
+                "a deadline",
+                BusError::Timeout {
+                    reason: "deadline".to_owned(),
+                },
+            ),
+            (
+                "a bus that is down",
+                BusError::Transient {
+                    source: zbus::Error::InterfaceNotFound,
+                },
+            ),
+            (
+                "AccessDenied",
+                named("org.freedesktop.DBus.Error.AccessDenied"),
+            ),
+            ("NoReply", named("org.freedesktop.DBus.Error.NoReply")),
+            (
+                "an error with no name",
+                BusError::Permanent {
+                    reason: "org.freedesktop.DBus.Error.NameHasNoOwner".to_owned(),
+                    dbus_name: None,
+                },
+            ),
+        ];
+        for (what, err) in unanswered {
+            assert!(owner_from(Err(err)).is_err(), "{what} must stay an error");
+        }
+    }
+
+    /// A rule that missed `listen`'s deadline and lands before the fold's
+    /// first pass (inside the snapshot's round trip) still re-syncs: no
+    /// marker comes for a first landing, so the fold's first pass must read
+    /// the rule as out and let `land()` arm the wake (#1741 review).
+    ///
+    /// **Falsification:** start the fold reading the rule as in, whatever
+    /// `listen` saw, and this goes red.
+    #[tokio::test(start_paused = true)]
+    async fn a_rule_landing_before_the_folds_first_pass_still_resyncs() {
+        let (captured, _guard) = hytte_config::test_support::capture();
+        let (installed, rule) = moved_rule(false);
+        // Lands after the deadline, before the fold starts.
+        installed.send_replace(true);
+        let bus = FakeBluez::holding(&[(PHONE, phone())]);
+        bus.owner.set(Some(":1.4"));
+        let state = state();
+        let (_owner_tx, owner) = owner_stream();
+        let ended = fold_beside(Duration::from_mins(1), &state, &bus, &rule, owner, async {})
+            .await;
+        assert_eq!(ended, None);
+        assert_eq!(
+            bus.managed_reads.get(),
+            1,
+            "the late first landing must re-sync: nothing marks it"
+        );
+        assert_eq!(
+            info_lines(&captured, "installed the NameOwnerChanged rule late"),
+            1
+        );
     }
 
     // ── #1201: bluetooth_marker_or_event routes markers to a resync ─────────

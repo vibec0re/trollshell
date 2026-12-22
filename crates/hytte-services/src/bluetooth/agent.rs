@@ -3591,7 +3591,7 @@ mod registration_tests {
         );
         assert_eq!(
             passes(&captured),
-            ["Owed", "Owed", "Owed", "Repeat", "Repeat"],
+            ["Owed", "Owed", "Repeat", "Repeat", "Repeat"],
             "the start-up registration, the marker's, and the second loss's re-checks"
         );
     }

@@ -1606,7 +1606,9 @@ async fn n7_the_probe_prefers_networkd_only_when_it_manages_a_link() {
 /// The stop watch asking the bus whether networkd's name has an owner, as
 /// [`monitor`] records it: every `NETWORKD_RECHECK` while networkd runs on a
 /// bus without the watch's rule (n14), or since a reconnect cost it (n23,
-/// #1710). Until the #1718 review it was also
+/// #1710), and, without the rule, before it reads `NetworkManager` on a
+/// timer and every `NETWORKD_RECHECK` while neither daemon runs (the #1738
+/// review). Until the #1718 review it was also
 /// the watch's first question, and until its re-review what a hole while
 /// networkd was away asked.
 const NETWORKD_HAS_OWNER: &str = "org.freedesktop.DBus NameHasOwner org.freedesktop.network1";
@@ -1630,11 +1632,13 @@ const NM_GET_DEVICES: &str = "org.freedesktop.NetworkManager GetDevices";
 /// [`monitor`] records it. The takeover watch asks it from
 /// `NetworkManager` once its rule is in place, before it first waits
 /// (#1718 re-review, LOW 2), at a hole (#1725 review) and, while its rule
-/// is not in, at each read on a timer (#1724; n25, #1710). The stop watch
-/// asks it once per change of `listen`'s verdict that is not back to
-/// `Manages::Yes` (networkd no longer manages a link, undecided or not),
-/// before it reads anything for it (#1726), and, while its rule is not in,
-/// at each question on its timer beside such a networkd (#1710).
+/// is not in, every `NETWORKD_RECHECK` and before every read (#1724; n25,
+/// #1710, the #1738 review). The stop watch asks it once per change of
+/// `listen`'s verdict that is not back to `Manages::Yes` (networkd no
+/// longer manages a link, undecided or not), before it reads anything for
+/// it (#1726), and, while its rule is not in, at each question on its timer
+/// beside such a networkd (#1710) and every `NETWORKD_RECHECK` while
+/// neither daemon runs (the #1738 review).
 const NM_HAS_OWNER: &str = "org.freedesktop.DBus NameHasOwner org.freedesktop.NetworkManager";
 
 /// Whether a recorded link list is `NetworkManager`'s (`nm0`) and whether it
@@ -3242,12 +3246,18 @@ async fn n23_a_networkd_that_stops_after_the_rule_is_lost_on_a_reconnect_falls_b
 /// and the takeover watch waits for networkd with its owner rule in. A
 /// reconnect costs the rule, and the broker refuses it on the new
 /// connection; then networkd starts. Its owner change reaches nobody, and
-/// no marker comes. The watch sees the rule go and reads networkd every
-/// `NETWORKD_RECHECK` while it is out (the #1710 design's Q2, answer A), so
-/// the first read after the start finds networkd, which takes the list.
-/// Until #1710 the rule still counted as in, a networkd that was not
-/// running was waited for on the bus alone, and the session stayed at no
-/// source.
+/// no marker comes. The watch sees the rule go and reads a networkd that is
+/// not running every `NETWORKD_RECHECK` while it is out (the #1710 design's
+/// Q2, answer A), so the first read after the start finds networkd, which
+/// takes the list. Until #1710 the rule still counted as in, a networkd that
+/// was not running was waited for on the bus alone, and the session stayed
+/// at no source.
+///
+/// Before networkd starts, the test waits for one `ListLinks` after the
+/// swap, the timer's read of a networkd that is not running: nothing but
+/// the timer reads networkd then, so the read that later finds it is the
+/// timer's too, not one an owner change sent before the old connection went
+/// (the #1738 review, NIT-3).
 ///
 /// The broker allows one match rule per connection, as in n23: the
 /// takeover watch's subscription is the one, and from no source nothing
@@ -3255,7 +3265,7 @@ async fn n23_a_networkd_that_stops_after_the_rule_is_lost_on_a_reconnect_falls_b
 ///
 /// **Falsification:** remove the loss arm from `OwnerRule::with_rule`, or
 /// drop the takeover watch's timer while its rule is out, and networkd is
-/// never read again.
+/// never read again after the swap.
 #[tokio::test(flavor = "multi_thread")]
 async fn n24_a_networkd_that_starts_after_the_rule_is_lost_on_a_reconnect_takes_over() {
     const TEST: &str =
@@ -3273,10 +3283,14 @@ async fn n24_a_networkd_that_starts_after_the_rule_is_lost_on_a_reconnect_takes_
         .await
         .expect("the broker installs the owner rule on the first connection");
 
+    let read = count(&seen, LIST_LINKS);
     let _fillers = reconnect_onto_a_spent_quota(&address, 1).await;
     tokio::time::timeout(BUDGET, control.unsubscribed())
         .await
         .expect("the owner rule never read as gone after the reconnect");
+    // The timer's read of a networkd that is not running: the watch reads
+    // on its timer with the rule out.
+    wait_seen(&seen, LIST_LINKS, read + 1).await;
 
     // networkd starts, unseen by any rule.
     let networkd = serve_networkd(&address, TWO_LINKS, None).await;
@@ -3303,12 +3317,13 @@ async fn n24_a_networkd_that_starts_after_the_rule_is_lost_on_a_reconnect_takes_
 /// probe picks `NetworkManager`, and the takeover watch waits with its
 /// owner rule in. A reconnect costs the rule, and the broker refuses it on
 /// the new connection; then `NetworkManager` stops. Its loss reaches
-/// nobody, and no marker comes. The watch sees the rule go and, at its next
-/// read of networkd (`NETWORKD_RECHECK` on), asks first whether
-/// `NetworkManager` still has its name: no owner starts the grace period,
-/// and at its end networkd takes the list by the rule from no source. Until
-/// #1710 the rule still counted as in, the idle re-read asked nothing, and
-/// the list stayed on `NetworkManager`'s last links for the session.
+/// nobody, and no marker comes. The watch sees the rule go and asks every
+/// `NETWORKD_RECHECK` whether `NetworkManager` still has its name, without
+/// reading the idle networkd for it (the #1738 review, LOW-3): no owner
+/// starts the grace period, and at its end the watch asks once more (LOW-2)
+/// and networkd takes the list by the rule from no source. Until #1710 the
+/// rule still counted as in, the idle re-read asked nothing, and the list
+/// stayed on `NetworkManager`'s last links for the session.
 ///
 /// Here the broker allows 16 match rules per connection, room for all of
 /// the service's on the first one: the takeover watch's own, and the

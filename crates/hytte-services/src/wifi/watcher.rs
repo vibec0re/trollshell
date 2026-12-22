@@ -1201,9 +1201,9 @@ where
 /// ([`Rules::overdue`], #1742 review), since that landing may have come after
 /// iwd answered the snapshot, so it ends at once. A return after a loss
 /// comes behind its markers, which end the pass the same way, once. An iwd
-/// that leaves while a rule is out is
-/// waited for by the next pass's wait for iwd, not here: the owner change the
-/// pump would wait for may never be delivered.
+/// that leaves while a rule is out is waited for by the next pass's wait for
+/// iwd, not here: the owner change the pump would wait for may never be
+/// delivered.
 ///
 /// The pump waits for a rule to go only while all three read as in, and for
 /// them to come back only while one is out: both waits read the state, and
@@ -4709,6 +4709,54 @@ mod rule_lost_tests {
         assert_eq!(opening, Duration::ZERO);
         assert_eq!(run.sent, [secs(0)]);
         assert_eq!(run.ended, None);
+    }
+
+    /// **#1742 re-check, NIT-1.** An overdue pass whose rule is still out
+    /// when its pump starts keeps that pump running: it registers, re-checks
+    /// on the timer, and ends only when the rule lands (at 45 s). The flag
+    /// is handed over through `open_discovery`, not built by hand, so a pump
+    /// that ended every overdue pass at once (a snapshot every 5 s against a
+    /// bus that keeps refusing the rule) goes red here.
+    ///
+    /// **Falsification:** have `pump_iwd_events` end every overdue pass at
+    /// once, rule in or not.
+    #[tokio::test(start_paused = true)]
+    async fn an_overdue_pass_with_its_rule_still_out_keeps_its_pump() {
+        let (_in_tx, in_rx) = tokio::sync::watch::channel(true);
+        let (out_tx, out_rx) = tokio::sync::watch::channel(false);
+        let (owner_rule, removed_rule) = (Gate::new(in_rx.clone()), Gate::new(in_rx));
+        let added_rule = Gate::new(out_rx);
+        let mut overdue = retry::FailureLatch::new();
+        let mut first = true;
+        let opened = tokio::time::timeout(
+            secs(60),
+            open_discovery(
+                &mut first,
+                || (),
+                |owner| async move { owner },
+                || ((), ()),
+                [&owner_rule, &added_rule, &removed_rule],
+                &mut overdue,
+                || std::future::ready(()),
+            ),
+        )
+        .await
+        .expect("the pass never took its snapshot");
+        assert!(opened.rules.overdue);
+        let run = run_pump(
+            opened.rules,
+            true,
+            quiet_owner(),
+            vec![Ok(())],
+            secs(600),
+            async {
+                tokio::time::sleep(secs(45)).await;
+                out_tx.send_replace(true);
+            },
+        )
+        .await;
+        assert_eq!(run.sent, [0, 10, 20, 30].map(secs));
+        assert_eq!(run.ended, Some(secs(45)));
     }
 }
 

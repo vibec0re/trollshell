@@ -3602,3 +3602,120 @@ async fn w13_a_discovery_rule_refused_from_the_start_costs_the_pass_its_deadline
     watcher.task.abort();
     println!("{CHILD_OK} {}", test_name(TEST));
 }
+
+/// **#1742 re-check, NIT-1: the production hand-off of the deadline's
+/// flag.** The same outage as the first test of this group, but the second
+/// pass's network read is held, so its discovery is overdue (every rule is
+/// still refused) and the rules land while the read is out, before the pump
+/// starts. iwd may have answered the snapshot before they landed, so the pass
+/// must hand its pump the flag and rediscover once the read is released.
+/// The hermetic tests drive a copy of that hand-off; this one runs
+/// `run_wifi_watcher`'s own.
+///
+/// **Falsification:** hand the pump `Rules { overdue: false, ..rules }` at
+/// `run_wifi_watcher`'s call to `pump_iwd_events` and no snapshot follows
+/// the release.
+#[tokio::test(flavor = "multi_thread")]
+async fn w13_an_overdue_pass_whose_rules_land_during_its_snapshot_rediscovers() {
+    const TEST: &str = "w13_an_overdue_pass_whose_rules_land_during_its_snapshot_rediscovers";
+    let Some(address) = in_child(TEST) else {
+        return run_in_child(TEST, Some(W13_RULES)).await;
+    };
+    let agents = Arc::new(Mutex::new(Vec::new()));
+    let (held_tx, held_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let (_iwd, calls) = fake_iwd(
+        &address,
+        Script {
+            station: station_props("connected"),
+            networks: vec![(HOME_NET, "home")],
+            agents: Some(agents.clone()),
+            // The first read is the first pass's; the second, the pass the
+            // reconnect sends the pump back to.
+            hold: Some(Hold {
+                nth: 2,
+                held: held_tx,
+                release: release_rx,
+            }),
+            ..Script::default()
+        },
+    )
+    .await;
+    let seen = monitor(&address).await;
+    let watcher = spawn_watcher();
+    w13_until("the first registration", BUDGET, || {
+        !agents.lock().expect("agents").is_empty()
+    })
+    .await;
+    let old_name = agents.lock().expect("agents")[0].clone();
+
+    // The reconnect, onto a connection whose whole quota is spent.
+    let replacement = hytte_bus::test_support::connect(&address)
+        .await
+        .expect("build the replacement connection");
+    let new_name = replacement
+        .unique_name()
+        .expect("the replacement's unique name")
+        .to_string();
+    assert_ne!(new_name, old_name, "the reconnect brings a new unique name");
+    let fillers = w13_use_up_quota(&replacement, W13_RULES).await;
+    let snapshots = w13_count(&calls, "GetManagedObjects", "/");
+    hytte_bus::test_support::pooled(hytte_bus::BusKind::System)
+        .install_fresh_connection_for_test(replacement)
+        .await;
+
+    // The first re-check registers, iwd takes it fresh, the pump goes back
+    // to discovery: its rules refused, it waits out the deadline, takes the
+    // snapshot, and its network read is held.
+    tokio::time::timeout(crate::wifi::RULE_RECHECK.after(0) + BUDGET, held_rx)
+        .await
+        .expect("the second pass never reached its network read")
+        .expect("the fake dropped its hold");
+    assert_eq!(
+        w13_count(&calls, "GetManagedObjects", "/"),
+        snapshots + 1,
+        "the pass did not hold the one rediscovery's network read"
+    );
+
+    // Room again: the rules land, the pump not yet running. Each of the
+    // pass's three rules is asked for again once the fillers are gone, so
+    // wait for all three, then let the broker answer.
+    let adds = |member: &str| {
+        seen.lock()
+            .expect("seen")
+            .iter()
+            .filter(|c| c.starts_with("org.freedesktop.DBus AddMatch") && c.contains(member))
+            .count()
+    };
+    let before = (
+        adds("NameOwnerChanged"),
+        adds("InterfacesAdded"),
+        adds("InterfacesRemoved"),
+    );
+    for filler in fillers {
+        tokio::time::timeout(BUDGET, zbus::AsyncDrop::async_drop(filler))
+            .await
+            .expect("a filler's RemoveMatch");
+    }
+    w13_until(
+        "the three discovery rules asked for again",
+        Duration::from_secs(30) + BUDGET,
+        || {
+            adds("NameOwnerChanged") > before.0
+                && adds("InterfacesAdded") > before.1
+                && adds("InterfacesRemoved") > before.2
+        },
+    )
+    .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    release_tx.send(()).expect("the fake is waiting");
+
+    w13_until(
+        "a rediscovery after the overdue pass's rules landed during its snapshot",
+        BUDGET,
+        || w13_count(&calls, "GetManagedObjects", "/") > snapshots + 1,
+    )
+    .await;
+    watcher.task.abort();
+    println!("{CHILD_OK} {}", test_name(TEST));
+}

@@ -12,6 +12,11 @@
 //! line is written by the time the call's answer is in. Nothing here reaches
 //! the host's buses.
 //!
+//! Some brokers cap the match rules each connection may add, which is how a
+//! test makes the bus refuse the agent's owner rule: for good (a cap of 0),
+//! or only on the connection a reconnect brings (a cap of 1 and a filler
+//! spending the new connection's rule, #1710).
+//!
 //! Run with:
 //!
 //! ```sh
@@ -40,6 +45,12 @@ const CHILD_OK: &str = "HYTTE_BLUEZ_AGENT_REAL_BUS_OK";
 
 /// Upper bound on any one wait: a liveness guard, not a latency assertion.
 const BUDGET: Duration = Duration::from_secs(30);
+
+/// Upper bound on a refused rule landing once the broker has room. The
+/// subscription task retries on `hytte-bus`'s ramp, whose ceiling is 30 s, so
+/// the attempt that lands can come that long after the room does; [`BUDGET`]
+/// on top of it is the guard.
+const LANDING: Duration = Duration::from_secs(30).saturating_add(BUDGET);
 
 /// Upper bound on a whole child process.
 const CHILD_BUDGET: Duration = Duration::from_mins(2);
@@ -200,7 +211,7 @@ async fn plain_call_to_bluez() -> Result<String, hytte_bus::BusError> {
         .await
 }
 
-fn no_owner(answer: &Result<(), hytte_bus::BusError>) -> bool {
+fn no_owner<T>(answer: &Result<T, hytte_bus::BusError>) -> bool {
     matches!(answer, Err(e) if e.is_no_owner())
 }
 
@@ -209,6 +220,11 @@ fn no_owner(answer: &Result<(), hytte_bus::BusError>) -> bool {
 /// A connection owning `org.bluez` that answers `AgentManager1`'s two calls.
 /// With `leave_on_register` it gives the name up on `RegisterAgent`, before
 /// it answers it: bluetoothd exiting between the agent's two calls.
+///
+/// Like bluetoothd it answers a second `RegisterAgent` from a unique name it
+/// already took one from with `org.bluez.Error.AlreadyExists`
+/// (`register_agent`, `src/agent.c`), and unlike it, it keeps every caller's
+/// agent when the caller's connection goes.
 struct FakeBluez {
     conn: zbus::Connection,
     /// The `AgentManager1` members it was sent, in order, each with the
@@ -275,12 +291,23 @@ async fn serve_agent_manager(address: &str, leave_on_register: bool) -> FakeBlue
                 continue;
             }
             let sender = hdr.sender().map(ToString::to_string).unwrap_or_default();
-            task_calls
-                .lock()
-                .expect("calls")
-                .push((member.clone(), sender));
+            let held = {
+                let mut calls = task_calls.lock().expect("calls");
+                let held = member == "RegisterAgent"
+                    && calls
+                        .iter()
+                        .any(|(m, s)| m == "RegisterAgent" && *s == sender);
+                calls.push((member.clone(), sender));
+                held
+            };
             if leave_on_register && member == "RegisterAgent" {
                 let _ = task_conn.release_name("org.bluez").await;
+            }
+            if held {
+                let _ = task_conn
+                    .reply_error(&hdr, "org.bluez.Error.AlreadyExists", &"Already Exists")
+                    .await;
+                continue;
             }
             let _ = task_conn.reply(&hdr, &()).await;
         }
@@ -317,6 +344,45 @@ impl FakeBluez {
         }
         senders
     }
+
+    /// How many registrations `name` finished: the `RequestDefaultAgent`s it
+    /// sent, which the agent sends only after a `RegisterAgent` that was
+    /// taken or already held.
+    fn registrations_from(&self, name: &str) -> usize {
+        self.calls
+            .lock()
+            .expect("calls")
+            .iter()
+            .filter(|(member, sender)| member == "RequestDefaultAgent" && sender == name)
+            .count()
+    }
+}
+
+/// Spend `conn`'s one match rule on a filler, and check a second rule is
+/// refused, as `hytte-bus`'s `tests/rule_lost.rs` does: a rule with a member
+/// nothing emits, distinct from any the shell adds, since zbus sends one
+/// `AddMatch` per distinct rule per connection. That the filler lands is how
+/// a test knows `conn` started with no rule of its own; that the second is
+/// refused, that the broker enforces the quota.
+async fn use_up_quota(conn: &zbus::Connection) -> zbus::MessageStream {
+    let rule = |member: &str| {
+        format!("type='signal',interface='mov.vibec0re.test.Filler',member='{member}'")
+    };
+    let filler = zbus::MessageStream::for_match_rule(rule("Filler").as_str(), conn, None)
+        .await
+        .unwrap_or_else(|e| {
+            panic!(
+                "the filler was refused ({e}): the replacement connection did not start \
+                 with an empty quota"
+            )
+        });
+    assert!(
+        zbus::MessageStream::for_match_rule(rule("Overflow").as_str(), conn, None)
+            .await
+            .is_err(),
+        "a second rule was accepted, so the broker is not enforcing the quota"
+    );
+    filler
 }
 
 /// Wait until `done` holds, polling: a liveness guard bounded by [`BUDGET`].
@@ -747,6 +813,169 @@ async fn on_a_bus_that_refuses_the_owner_rule_a_reconnect_registers_the_agent_ag
         "registered again {took:?} after the reconnect: not at the first re-check"
     );
     assert_the_rule_was_refused(&owner_sub).await;
+    assert_eq!(activations(), 0, "nothing was started on the way");
+    registering.abort();
+    println!("{CHILD_OK} {}", test_name(TEST));
+}
+
+/// `register_agent_once` tells a registration bluetoothd takes fresh from one
+/// it already holds (#1710 item 2), which is what lets a repeat that a
+/// bluetoothd that took over since takes fresh be said at `info!`. The
+/// scripted bluetoothd answers a second `RegisterAgent` from the same unique
+/// name `AlreadyExists`, as bluetoothd does, and `RequestDefaultAgent` still
+/// follows it, as it always has.
+///
+/// **Falsification:** read `AlreadyExists` as a fresh registration in
+/// `register_agent_once` and the second answer is `Fresh`; return before
+/// `RequestDefaultAgent` on it and the calls stop at the second
+/// `RegisterAgent`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_registration_bluetoothd_already_holds_is_told_from_a_fresh_one() {
+    const TEST: &str = "a_registration_bluetoothd_already_holds_is_told_from_a_fresh_one";
+    let Some(address) = in_child(TEST) else {
+        return run_in_child(TEST, None).await;
+    };
+
+    let fake = fake_bluez(&address, false).await;
+    let first = super::register_agent_once().await;
+    let again = super::register_agent_once().await;
+    assert_eq!(
+        first.as_ref().ok(),
+        Some(&super::Registered::Fresh),
+        "the first registration: {first:?}"
+    );
+    assert_eq!(
+        again.as_ref().ok(),
+        Some(&super::Registered::Held),
+        "the one bluetoothd already holds: {again:?}"
+    );
+    assert_eq!(
+        fake.calls(),
+        [
+            "RegisterAgent",
+            "RequestDefaultAgent",
+            "RegisterAgent",
+            "RequestDefaultAgent"
+        ],
+        "RequestDefaultAgent follows both"
+    );
+    assert_eq!(activations(), 0, "nothing was started on the way");
+    println!("{CHILD_OK} {}", test_name(TEST));
+}
+
+/// **The #1710 case on a real broker.** The owner rule is in, a reconnect
+/// of the shell's own system-bus connection costs it, and the broker refuses
+/// it on the new connection. bluetoothd keys agents by the caller's unique
+/// name and drops one whose connection goes, so the agent has to be
+/// registered again from the new name, and with the rule out no owner change
+/// and no `Resubscribed` marker comes to ask for that. The loop sees the rule
+/// go (`SignalSubscription::unsubscribed`, through `RuleWatch`) and goes back
+/// to its re-check timer, whose first re-check registers from the new
+/// connection. Once the broker has room again, the rule lands behind its
+/// marker, and the marker registers again. Until #1710 the first
+/// registration from the new name was the marker's, and against a quota
+/// that never frees there was none.
+///
+/// **How the broker refuses only the new connection's rule.** It allows one
+/// match rule per connection, which is what the owner subscription costs: a
+/// subscription to `org.freedesktop.DBus` itself is one rule, where one to
+/// any other well-known name is two, zbus adding a rule of its own to follow
+/// the owner (measured in `hytte-bus`'s `tests/rule_lost.rs`). The scripted
+/// bluetoothd takes `org.bluez` without a rule
+/// ([`fake_bluez_without_rules`]), and the calls the agent makes add none.
+/// The replacement connection is built the way the supervisor builds one,
+/// and its one rule is spent on a filler ([`use_up_quota`]) before it is
+/// installed where the supervisor installs one. The hook drops the pool.s lock before it
+/// bumps the epoch, but the connection is swapped first, so the rebuild the
+/// epoch starts can only find the new connection, and be refused there; no
+/// failed attempt on a dead connection comes in between.
+///
+/// **Falsification:** remove the loss arm from `agent_loop`'s wait with the
+/// rule in, and the new connection never registers while the filler is
+/// held.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rule_lost_on_a_reconnect_and_refused_is_rechecked_from_the_new_connection() {
+    const TEST: &str =
+        "a_rule_lost_on_a_reconnect_and_refused_is_rechecked_from_the_new_connection";
+    let Some(address) = in_child(TEST) else {
+        return run_in_child(TEST, Some(1)).await;
+    };
+
+    // bluetoothd is running when the shell starts, and the rule is in before
+    // the loop starts, so the start-up registration goes out with it in and
+    // the loop then waits with the rule in.
+    let fake = fake_bluez_without_rules(&address).await;
+    let owner_sub = crate::bluetooth::devices::name_owner_changed();
+    tokio::time::timeout(BUDGET, owner_sub.subscribed())
+        .await
+        .expect("the broker installs the owner rule on the first connection");
+    let registering = {
+        let owner_sub = owner_sub.clone();
+        tokio::spawn(async move {
+            let mut owner_items = owner_sub.items();
+            super::agent_loop(
+                &owner_sub,
+                &mut owner_items,
+                super::register_agent_once,
+                crate::bluetooth::devices::bluez_has_owner,
+                crate::wifi::nm_registrar::REGISTER_RETRY,
+            )
+            .await;
+        })
+    };
+    until("the start-up registration", || {
+        fake.registered_from().len() == 1
+    })
+    .await;
+    let old_name = fake.registered_from()[0].clone();
+
+    // The reconnect, onto a connection whose quota is spent.
+    let replacement = hytte_bus::test_support::connect(&address)
+        .await
+        .expect("build the replacement connection");
+    let new_name = replacement
+        .unique_name()
+        .expect("the replacement's unique name")
+        .to_string();
+    assert_ne!(new_name, old_name, "the reconnect brings a new unique name");
+    let filler = use_up_quota(&replacement).await;
+    let swapped = tokio::time::Instant::now();
+    hytte_bus::test_support::pooled(hytte_bus::BusKind::System)
+        .install_fresh_connection_for_test(replacement)
+        .await;
+    tokio::time::timeout(BUDGET, owner_sub.unsubscribed())
+        .await
+        .expect("the owner rule never read as gone after the reconnect");
+
+    // The first re-check registers from the new connection.
+    until("the agent registered from the new connection", || {
+        fake.registrations_from(&new_name) >= 1
+    })
+    .await;
+    let took = swapped.elapsed();
+    assert!(
+        took < super::RULE_RECHECK.first + Duration::from_secs(5),
+        "registered from the new connection {took:?} after the reconnect: not at the first \
+         re-check"
+    );
+    assert!(
+        !owner_sub.is_subscribed(),
+        "the broker installed the owner rule on the new connection, so this test shows nothing"
+    );
+
+    // The broker has room again: the rule lands behind its marker, and the
+    // marker registers.
+    let before = fake.registrations_from(&new_name);
+    tokio::time::timeout(BUDGET, zbus::AsyncDrop::async_drop(filler))
+        .await
+        .expect("the filler's RemoveMatch");
+    tokio::time::timeout(LANDING, owner_sub.subscribed())
+        .await
+        .expect("the owner rule never landed once the broker had room");
+    until("the marker's registration once the rule is back", || {
+        fake.registrations_from(&new_name) > before
+    })
+    .await;
     assert_eq!(activations(), 0, "nothing was started on the way");
     registering.abort();
     println!("{CHILD_OK} {}", test_name(TEST));

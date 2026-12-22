@@ -11,10 +11,14 @@
 //! [`subscribe_then_snapshot`] serves every site where the read comes after
 //! one wait and nothing else may go on meanwhile: `bluetooth`'s `listen` (its
 //! owner subscription, then the snapshot) and its `wait_for_bluez` (the owner
-//! subscription, then `NameHasOwner`). `wifi`'s `open_discovery` has an
-//! extra step between the receivers and the wait, so it orders its own. Three
-//! sites must go on meanwhile, so they wait beside their work rather than
-//! before it:
+//! subscription, then `NameHasOwner`), and `networkd`'s two watches,
+//! `takeover_reading` and `fallback_reading` (the owner subscription, then
+//! networkd's links). The networkd watches hand it an `OwnerRule`, whose wait
+//! gives up after `NETWORKD_RECHECK` and reads without the rule, and which
+//! takes a rule that lands later as a hole (#1713 review, LOW-3). `wifi`'s
+//! `open_discovery` has an extra step between the receivers and the wait, so
+//! it orders its own. Three sites must go on meanwhile, so they wait beside
+//! their work rather than before it:
 //!
 //! - the iwd station's subscription is waited for by `wifi`'s event pump, as
 //!   one of its arms, so the network read and the agent registration do not
@@ -23,13 +27,23 @@
 //!   for its owner subscription beside the owner stream (`agent_loop`), so a
 //!   rule the bus refuses cannot keep a running bluetoothd without an agent
 //!   (#1680). A registration that went out before the rule was in is made
-//!   again once it is, and on a timer while it is not (#1707 review);
+//!   again once it is, and on a timer while it is not (#1707 review). It
+//!   takes the subscription as a [`RuleWatch`], so it also sees the rule go:
+//!   a rule lost with a reconnect of the shell's own connection and refused
+//!   on the new one puts it back on that timer until the rule is back
+//!   (#1710);
 //! - `bluetooth`'s fold reads bluetoothd's owner while it waits for its three
 //!   top-level rules, then arms its resync (`arm_once_subscribed`), so a rule
 //!   the bus refuses cannot hide bluetoothd's exit (#1647 second review).
-//!   That wait is the one with a deadline: past it the resync is armed
-//!   without the missing rule, and once more when the rule lands (#1651
-//!   review).
+//!   That wait has a deadline, as the networkd watches' does: past it the
+//!   resync is armed without the missing rule, and once more when the rule
+//!   lands (#1651 review).
+//!
+//! A [`Handshake`] says when the rule is in, not when it goes: a consumer
+//! that has seen it resolve is told nothing by it, or by the item stream,
+//! when a reconnect costs the rule and the bus refuses it on the new
+//! connection. [`RuleWatch`] adds that edge, for a consumer with a fallback
+//! to switch on while the rule is out.
 
 use hytte_bus::SignalSubscription;
 
@@ -44,6 +58,46 @@ pub(crate) trait Handshake {
 impl Handshake for SignalSubscription {
     fn subscribed(&self) -> impl Future<Output = ()> {
         SignalSubscription::subscribed(self)
+    }
+}
+
+/// A [`Handshake`] that also says when its match rule is **not** installed
+/// (#1710): before the first `AddMatch` is answered, and from the moment a
+/// reconnect of this process's own connection costs the rule until the bus
+/// installs it again, through every rebuild it refuses on the way.
+///
+/// Both are the current state, not a history. The rule for a consumer, from
+/// the #1710 design: losing the rule switches on the fallback it already has
+/// for a bus that tells it nothing (a re-check timer, a question), and is not
+/// itself a hole to re-read. Owner changes made while it is out are covered
+/// by the `Resubscribed` marker queued ahead of its return, or by the
+/// fallback if it never returns.
+pub(crate) trait RuleWatch: Handshake {
+    /// Resolves while no match rule is installed. See
+    /// [`SignalSubscription::unsubscribed`].
+    ///
+    /// Level-triggered: it resolves at once for as long as the rule is out,
+    /// so a loop that has seen it resolve does not arm it again until the
+    /// rule is back ([`Handshake::subscribed`] resolved, or
+    /// [`Self::is_subscribed`] reads `true`), or it spins for the whole
+    /// outage (the "In a loop" section of
+    /// [`SignalSubscription::unsubscribed`]).
+    fn unsubscribed(&self) -> impl Future<Output = ()>;
+
+    /// Whether the match rule is installed now, read without waiting. See
+    /// [`SignalSubscription::is_subscribed`]: unlike polling one of the two
+    /// futures once, it has no cooperative budget to spend, so a rule that
+    /// is in never reads as one that is not.
+    fn is_subscribed(&self) -> bool;
+}
+
+impl RuleWatch for SignalSubscription {
+    fn unsubscribed(&self) -> impl Future<Output = ()> {
+        SignalSubscription::unsubscribed(self)
+    }
+
+    fn is_subscribed(&self) -> bool {
+        SignalSubscription::is_subscribed(self)
     }
 }
 

@@ -2821,17 +2821,21 @@ mod tests {
     /// The late first landing checks even when no question was answered,
     /// since the check is what notices a reconnect while the rule was out.
     /// It asks no question then, with no answer to compare one with. No
-    /// marker comes, so the next ordinary reconnect renews.
+    /// marker comes, so the landing stands for it and owes nothing after:
+    /// a `Lagged` with the rule in renews, as on a healthy bus, and so does
+    /// the next ordinary reconnect.
     ///
     /// **Falsification:** gate the landing's check on an answered question
     /// and the 25 s wake is missing; leave the check owed past the landing
-    /// and the 101 s wake is a check.
+    /// and the 50 s wake is a check (the 101 s one is the loss arm's to
+    /// reset, `the_next_loss_starts_with_a_renewal_…`).
     #[tokio::test(start_paused = true)]
     async fn a_late_first_landing_checks_with_no_answer_and_owes_nothing() {
         let (seen, _) = follow(
             false,
             vec![
                 Step::Rule(25, true),
+                Step::Item(50, SignalItem::Lagged { skipped: 1 }),
                 Step::Rule(100, false),
                 Step::Item(101, SignalItem::Resubscribed),
                 Step::Rule(101, true),
@@ -2841,13 +2845,17 @@ mod tests {
         )
         .await;
         assert_eq!(seen.asked, [10, 20]);
-        assert_eq!(seen.handled, [(101, DaemonChange::Hole)]);
+        assert_eq!(
+            seen.handled,
+            [(50, DaemonChange::Hole), (101, DaemonChange::Hole)]
+        );
         assert_eq!(
             seen.woke,
             [
                 (10, Ask::Check),
                 (20, Ask::Check),
                 (25, Ask::Check),
+                (50, Ask::Renew),
                 (101, Ask::Renew)
             ]
         );

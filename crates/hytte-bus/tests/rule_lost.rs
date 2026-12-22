@@ -222,8 +222,11 @@ where
     loop {
         match next_item(items, &what).await {
             SignalItem::Event(evt) => {
-                let (changed, _old, _new): (String, String, String) =
-                    evt.body.body().deserialize().expect("decode NameOwnerChanged");
+                let (changed, _old, _new): (String, String, String) = evt
+                    .body
+                    .body()
+                    .deserialize()
+                    .expect("decode NameOwnerChanged");
                 if changed == name {
                     return;
                 }
@@ -289,7 +292,10 @@ where
         "the rebuild's Resubscribed marker must be queued by the time subscribed() resolves, \
          ahead of anything else; got {queued:?}"
     );
-    assert!(sub.is_subscribed(), "is_subscribed() read false once the rebuild landed");
+    assert!(
+        sub.is_subscribed(),
+        "is_subscribed() read false once the rebuild landed"
+    );
     assert!(
         tokio::task::unconstrained(sub.unsubscribed())
             .now_or_never()
@@ -329,7 +335,10 @@ async fn a_rule_refused_after_a_reconnect_reads_as_unsubscribed_until_it_lands()
         .build()
         .await
         .expect("build the peer connection");
-    let dest = peer.unique_name().expect("the peer's unique name").to_string();
+    let dest = peer
+        .unique_name()
+        .expect("the peer's unique name")
+        .to_string();
     let emit = async |value: u32| {
         peer.emit_signal(None::<&str>, PATH, IFACE, "Ping", &value)
             .await
@@ -344,14 +353,20 @@ async fn a_rule_refused_after_a_reconnect_reads_as_unsubscribed_until_it_lands()
         .start();
     let mut items = sub.items();
     within("the first subscribed()", sub.subscribed()).await;
-    assert!(sub.is_subscribed(), "is_subscribed() read false with the rule in");
+    assert!(
+        sub.is_subscribed(),
+        "is_subscribed() read false with the rule in"
+    );
     let mut gone = std::pin::pin!(sub.unsubscribed());
     assert!(
         gone.as_mut().now_or_never().is_none(),
         "unsubscribed() resolved with the rule in"
     );
     emit(1).await;
-    assert_eq!(next_value(&mut items, "the emission with the rule in").await, 1);
+    assert_eq!(
+        next_value(&mut items, "the emission with the rule in").await,
+        1
+    );
 
     // 2. Install a replacement whose quota is used up.
     let conn_b = connect(&guard.address).await;
@@ -361,7 +376,10 @@ async fn a_rule_refused_after_a_reconnect_reads_as_unsubscribed_until_it_lands()
     // 3. The rule reads as gone, and the rebuild was refused: the task's line
     // for it names this destination.
     within("unsubscribed() after the reconnect", gone).await;
-    assert!(!sub.is_subscribed(), "is_subscribed() read true after the reconnect");
+    assert!(
+        !sub.is_subscribed(),
+        "is_subscribed() read true after the reconnect"
+    );
     let line = refusal_for(&dest).await;
     assert!(line.contains(COULD_NOT), "{line}");
 
@@ -413,7 +431,10 @@ async fn a_rule_refused_after_a_real_daemon_restart_reads_as_unsubscribed_until_
         .start();
     let mut items = sub.items();
     within("the first subscribed()", sub.subscribed()).await;
-    assert!(sub.is_subscribed(), "is_subscribed() read false with the rule in");
+    assert!(
+        sub.is_subscribed(),
+        "is_subscribed() read false with the rule in"
+    );
     let mut gone = std::pin::pin!(sub.unsubscribed());
     assert!(
         gone.as_mut().now_or_never().is_none(),
@@ -426,7 +447,10 @@ async fn a_rule_refused_after_a_real_daemon_restart_reads_as_unsubscribed_until_
     // stream ends.
     let (conn_b, guard_b) = restart_on_same_address(guard_a).await;
     within("unsubscribed() after the daemon died", gone).await;
-    assert!(!sub.is_subscribed(), "is_subscribed() read true after the daemon died");
+    assert!(
+        !sub.is_subscribed(),
+        "is_subscribed() read true after the daemon died"
+    );
 
     // 3. The replacement, its quota used up, goes in where the supervisor
     // would put it, and the rebuild on it is refused.

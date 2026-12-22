@@ -977,7 +977,10 @@ mod tests {
             "the publisher was not held at the handshake, so this test proved nothing about \
              the order"
         );
-        assert!(*live.borrow(), "the rebuild must count as subscribed once it is let through");
+        assert!(
+            *live.borrow(),
+            "the rebuild must count as subscribed once it is let through"
+        );
 
         // The first subscription has no history to have missed: no marker.
         live.send_replace(false);

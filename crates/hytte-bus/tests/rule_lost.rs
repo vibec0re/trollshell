@@ -10,27 +10,28 @@
 //! consumer that has already seen it resolve never asks again. These tests
 //! hold the other edge to that sequence against a real `dbus-daemon`.
 //!
-//! **How the bus is made to refuse only the rebuild.** The broker gets a
-//! per-connection `max_match_rules_per_connection` quota exactly as large as
-//! the subscription needs, so the first connection takes the rule. The
-//! replacement connection has its whole quota spent on fillers before it is
-//! installed: rules nothing listens to, each with its own member, because
-//! zbus sends one `AddMatch` per distinct rule per connection. `fill_quota`
-//! asserts that every filler lands and that one more is refused, which is how
-//! the test knows the replacement started with no rule of its own and that
-//! the quota applies. Releasing the fillers goes through
-//! [`zbus::AsyncDrop::async_drop`], which waits for the `RemoveMatch` reply. A
-//! plain `drop` only queues it.
+//! **How the bus is made to refuse only the rebuild.** The broker allows one
+//! match rule per connection (`max_match_rules_per_connection`), which is
+//! what each subscription here costs, so the first connection takes the rule.
+//! The replacement connection has its one rule spent on a filler before it is
+//! installed: a rule with a member nothing emits, distinct from the
+//! subscription's because zbus sends one `AddMatch` per distinct rule per
+//! connection. `use_up_quota` asserts that the filler lands and that a second
+//! rule is refused, which is how the test knows the replacement started with
+//! no rule of its own and that the quota applies. Releasing the filler goes
+//! through [`zbus::AsyncDrop::async_drop`], which waits for the `RemoveMatch`
+//! reply. A plain `drop` only queues it.
 //!
-//! **What a subscription costs.** It depends on the destination. zbus resolves
-//! a well-known destination's owner through a `NameOwnerChanged` rule of its
-//! own, added before the signal's, so a subscription to one costs two rules
-//! (`zbus-6.6.0/src/proxy/mod.rs:1197-1290`). A unique-name destination costs
-//! one. That is why the first test listens to a peer by its unique name, under
-//! a quota of 1, and the second, which listens to the bus itself as the
-//! shell's `NameOwnerChanged` watches do, runs under a quota of 2. A peer that
-//! owned a well-known name would not fit under a quota of 1 at all: zbus adds
-//! a `NameAcquired` and a `NameLost` rule to request it.
+//! **What a subscription costs.** Measured under a quota of 3, with fillers
+//! counting what is left: a subscription to the bus's own
+//! `org.freedesktop.DBus` costs one rule, and so does one to a unique name. A
+//! subscription to any other well-known name costs two, because zbus first
+//! adds a `NameOwnerChanged` rule of its own to resolve the owner
+//! (`zbus-6.6.0/src/proxy/mod.rs:1197-1290`). Owning a well-known name costs
+//! two as well (a `NameAcquired` and a `NameLost` rule, `connection/mod.rs:930-937`),
+//! and a fresh connection holds none. That is why the first test listens to
+//! its peer by the peer's unique name: under a quota of 1, a peer that owned a
+//! name could not get one, and a subscription to that name would not fit.
 //!
 //! The refusal itself is read off the subscription task's log line, the only
 //! place it shows from outside the crate. The capture is a process-global
@@ -148,44 +149,40 @@ async fn refusal_for(dest: &str) -> String {
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
-/// A broker config allowing `n` match rules per connection.
-fn quota(n: usize) -> String {
-    format!("<limit name=\"max_match_rules_per_connection\">{n}</limit>")
-}
+/// The broker config both tests run under: one match rule per connection,
+/// what each test's subscription costs (see the module doc).
+const ONE_RULE: &str = "<limit name=\"max_match_rules_per_connection\">1</limit>";
 
-/// Spend all `quota` of `conn`'s match rules on fillers, and check one more
-/// is refused. See the module doc.
-async fn fill_quota(conn: &zbus::Connection, quota: usize) -> Vec<zbus::MessageStream> {
-    let rule = |i: usize| {
-        format!("type='signal',interface='mov.vibec0re.test.Filler',member='Filler{i}'")
+/// Spend `conn`'s one match rule on a filler, and check a second rule is
+/// refused. See the module doc.
+async fn use_up_quota(conn: &zbus::Connection) -> zbus::MessageStream {
+    let rule = |member: &str| {
+        format!("type='signal',interface='mov.vibec0re.test.Filler',member='{member}'")
     };
-    let mut fillers = Vec::with_capacity(quota);
-    for i in 0..quota {
-        let filler = zbus::MessageStream::for_match_rule(rule(i).as_str(), conn, None)
-            .await
-            .unwrap_or_else(|e| {
-                panic!(
-                    "filler {} of {quota} was refused ({e}): the replacement connection did \
-                     not start with an empty quota",
-                    i + 1
-                )
-            });
-        fillers.push(filler);
-    }
+    let filler = zbus::MessageStream::for_match_rule(rule("Filler").as_str(), conn, None)
+        .await
+        .unwrap_or_else(|e| {
+            panic!(
+                "the filler was refused ({e}): the replacement connection did not start \
+                 with an empty quota"
+            )
+        });
     assert!(
-        zbus::MessageStream::for_match_rule(rule(quota).as_str(), conn, None)
+        zbus::MessageStream::for_match_rule(rule("Overflow").as_str(), conn, None)
             .await
             .is_err(),
-        "a rule past the quota was accepted, so the broker is not enforcing it"
+        "a second rule was accepted, so the broker is not enforcing the quota"
     );
-    fillers
+    filler
 }
 
-/// Give `fillers`' rules back, waiting until the broker has removed each.
-async fn release(fillers: Vec<zbus::MessageStream>) {
-    for filler in fillers {
-        within("the filler's RemoveMatch", zbus::AsyncDrop::async_drop(filler)).await;
-    }
+/// Give the filler's rule back, waiting until the broker has removed it.
+async fn release(filler: zbus::MessageStream) {
+    within(
+        "the filler's RemoveMatch",
+        zbus::AsyncDrop::async_drop(filler),
+    )
+    .await;
 }
 
 async fn within<F: Future>(what: &str, fut: F) -> F::Output {
@@ -272,6 +269,12 @@ where
 /// Step 6 of both tests: the rebuild has landed. `subscribed()` resolves,
 /// the rebuild's marker is already queued when it does, and the state reads
 /// subscribed again.
+///
+/// This cannot see the two writes behind it swapped (the handshake before the
+/// marker): the task makes them with no await in between, so by the time this
+/// thread wakes the marker is there either way. `signals.rs`'s
+/// `the_marker_is_queued_before_the_rebuild_counts_as_subscribed` pins that
+/// order by stopping the writer between the two.
 async fn assert_landed<S>(sub: &SignalSubscription, items: &mut S)
 where
     S: Stream<Item = SignalItem> + Unpin,
@@ -318,7 +321,7 @@ where
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rule_refused_after_a_reconnect_reads_as_unsubscribed_until_it_lands() {
     install_capture();
-    let (conn_a, guard) = ephemeral_bus_configured(&quota(1)).await;
+    let (conn_a, guard) = ephemeral_bus_configured(ONE_RULE).await;
     let shared = SharedConnection::for_test_session(conn_a);
     // A peer with no well-known name, listened to by its unique name: one
     // rule, and the peer itself needs none (see the module doc).
@@ -352,7 +355,7 @@ async fn a_rule_refused_after_a_reconnect_reads_as_unsubscribed_until_it_lands()
 
     // 2. Install a replacement whose quota is used up.
     let conn_b = connect(&guard.address).await;
-    let fillers = fill_quota(&conn_b, 1).await;
+    let filler = use_up_quota(&conn_b).await;
     shared.install_fresh_connection_for_test(conn_b).await;
 
     // 3. The rule reads as gone, and the rebuild was refused: the task's line
@@ -368,7 +371,7 @@ async fn a_rule_refused_after_a_reconnect_reads_as_unsubscribed_until_it_lands()
     assert_outage(&sub, &mut items).await;
 
     // 5. Give the quota room.
-    release(fillers).await;
+    release(filler).await;
 
     // 6. The rule lands behind its marker, and is live: what the peer emits
     // now is delivered, and the emission made while it was out never is.
@@ -399,9 +402,7 @@ async fn a_rule_refused_after_a_reconnect_reads_as_unsubscribed_until_it_lands()
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rule_refused_after_a_real_daemon_restart_reads_as_unsubscribed_until_it_lands() {
     install_capture();
-    // Two: zbus resolves the owner of a well-known destination through a rule
-    // of its own (see the module doc).
-    let (conn_a, guard_a) = ephemeral_bus_configured(&quota(2)).await;
+    let (conn_a, guard_a) = ephemeral_bus_configured(ONE_RULE).await;
     let shared = SharedConnection::for_test_session(conn_a);
 
     // 1. Subscribe and see it in.
@@ -429,7 +430,7 @@ async fn a_rule_refused_after_a_real_daemon_restart_reads_as_unsubscribed_until_
 
     // 3. The replacement, its quota used up, goes in where the supervisor
     // would put it, and the rebuild on it is refused.
-    let fillers = fill_quota(&conn_b, 2).await;
+    let filler = use_up_quota(&conn_b).await;
     shared.install_fresh_connection_for_test(conn_b).await;
     let line = refusal_for(BUS).await;
     assert!(line.contains(COULD_NOT), "{line}");
@@ -446,7 +447,7 @@ async fn a_rule_refused_after_a_real_daemon_restart_reads_as_unsubscribed_until_
     assert_outage(&sub, &mut items).await;
 
     // 5. Give the quota room.
-    release(fillers).await;
+    release(filler).await;
 
     // 6. The rule lands behind its marker, and is live.
     assert_landed(&sub, &mut items).await;

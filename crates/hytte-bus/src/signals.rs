@@ -569,6 +569,38 @@ async fn drain_signal_stream(
     }
 }
 
+/// Publish a subscribe that succeeded: a rebuild's
+/// [`SignalItem::Resubscribed`] marker first, then the handshake.
+///
+/// The marker tells consumers the subscription behind them is a new one, so a
+/// fold over emissions can re-read the state it was tracking (#1173). It goes
+/// out after the subscribe succeeded and before any event from it is pushed,
+/// so the marker and the events it precedes are one ordered sequence on one
+/// channel. Never on the first subscription (`rebuild` false): there is no
+/// history to have missed. `send` failing means nobody is listening, which is
+/// fine.
+///
+/// The handshake (#1551): `receive_signal` has returned, so the bus has
+/// answered the `AddMatch` and the stream exists. After the marker, so a
+/// receiver that waits on [`SignalSubscription::subscribed`] across a rebuild
+/// already has its `Resubscribed` queued when the wait ends.
+///
+/// The two writes have no await between them, so a reader on another thread
+/// sees both long before it could catch one without the other, and no test
+/// against a bus can tell the two orders apart. That is why this is a
+/// function of its own: `the_marker_is_queued_before_the_rebuild_counts_as_subscribed`
+/// stops it between the two writes.
+fn publish_installed(
+    tx: &tokio::sync::broadcast::Sender<Arc<SignalItem>>,
+    live: &tokio::sync::watch::Sender<bool>,
+    rebuild: bool,
+) {
+    if rebuild {
+        let _ = tx.send(Arc::new(SignalItem::Resubscribed));
+    }
+    live.send_replace(true);
+}
+
 async fn run_subscription(ctx: RunCtx) {
     let RunCtx {
         shared,
@@ -652,24 +684,10 @@ async fn run_subscription(ctx: RunCtx) {
         let stream = match stream_result {
             Ok(s) => {
                 failures.reset();
-                // Tell consumers the subscription behind them is a new one, so
-                // a fold over emissions can re-read the state it was tracking
-                // (#1173). Deliberately *after* the subscribe succeeded and
-                // *before* any event from it is pushed, so the marker and the
-                // events it precedes are one ordered sequence on one channel.
-                // Never on the first subscription — there is no history to have
-                // missed. `send` failing means nobody is listening, which is
-                // fine.
-                if subscribed_before {
-                    let _ = tx.send(Arc::new(SignalItem::Resubscribed));
-                }
+                // After the subscribe succeeded and before any event from it
+                // is pushed: see `publish_installed`.
+                publish_installed(&tx, &live, subscribed_before);
                 subscribed_before = true;
-                // The handshake (#1551): `receive_signal` has returned, so the
-                // bus has answered the `AddMatch` and the stream exists. After
-                // the marker above, so a receiver that waits on
-                // `subscribed()` across a rebuild already has its
-                // `Resubscribed` queued when the wait ends.
-                live.send_replace(true);
                 s
             }
             Err(e) => {
@@ -902,5 +920,72 @@ mod tests {
 
         live.send_replace(false);
         assert_state(false, "the epoch advanced again");
+    }
+
+    /// The order `subscribed()`'s doc promises across a rebuild: the
+    /// `Resubscribed` marker is queued before the rebuild counts as subscribed
+    /// (#1551), so every receiver taken before a loss has it waiting by the
+    /// time `subscribed()` resolves again (#1710).
+    ///
+    /// `publish_installed` makes the two writes with no await between them,
+    /// so a reader on another thread sees both long before it could catch one
+    /// without the other: `tests/rule_lost.rs` stays green with them swapped.
+    /// This test stops the writer between them instead. A read guard on the
+    /// watch, held here, keeps `send_replace` from completing (tokio documents
+    /// that an outstanding borrow blocks the producer), so the publishing
+    /// thread parks at the handshake, and whatever it sent before that is
+    /// already on the channel. Nothing here touches the watch while the guard
+    /// is held, which would deadlock behind the waiting writer.
+    ///
+    /// **Falsification:** swap the two writes in `publish_installed` and the
+    /// marker never arrives while the handshake is held back.
+    #[test]
+    fn the_marker_is_queued_before_the_rebuild_counts_as_subscribed() {
+        use tokio::sync::broadcast::error::TryRecvError;
+
+        let (tx, mut rx) = broadcast::channel::<Arc<SignalItem>>(4);
+        let (live, _) = tokio::sync::watch::channel(false);
+
+        let (marker, parked) = std::thread::scope(|scope| {
+            let held = live.borrow();
+            let publisher = scope.spawn(|| super::publish_installed(&tx, &live, true));
+            // A liveness bound, not a latency one: the marker is sent as soon
+            // as the thread runs, and only a swapped order waits this out.
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            let marker = loop {
+                match rx.try_recv() {
+                    Ok(item) => break Some(item),
+                    Err(TryRecvError::Empty) if std::time::Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(_) => break None,
+                }
+            };
+            let parked = !publisher.is_finished();
+            drop(held);
+            publisher.join().expect("the publishing thread");
+            (marker, parked)
+        });
+
+        assert!(
+            matches!(marker.as_deref(), Some(SignalItem::Resubscribed)),
+            "the rebuild counted as subscribed before its Resubscribed marker was queued; got \
+             {marker:?}"
+        );
+        assert!(
+            parked,
+            "the publisher was not held at the handshake, so this test proved nothing about \
+             the order"
+        );
+        assert!(*live.borrow(), "the rebuild must count as subscribed once it is let through");
+
+        // The first subscription has no history to have missed: no marker.
+        live.send_replace(false);
+        super::publish_installed(&tx, &live, false);
+        assert!(
+            matches!(rx.try_recv(), Err(TryRecvError::Empty)),
+            "the first subscription queued a marker"
+        );
+        assert!(*live.borrow());
     }
 }

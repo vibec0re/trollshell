@@ -611,10 +611,11 @@ async fn drain_signal_stream(
 
 /// The subscription task's rule state, in a module of its own so that nothing
 /// else in this file can write it (#1735 review). The handles hold only a
-/// receiver ([`SubInner::live`]), and [`RuleState`]'s sender is private to
-/// this module, so `run_subscription` publishes through
-/// [`RuleState::publish_installed`] and [`RuleState::publish_torn_down`] or
-/// not at all. That makes the order `publish_installed` keeps the only order
+/// receiver ([`SubInner::live`]), and [`RuleState`](rule_state::RuleState)'s
+/// sender is private to this module, so `run_subscription` publishes through
+/// [`publish_installed`](rule_state::RuleState::publish_installed) and
+/// [`publish_torn_down`](rule_state::RuleState::publish_torn_down) or not at
+/// all. That makes the order `publish_installed` keeps the only order
 /// there is: a write of "installed" at its call site, ahead of the marker,
 /// does not compile, and no test against a bus could have seen it.
 mod rule_state {

@@ -330,6 +330,11 @@ struct Script {
     /// without answering: iwd exiting with that call in flight, which the
     /// bus answers `NoReply` (#1688).
     leave_on: Option<(&'static str, &'static str)>,
+    /// When given, every `RegisterAgent`'s sender is recorded here, and one
+    /// from a unique name already recorded is answered
+    /// `net.connman.iwd.AlreadyExists`, iwd's rule (`agent_register`, iwd
+    /// 3.12 `src/agent.c`) (#1710). Without it every `RegisterAgent` is taken.
+    agents: Option<Arc<Mutex<Vec<String>>>>,
 }
 
 /// The `nth` `GetOrderedNetworks` (from 1): the fake sends on `held`, then
@@ -419,6 +424,7 @@ async fn fake_iwd(address: &str, script: Script) -> (zbus::Connection, Arc<Mutex
             networks,
             mut hold,
             leave_on,
+            agents,
         } = script;
         let station = Mutex::new(station);
         let mut after_snapshot = Some(after_snapshot);
@@ -483,9 +489,7 @@ async fn fake_iwd(address: &str, script: Script) -> (zbus::Connection, Arc<Mutex
                         .collect();
                     let _ = task_conn.reply(&hdr, &ordered).await;
                 }
-                "RegisterAgent" => {
-                    let _ = task_conn.reply(&hdr, &()).await;
-                }
+                "RegisterAgent" => answer_register(&task_conn, &hdr, agents.as_deref()).await,
                 _ => {
                     let _ = task_conn
                         .reply_error(&hdr, "org.freedesktop.DBus.Error.UnknownMethod", &"no")
@@ -498,6 +502,30 @@ async fn fake_iwd(address: &str, script: Script) -> (zbus::Connection, Arc<Mutex
         .await
         .expect("own net.connman.iwd");
     (conn, calls)
+}
+
+/// The scripted iwd's answer to a `RegisterAgent`: taken, unless `agents`
+/// is given and already holds the sender, which iwd answers
+/// `net.connman.iwd.AlreadyExists` ([`Script::agents`]).
+async fn answer_register(
+    conn: &zbus::Connection,
+    hdr: &zbus::message::Header<'_>,
+    agents: Option<&Mutex<Vec<String>>>,
+) {
+    let held = agents.is_some_and(|agents| {
+        let sender = hdr.sender().map(ToString::to_string).unwrap_or_default();
+        let mut agents = agents.lock().expect("agents");
+        let held = agents.contains(&sender);
+        agents.push(sender);
+        held
+    });
+    if held {
+        let _ = conn
+            .reply_error(hdr, "net.connman.iwd.AlreadyExists", &"Already exists")
+            .await;
+    } else {
+        let _ = conn.reply(hdr, &()).await;
+    }
 }
 
 fn station_props(state: &str) -> Props {
@@ -3309,5 +3337,377 @@ async fn w12_iwd_leaving_with_a_network_read_in_flight_keeps_the_list() {
         "the broker did not count a plain call's start ({:?})",
         answer.err()
     );
+    println!("{CHILD_OK} {}", test_name(TEST));
+}
+
+// ── W13: the watcher's match rules refused (#1710) ──────────────────────────
+
+/// How many match rules the watcher's connection needs with a station and an
+/// adapter: iwd's owner (one, a subscription to `org.freedesktop.DBus`
+/// itself), the rule zbus adds to follow `net.connman.iwd`'s owner (one,
+/// shared by every subscription to iwd's name, since zbus sends one
+/// `AddMatch` per distinct rule per connection), and one each for
+/// `InterfacesAdded`, `InterfacesRemoved`, the station's and the adapter's
+/// `PropertiesChanged` (the costs measured in `hytte-bus`'s
+/// `tests/rule_lost.rs`).
+const W13_RULES: u32 = 6;
+
+/// Spend `conn`'s whole quota of `quota` rules on fillers and check one more
+/// is refused, as `hytte-bus`'s `tests/rule_lost.rs` does: rules with members
+/// nothing emits, distinct from any the shell adds. That every filler lands
+/// is how a test knows `conn` started with no rule of its own; that the next
+/// is refused, that the broker enforces the quota.
+async fn w13_use_up_quota(conn: &zbus::Connection, quota: u32) -> Vec<zbus::MessageStream> {
+    let rule = |member: &str| {
+        format!("type='signal',interface='mov.vibec0re.test.Filler',member='{member}'")
+    };
+    let mut fillers = Vec::new();
+    for n in 0..quota {
+        let filler =
+            zbus::MessageStream::for_match_rule(rule(&format!("Filler{n}")).as_str(), conn, None)
+                .await
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "filler {n} was refused ({e}): the replacement connection did not \
+                         start with an empty quota"
+                    )
+                });
+        fillers.push(filler);
+    }
+    assert!(
+        zbus::MessageStream::for_match_rule(rule("Overflow").as_str(), conn, None)
+            .await
+            .is_err(),
+        "a rule past the quota was accepted, so the broker is not enforcing it"
+    );
+    fillers
+}
+
+/// How many times `member` at `at` was called.
+fn w13_count(calls: &Mutex<Vec<String>>, member: &str, at: &str) -> usize {
+    let call = format!("{member} {at}");
+    calls
+        .lock()
+        .expect("calls")
+        .iter()
+        .filter(|c| **c == call)
+        .count()
+}
+
+/// How many `RegisterAgent`s came from `name`.
+fn w13_from(agents: &Mutex<Vec<String>>, name: &str) -> usize {
+    agents
+        .lock()
+        .expect("agents")
+        .iter()
+        .filter(|sender| *sender == name)
+        .count()
+}
+
+/// Wait until `done` holds, polling, for at most `within`.
+async fn w13_until(what: &str, within: Duration, done: impl Fn() -> bool) {
+    tokio::time::timeout(within, async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("never saw {what}"));
+}
+
+/// **The #1710 case for the iwd agent on a real broker.** Every one of the
+/// watcher's rules is in, a reconnect of the shell's own system connection
+/// costs them, and the broker refuses every one on the new connection. iwd
+/// keys the agent to the unique name it was registered from, and the
+/// reconnect brings a new one; with the rules out no `Resubscribed` marker
+/// comes to send the pump back to discovery, which registers. The pump sees
+/// the rules go, and its first re-check registers from the new connection.
+/// iwd takes it fresh, which says an owner change went unseen, so the pump
+/// rediscovers, once. Once the broker has room the rules land, the watcher
+/// rediscovers again, and the station's rule is in again. Until #1710
+/// nothing registered from the new name while the broker refused the rules.
+///
+/// The broker allows [`W13_RULES`] per connection, exactly what the watcher
+/// needs; the scripted iwd's connection takes two of its own to own its
+/// name. That the first pass read the station and the adapter again (each
+/// only once its rule is in) is the check that they all fit. The replacement
+/// connection's whole quota is spent on fillers before it is installed where
+/// the supervisor installs one, and the swap is made before the epoch moves,
+/// so every rebuild can only find the new connection, and be refused there.
+///
+/// **Falsification:** drop the pump's loss arm (`LongLived::one_goes`) and
+/// nothing registers from the new name while the fillers are held; read a
+/// fresh re-check as "registered" and no rediscovery follows it.
+#[tokio::test(flavor = "multi_thread")]
+async fn w13_a_reconnect_whose_rules_are_refused_registers_from_the_new_connection() {
+    const TEST: &str = "w13_a_reconnect_whose_rules_are_refused_registers_from_the_new_connection";
+    let Some(address) = in_child(TEST) else {
+        return run_in_child(TEST, Some(W13_RULES)).await;
+    };
+    let agents = Arc::new(Mutex::new(Vec::new()));
+    let (_iwd, calls) = fake_iwd(
+        &address,
+        Script {
+            station: station_props("connected"),
+            networks: vec![(HOME_NET, "home")],
+            agents: Some(agents.clone()),
+            ..Script::default()
+        },
+    )
+    .await;
+    let watcher = spawn_watcher();
+    let reads = || {
+        (
+            w13_count(&calls, "GetAll", STATION),
+            w13_count(&calls, "GetAll", ADAPTER),
+        )
+    };
+    w13_until(
+        "the first pass's re-reads, each made once its rule is in",
+        BUDGET,
+        || {
+            let (station, adapter) = reads();
+            station >= 1 && adapter >= 1
+        },
+    )
+    .await;
+    w13_until("the first registration", BUDGET, || {
+        !agents.lock().expect("agents").is_empty()
+    })
+    .await;
+    let old_name = agents.lock().expect("agents")[0].clone();
+
+    // The reconnect, onto a connection whose whole quota is spent.
+    let replacement = hytte_bus::test_support::connect(&address)
+        .await
+        .expect("build the replacement connection");
+    let new_name = replacement
+        .unique_name()
+        .expect("the replacement's unique name")
+        .to_string();
+    assert_ne!(new_name, old_name, "the reconnect brings a new unique name");
+    let fillers = w13_use_up_quota(&replacement, W13_RULES).await;
+    let snapshots = w13_count(&calls, "GetManagedObjects", "/");
+    let swapped = tokio::time::Instant::now();
+    hytte_bus::test_support::pooled(hytte_bus::BusKind::System)
+        .install_fresh_connection_for_test(replacement)
+        .await;
+
+    // The first re-check registers from the new connection, and iwd takes
+    // it fresh, so the pump rediscovers.
+    let recheck = crate::wifi::RULE_RECHECK.after(0);
+    w13_until(
+        "a registration from the new connection",
+        recheck + BUDGET,
+        || w13_from(&agents, &new_name) >= 1,
+    )
+    .await;
+    let took = swapped.elapsed();
+    assert!(
+        took >= recheck && took < recheck + Duration::from_secs(5),
+        "registered from the new connection {took:?} after the reconnect: not at the first \
+         re-check"
+    );
+    w13_until("the rediscovery after the fresh re-check", BUDGET, || {
+        w13_count(&calls, "GetManagedObjects", "/") > snapshots
+    })
+    .await;
+    // Past the new pass's deadline and its registration, which iwd answers
+    // `AlreadyExists`: nothing more is rediscovered.
+    w13_until("the new pass's registration", BUDGET, || {
+        w13_from(&agents, &new_name) >= 2
+    })
+    .await;
+    assert_eq!(
+        w13_count(&calls, "GetManagedObjects", "/"),
+        snapshots + 1,
+        "more than one rediscovery while the rules are out"
+    );
+
+    // The broker has room again: the rules land, the watcher rediscovers,
+    // and the next pass's station rule is in (its re-read). The rules land
+    // at their tasks' next attempt, up to `hytte-bus`'s 30 s ceiling away.
+    for filler in fillers {
+        tokio::time::timeout(BUDGET, zbus::AsyncDrop::async_drop(filler))
+            .await
+            .expect("a filler's RemoveMatch");
+    }
+    w13_until(
+        "the rediscovery once the rules are back, and its pass's station re-read",
+        Duration::from_secs(30) + BUDGET,
+        || w13_read_after_snapshot(&calls, snapshots + 2),
+    )
+    .await;
+    watcher.task.abort();
+    println!("{CHILD_OK} {}", test_name(TEST));
+}
+
+/// Whether the station was read again (`GetAll` at [`STATION`], which only
+/// the re-read once its rule is in sends) after the `nth` snapshot (from 1).
+fn w13_read_after_snapshot(calls: &Mutex<Vec<String>>, nth: usize) -> bool {
+    let snapshot = "GetManagedObjects /";
+    let read = format!("GetAll {STATION}");
+    let calls = calls.lock().expect("calls");
+    calls
+        .iter()
+        .enumerate()
+        .filter(|(_, call)| *call == snapshot)
+        .nth(nth - 1)
+        .is_some_and(|(at, _)| calls[at..].contains(&read))
+}
+
+/// **A bus that refuses one of the three discovery rules from the start**
+/// (#1710). The broker allows three rules per connection and the watcher's
+/// three long-lived subscriptions need four (the owner's, zbus's rule
+/// following iwd's owner, and one each for `InterfacesAdded` and
+/// `InterfacesRemoved`), so whichever order their tasks add them in, one
+/// subscription is left out. Until #1710 the first discovery waited for it
+/// with no deadline: no snapshot, no network list, and iwd with no agent,
+/// answering `NoAgent` for every network that needs a passphrase. Now the
+/// pass waits [`super::DISCOVERY_RULES_DEADLINE`] and goes on without it.
+///
+/// That the snapshot comes no sooner than the deadline is the check that a
+/// rule was refused at all.
+///
+/// **Falsification:** drop `open_discovery`'s deadline and no snapshot is
+/// taken.
+#[tokio::test(flavor = "multi_thread")]
+async fn w13_a_discovery_rule_refused_from_the_start_costs_the_pass_its_deadline_only() {
+    const TEST: &str =
+        "w13_a_discovery_rule_refused_from_the_start_costs_the_pass_its_deadline_only";
+    let Some(address) = in_child(TEST) else {
+        return run_in_child(TEST, Some(3)).await;
+    };
+    let (_iwd, calls) = fake_iwd(
+        &address,
+        Script {
+            station: station_props("disconnected"),
+            ..Script::default()
+        },
+    )
+    .await;
+    let started = tokio::time::Instant::now();
+    let watcher = spawn_watcher();
+    let made = wait_calls(&calls, &["GetManagedObjects", "RegisterAgent"]).await;
+    assert!(
+        made.is_ok(),
+        "the pass never took its snapshot or registered the agent. Calls: {made:?}"
+    );
+    let took = started.elapsed();
+    assert!(
+        took >= super::DISCOVERY_RULES_DEADLINE,
+        "the snapshot came {took:?} in, before the deadline, so every rule was installed and \
+         this quota no longer refuses one"
+    );
+    watcher.task.abort();
+    println!("{CHILD_OK} {}", test_name(TEST));
+}
+
+/// **#1742 re-check, NIT-1: the production hand-off of the deadline's
+/// flag.** The watcher starts on a connection whose whole quota is spent, so
+/// its first pass's rules are all refused: the pass waits out its deadline,
+/// takes the snapshot (its network read held) and is overdue. Then the
+/// quota is freed and the rules land, for the first time, while the read is
+/// out and before the pump starts. A first landing comes with no
+/// `Resubscribed` marker, and iwd may have answered the snapshot before it,
+/// so the only thing that sends the pass back to discovery is the flag the
+/// pass hands its pump. The hermetic tests drive a copy of that hand-off;
+/// this one runs `run_wifi_watcher`'s own.
+///
+/// **Falsification:** hand the pump `Rules { overdue: false, ..rules }` at
+/// `run_wifi_watcher`'s call to `pump_iwd_events` and no snapshot follows
+/// the release.
+#[tokio::test(flavor = "multi_thread")]
+async fn w13_an_overdue_pass_whose_rules_land_during_its_snapshot_rediscovers() {
+    const TEST: &str = "w13_an_overdue_pass_whose_rules_land_during_its_snapshot_rediscovers";
+    let Some(address) = in_child(TEST) else {
+        return run_in_child(TEST, Some(W13_RULES)).await;
+    };
+    let (held_tx, held_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let (_iwd, calls) = fake_iwd(
+        &address,
+        Script {
+            station: station_props("connected"),
+            networks: vec![(HOME_NET, "home")],
+            // The first pass's network read, before its pump starts.
+            hold: Some(Hold {
+                nth: 1,
+                held: held_tx,
+                release: release_rx,
+            }),
+            ..Script::default()
+        },
+    )
+    .await;
+    let seen = monitor(&address).await;
+
+    // The pool's own connection first, then the replacement with its whole
+    // quota spent, installed before the watcher asks for anything.
+    let pool = hytte_bus::test_support::pooled(hytte_bus::BusKind::System);
+    w13_until("the pooled connection", BUDGET, || {
+        futures_util::FutureExt::now_or_never(pool.is_connected_for_test()) == Some(true)
+    })
+    .await;
+    let replacement = hytte_bus::test_support::connect(&address)
+        .await
+        .expect("build the replacement connection");
+    let fillers = w13_use_up_quota(&replacement, W13_RULES).await;
+    pool.install_fresh_connection_for_test(replacement).await;
+    let watcher = spawn_watcher();
+
+    tokio::time::timeout(BUDGET, held_rx)
+        .await
+        .expect("the first pass never reached its network read")
+        .expect("the fake dropped its hold");
+    assert_eq!(w13_count(&calls, "GetManagedObjects", "/"), 1);
+
+    // Room again. Every `AddMatch` the broker routes after the fillers'
+    // `RemoveMatch` is taken, so the baseline is read once they are gone and
+    // the monitor has caught up; wait for each of the pass's three rules to
+    // be asked for again, then let the broker answer.
+    for filler in fillers {
+        tokio::time::timeout(BUDGET, zbus::AsyncDrop::async_drop(filler))
+            .await
+            .expect("a filler's RemoveMatch");
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let adds = |member: &str| {
+        seen.lock()
+            .expect("seen")
+            .iter()
+            .filter(|c| c.starts_with("org.freedesktop.DBus AddMatch") && c.contains(member))
+            .count()
+    };
+    let before = (
+        adds("NameOwnerChanged"),
+        adds("InterfacesAdded"),
+        adds("InterfacesRemoved"),
+    );
+    w13_until(
+        "the three discovery rules asked for again",
+        Duration::from_secs(30) + BUDGET,
+        || {
+            adds("NameOwnerChanged") > before.0
+                && adds("InterfacesAdded") > before.1
+                && adds("InterfacesRemoved") > before.2
+        },
+    )
+    .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        w13_count(&calls, "GetManagedObjects", "/"),
+        1,
+        "the pass was sent back to discovery before its snapshot was released"
+    );
+    release_tx.send(()).expect("the fake is waiting");
+
+    w13_until(
+        "a rediscovery after the overdue pass's rules landed during its snapshot",
+        BUDGET,
+        || w13_count(&calls, "GetManagedObjects", "/") > 1,
+    )
+    .await;
+    watcher.task.abort();
     println!("{CHILD_OK} {}", test_name(TEST));
 }

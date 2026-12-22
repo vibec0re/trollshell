@@ -2634,11 +2634,7 @@ where
     // nothing new is not a step worth an `info!` line.
     let mut verdict_check = false;
     say_fallback_step(first, state, None, grace, starting, verdict_check);
-    // The start-up read that found networkd gone has seen the verdict as it
-    // stood; only one sent after it moves `Stopped` (#1740 review).
-    if matches!(state, Fallback::Stopped { .. }) {
-        verdict.mark_unchanged();
-    }
+    mark_verdict_seen_on_stop(&mut verdict, first, state);
     // A running `NetworkManager` that keeps failing to answer is read again
     // every 10 s, and said once, not every time (#1713 review), on a latch
     // per read (#1718 review).
@@ -2759,12 +2755,7 @@ where
             nm_failing = NmFailing::new();
         }
         say_fallback_step(state, next, sign, grace, starting, verdict_check);
-        // A step into `Stopped` was ended by a question or a read that has just
-        // found networkd gone: a verdict the poll sent before that says nothing
-        // about it, so only one sent after it moves the step (#1740 review).
-        if matches!(next, Fallback::Stopped { .. }) && !matches!(state, Fallback::Stopped { .. }) {
-            verdict.mark_unchanged();
-        }
+        mark_verdict_seen_on_stop(&mut verdict, state, next);
         state = next;
     }
 }
@@ -3353,6 +3344,41 @@ impl Fallback {
     }
 }
 
+/// Mark the poll's verdict seen on a step into [`Fallback::Stopped`] (#1740
+/// review, LOW-1): that step was ended by a question or a read that has just
+/// found networkd gone, so a verdict the poll sent before it says nothing
+/// about it, and only one sent after it moves the step.
+fn mark_verdict_seen_on_stop(
+    verdict: &mut tokio::sync::watch::Receiver<Manages>,
+    from: Fallback,
+    to: Fallback,
+) {
+    if matches!(to, Fallback::Stopped { .. }) && !matches!(from, Fallback::Stopped { .. }) {
+        verdict.mark_unchanged();
+    }
+}
+
+/// Say networkd's return by the poll's verdict, with no sign, from a step
+/// that waits for it without the rule (#1740 review, NIT-1), at `info!` as
+/// the rule-in path says the same move. Whether it was one.
+fn say_back_by_verdict(from: Fallback, to: Fallback, sign: Option<OwnerSign>) -> bool {
+    let one = matches!(
+        (from, to, sign),
+        (
+            Fallback::Stopped { .. } | Fallback::NmFailed { .. } | Fallback::NmAbsent,
+            Fallback::Running,
+            None
+        )
+    );
+    if one {
+        tracing::info!(
+            "networkd: systemd-networkd answers again and NetworkManager is not running; \
+             keeping systemd-networkd as the link source"
+        );
+    }
+    one
+}
+
 /// Say one step of [`fallback_reading`] that is worth saying: from `from` to
 /// `to`, moved by `sign` if a sign moved it, `starting` while neither a sign
 /// nor a verdict has moved the watch yet ([`say_start_up_step`]), and
@@ -3366,6 +3392,9 @@ fn say_fallback_step(
     verdict_check: bool,
 ) {
     if starting && say_start_up_step(from, to) {
+        return;
+    }
+    if say_back_by_verdict(from, to, sign) {
         return;
     }
     match (from, to, sign) {
@@ -3448,16 +3477,6 @@ fn say_fallback_step(
                  keeping it as the link source and reading it again"
             );
         }
-        // A verdict brought networkd back (the rule, which says so itself, is
-        // out): said as the rule-in path says the same move (#1740 review).
-        (
-            Fallback::Stopped { .. } | Fallback::NmFailed { .. } | Fallback::NmAbsent,
-            Fallback::Running,
-            None,
-        ) => tracing::info!(
-            "networkd: systemd-networkd answers again and NetworkManager is not running; keeping \
-             systemd-networkd as the link source"
-        ),
         (Fallback::ReadNmForIdle, Fallback::Running, _) => tracing::info!(
             "networkd: NetworkManager is not running after all; keeping systemd-networkd as the \
              link source"

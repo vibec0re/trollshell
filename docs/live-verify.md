@@ -6248,10 +6248,88 @@ color-scheme` → `'prefer-light'`), open the Settings drawer: the "Dark
      for this shell; reacting as to its owner change". When the quota is
      freed, iwd logs the debug "wifi: the bus has installed the iwd match
      rules again; rediscovering".
-  7. Known cost, not a defect (tracked in #1743): after an NM outage longer
-     than 10 s, the rule's return renews the NM agent once more, which can
-     close a passphrase prompt that is open at that moment. `main` had no
-     agent at all in that window.
+  7. Fixed since #1746 (see its entry below): with #1742 alone, after an NM
+     outage longer than 10 s, the rule's return renewed the NM agent once
+     more, which could close a passphrase prompt open at that moment. The
+     rule's return now sends a check, which never sends `Unregister`.
+
+- [ ] **(#1746)** The NetworkManager secret-agent registrar re-checks its
+      registration with a "check", one `RegisterWithCapabilities` that never
+      sends `Unregister`, where #1742's re-checks renewed it and so closed an
+      open Wi-Fi passphrase prompt once per NM outage longer than 10 s (#1743
+      item 1). Step 7 of #1742 above is that cost, now gone from the rule-lost
+      path; a `Lagged` with the rule in still renews and can still close a
+      prompt, as on `main`. **The rule-lost path and the "another holder"
+      case need a system bus at its match-rule quota, or a policy that
+      refuses the `NameOwnerChanged` rule, after the shell's own connection
+      reconnects; a normal desktop cannot reach them.** The real-bus tests
+      `a_rule_lost_on_a_reconnect_and_refused_checks_from_the_new_connection`,
+      `another_holder_during_an_outage_is_taken_over_once_it_leaves` and
+      `an_nm_owner_change_with_the_rule_in_renews` (`wifi/mod.rs`) stand in
+      for them. What a real box can check is that a healthy bus regressed
+      nothing. Run with `RUST_LOG=hytte_services=debug` and
+      `journalctl --user -fu trollshell`:
+  1. Healthy bus, NM restart: `sudo systemctl restart NetworkManager`. The
+     journal shows "wifi_nm: secret agent registered with NM" once, as
+     before, and joining a secured network still prompts. No line mentions
+     "by a check" or "re-checking".
+  2. A passphrase prompt left open across an NM restart: start joining a
+     secured network, leave the passphrase prompt open, and run
+     `sudo systemctl restart NetworkManager`. NM's own request dies with the
+     old NM, which #1746 does not change. The new NM gets a renewal, so
+     "wifi_nm: secret agent registered with NM" appears once, and joining
+     again prompts again.
+  3. No new log lines at steady state: leave the shell idle for a few
+     minutes, and reconnect nothing. No "wifi_nm: a check of the secret
+     agent's registration" and no "wifi_nm: NM already holds" line appears.
+     With the rule in, every wake is a renewal through the same calls, ramp
+     and lines as before #1746.
+  4. A second shell for the same user on a healthy bus
+     (`cargo run -p trollshell` in a nested niri) is unchanged: the one
+     started second warns "wifi_nm: secret agent registration failed — NM
+     will not ask this shell for Wi-Fi or VPN secrets until it succeeds. …"
+     once, and its renewal ramp takes over when the first exits, as on
+     `main`. This is the renewal path, not a check.
+  5. VM only (a low `max_match_rules_per_connection` on the system
+     `dbus-daemon`, after a reconnect of the shell's connection), the
+     rule-out path. Each re-check logs the debug "wifi: the bus has not
+     installed the NameOwnerChanged rule; re-checking NetworkManager and the
+     NM agent's registration". The first re-check registers by a check, once,
+     at INFO: "wifi_nm: secret agent registered with NM by a check: NM held
+     none for this shell". Later re-checks, and the marker when the rule
+     comes back, are answered "already registered" and log only the debug
+     "wifi_nm: NM already holds a secret agent under this shell's identifier;
+     leaving it alone", with nothing at INFO or above. `dbus-monitor` on the
+     system bus shows `RegisterWithCapabilities` from the shell's new unique
+     name and **no `Unregister` at any point**. A passphrase prompt open
+     during the outage is not closed, and a prompt after it still works.
+  6. VM only, a reconnect slower than 10 s: the first check can go
+     unanswered, with one WARN "wifi_nm: a check of the secret agent's
+     registration with NM went unanswered — NM may hold none for this shell,
+     … Checking again with backoff; this line does not repeat while the
+     failure does". The check that then registers retracts it at INFO with
+     "wifi_nm: secret agent registered with NM by a check, after earlier
+     attempts failed: NM held none for this shell". The inconclusive-probe
+     ERROR "wifi_backend: probe inconclusive — …" at the first re-check is
+     unchanged from #1742.
+  7. VM only, another holder (a second trollshell for the same user, or a
+     scripted client registering the same identifier, which NM keys by
+     identifier and uid rather than by sender): while it holds the
+     identifier, this shell warns once, "wifi_nm: NM already holds a secret
+     agent under this shell's identifier, and not one this connection
+     registered: another process for this user (most likely a second
+     trollshell), … this line does not repeat while the failure does", then
+     logs the debug "wifi_nm: NM still holds a secret agent under this
+     shell's identifier that this connection did not register". It keeps
+     checking on the ramp, up to every 30 s, and never sends `Unregister`.
+     Once the other holder exits, the next check registers and retracts the
+     warning at INFO with "wifi_nm: secret agent registered with NM by a
+     check, after earlier attempts failed: NM held none for this shell".
+  8. VM only, `sudo systemctl restart NetworkManager` during the outage: a
+     re-check sees NM change hands and treats the new NM as holding nothing
+     for this shell, so the first check registers fresh with "…by a check: NM
+     held none for this shell" rather than reading an "already registered"
+     from another shell as its own.
 
 ## Bluetooth
 

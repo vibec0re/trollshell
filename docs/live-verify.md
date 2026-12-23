@@ -6248,10 +6248,10 @@ color-scheme` → `'prefer-light'`), open the Settings drawer: the "Dark
      for this shell; reacting as to its owner change". When the quota is
      freed, iwd logs the debug "wifi: the bus has installed the iwd match
      rules again; rediscovering".
-  7. Known cost, not a defect (tracked in #1743): after an NM outage longer
-     than 10 s, the rule's return renews the NM agent once more, which can
-     close a passphrase prompt that is open at that moment. `main` had no
-     agent at all in that window.
+  7. Fixed since #1746 (see its entry below): with #1742 alone, after an NM
+     outage longer than 10 s, the rule's return renewed the NM agent once
+     more, which could close a passphrase prompt open at that moment. The
+     rule's return now sends a check, which never sends `Unregister`.
 
 - [ ] **(#1746)** The NetworkManager secret-agent registrar re-checks its
       registration with a "check", one `RegisterWithCapabilities` that never

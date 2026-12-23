@@ -15,10 +15,16 @@
 //! `takeover_reading` and `fallback_reading` (the owner subscription, then
 //! networkd's links). The networkd watches hand it an `OwnerRule`, whose wait
 //! gives up after `NETWORKD_RECHECK` and reads without the rule, and which
-//! takes a rule that lands later as a hole (#1713 review, LOW-3). `wifi`'s
+//! takes a rule that lands later as a hole (#1713 review, LOW-3). The `BlueZ`
+//! device watch's two first waits, `listen` and `wait_for_bluez`, hand it an
+//! `OwnerRule` of their own, whose wait gives up after `BLUEZ_RECHECK` (10 s)
+//! with one `warn!` and asks without the rule (#1741). `wifi`'s
 //! `open_discovery` has an extra step between the receivers and the wait, so
-//! it orders its own. Three sites must go on meanwhile, so they wait beside
-//! their work rather than before it:
+//! it orders its own; since #1742 that wait has a deadline too,
+//! `DISCOVERY_RULES_DEADLINE` (5 s), past which the pass takes its snapshot
+//! without the missing rule and starts its pump as with a rule out. Three
+//! sites must go on meanwhile, so they wait beside their work rather than
+//! before it:
 //!
 //! - the iwd station's subscription is waited for by `wifi`'s event pump, as
 //!   one of its arms, so the network read and the agent registration do not
@@ -43,7 +49,23 @@
 //! that has seen it resolve is told nothing by it, or by the item stream,
 //! when a reconnect costs the rule and the bus refuses it on the new
 //! connection. [`RuleWatch`] adds that edge, for a consumer with a fallback
-//! to switch on while the rule is out.
+//! to switch on while the rule is out (#1710). Its consumers:
+//!
+//! - `bluetooth`'s pairing agent, above (#1737);
+//! - `networkd`'s two watches, `takeover_reading` and `fallback_reading`,
+//!   whose `NETWORKD_RECHECK` questions for a bus that refuses the rule from
+//!   the start are asked after a loss too (#1738, #1740);
+//! - `bluetooth`'s device fold (`fold`), which asks the bus who owns
+//!   `org.bluez` on `BLUEZ_RECHECK` while its owner rule is out (#1741);
+//! - `wifi`'s iwd event pump (`pump_iwd_events`), which re-checks iwd's agent
+//!   with one `RegisterAgent` on `wifi`'s `RULE_RECHECK` while one of its
+//!   three long-lived rules is out, and ends the pass once all three are
+//!   back (#1742);
+//! - `wifi`'s NM secret-agent renewal (`follow_daemon_changes`), which while
+//!   its `NameOwnerChanged` rule is out asks the bus who owns
+//!   `NetworkManager`'s name on the same `RULE_RECHECK` and has the
+//!   registrar check the agent's registration, never renew it; the marker
+//!   that ends such an outage checks too (#1742, #1743).
 
 use hytte_bus::SignalSubscription;
 

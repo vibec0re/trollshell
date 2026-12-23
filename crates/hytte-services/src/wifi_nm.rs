@@ -25,9 +25,9 @@
 //!   an existing profile, so it can never join a never-before-seen network.
 //!
 //! Either way the dict/profile carries **no passphrase**: NM therefore asks the
-//! registered secret agent (see `ensure_nm_agent_registered` and the `wifi::nm_agent`
-//! module) for it via `GetSecrets`, which drives the same prompt overlay the iwd
-//! backend uses.
+//! registered secret agent (see `ensure_nm_agent_registered_via` and the
+//! `wifi::nm_agent` module) for it via `GetSecrets`, which drives the same prompt
+//! overlay the iwd backend uses.
 
 use futures_signals::signal::Mutable;
 use futures_util::StreamExt;
@@ -1670,8 +1670,12 @@ const NM_ALREADY_REGISTERED_MESSAGE: &str =
 /// is what resolves it: the holder may be *this* connection (a renewal nobody
 /// needed), a stale registration from this process's previous unique name
 /// that NM has not dropped yet (the window right after a bus reconnect), or a
-/// different process entirely (a second shell for the same user).
-fn is_already_registered(err: &hytte_bus::BusError) -> bool {
+/// different process entirely (a second shell for the same user). A check
+/// ([`check_nm_agent_registered_via`]) never escalates it: the `wifi`
+/// registrar classifies it too, as held, and reads it as this shell's only
+/// once this connection has registered, and as another holder's to keep
+/// checking for before that.
+pub(crate) fn is_already_registered(err: &hytte_bus::BusError) -> bool {
     matches!(
         err,
         hytte_bus::BusError::Permanent { reason, dbus_name: Some(name) }
@@ -1682,7 +1686,8 @@ fn is_already_registered(err: &hytte_bus::BusError) -> bool {
 
 /// A call to NM's `AgentManager` on the pooled system connection — the one the
 /// secret agent is exported on, so NM records the unique name that serves it.
-fn agent_manager() -> hytte_bus::CallBuilder<()> {
+/// The `wifi` registrar's production manager, and [`unregister_nm_agent`]'s.
+pub(crate) fn agent_manager() -> hytte_bus::CallBuilder<()> {
     hytte_bus::call(BusKind::System, NM_NAME)
 }
 
@@ -1698,7 +1703,7 @@ fn agent_manager() -> hytte_bus::CallBuilder<()> {
 /// Takes the call builder rather than building it, so the `nm_agent` system
 /// tests can drive this exact wire body against a fake `AgentManager` on a
 /// throwaway bus; production reaches it only through
-/// [`ensure_nm_agent_registered`].
+/// [`ensure_nm_agent_registered_via`] and [`check_nm_agent_registered_via`].
 async fn register_nm_agent_via(
     manager: hytte_bus::CallBuilder<()>,
 ) -> Result<(), hytte_bus::BusError> {
@@ -1712,8 +1717,9 @@ async fn register_nm_agent_via(
         .await
 }
 
-/// Register our secret agent with NM's `AgentManager`, converging on "the
-/// registration NM holds is this connection's" whatever it held before.
+/// Register our secret agent with NM's `AgentManager` (`manager` builds each
+/// call), converging on "the registration NM holds is this connection's"
+/// whatever it held before.
 ///
 /// Called by the `wifi` service's registrar on start-up and again on every
 /// renewal (NM restarted, the system bus reconnected, a hole in the
@@ -1726,7 +1732,8 @@ async fn register_nm_agent_via(
 ///   succeeds. The renewal was unnecessary, and it is not free: NM drops any
 ///   `GetSecrets` it had in flight with the agent it just removed. That is why
 ///   the registrar renews only on events that usually mean the registration
-///   is already gone (see `wifi::DaemonChange`).
+///   is already gone (see `wifi::DaemonChange`), and only checks
+///   ([`check_nm_agent_registered_via`]) where it may well still be held.
 /// - **The holder was our previous unique name** — NM has not yet processed
 ///   its disappearance after a reconnect. `Unregister` answers `NotRegistered`
 ///   (it only ever removes the *caller's* agent), the second register is
@@ -1736,24 +1743,18 @@ async fn register_nm_agent_via(
 /// - **The holder is another process** (a second shell for this user). Same
 ///   as above, except it never clears: the registrar keeps retrying at its
 ///   capped backoff, quietly, and takes over the moment the other one exits.
+///   A check that finds it so before this connection has registered does
+///   the same without the `Unregister` (#1746 review, LOW-1).
+///
+/// `manager` is the seam [`register_nm_agent_via`] describes, and is called
+/// once per D-Bus call made, because a [`hytte_bus::CallBuilder`] is consumed
+/// by `send`. Production passes [`agent_manager`].
 ///
 /// # Errors
 ///
 /// Returns a [`hytte_bus::BusError`] if the registration fails — NM is not
 /// running, policy refuses the agent, or the identifier is still held by
 /// someone other than this connection.
-pub(crate) async fn ensure_nm_agent_registered() -> Result<(), hytte_bus::BusError> {
-    ensure_nm_agent_registered_via(agent_manager).await
-}
-
-/// [`ensure_nm_agent_registered`] over an injectable `AgentManager` call — the
-/// seam [`register_nm_agent_via`] describes. `manager` is called once per
-/// D-Bus call made, because a [`hytte_bus::CallBuilder`] is consumed by
-/// `send`.
-///
-/// # Errors
-///
-/// As [`ensure_nm_agent_registered`].
 pub(crate) async fn ensure_nm_agent_registered_via(
     manager: impl Fn() -> hytte_bus::CallBuilder<()>,
 ) -> Result<(), hytte_bus::BusError> {
@@ -1777,6 +1778,34 @@ pub(crate) async fn ensure_nm_agent_registered_via(
     }
 }
 
+/// One `RegisterWithCapabilities` on `manager`, with **no escalation**: the
+/// `wifi` registrar's check (#1743), for where NM may well hold this
+/// connection's registration already.
+///
+/// NM refuses a second registration under the same identifier for the same
+/// user harmlessly, before it creates anything (`PermissionDenied` "An agent
+/// with this ID is already registered for this user.", `NetworkManager`
+/// 1.58.1's `nm-agent-manager.c:474-481`), and [`is_already_registered`]
+/// matches that answer. The damage a renewal can do is
+/// [`ensure_nm_agent_registered_via`]'s escalation of it: NM's `Unregister`
+/// sends the removed agent `CancelGetSecrets`, and fails a secrets request
+/// with no other agent to move on to with `NoSecrets`, so a passphrase prompt
+/// open at that moment closes. This makes the one attempt and hands NM's
+/// answer back for the registrar to read; it never sends `Unregister`.
+///
+/// Sent `no_auto_start()`: the registrar sends a check on a timer of its
+/// own, and one that lands just after NM has stopped must not start it again
+/// (#1551). A stopped NM answers the bus's `NameHasNoOwner`.
+///
+/// # Errors
+///
+/// NM's or the bus's answer, unread: see the registrar for what each means.
+pub(crate) async fn check_nm_agent_registered_via(
+    manager: hytte_bus::CallBuilder<()>,
+) -> Result<(), hytte_bus::BusError> {
+    register_nm_agent_via(manager.no_auto_start()).await
+}
+
 /// `Unregister` on `manager` — the seam [`register_nm_agent_via`] describes.
 async fn unregister_nm_agent_via(
     manager: hytte_bus::CallBuilder<()>,
@@ -1792,7 +1821,7 @@ async fn unregister_nm_agent_via(
 
 /// Withdraw our secret-agent registration from NM's `AgentManager`.
 ///
-/// The counterpart to [`ensure_nm_agent_registered`], and necessary because
+/// The counterpart to [`ensure_nm_agent_registered_via`], and necessary because
 /// the two halves of an agent have different lifetimes. Dropping the
 /// [`hytte_bus::ExportHandle`] unmounts the object, but NM does not track the
 /// object — it recorded the *unique connection name* the registration arrived

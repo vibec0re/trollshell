@@ -1358,7 +1358,14 @@ async fn follow_daemon_changes<W, S, Q, QF, P, PF, A, AF, L, LF>(
     // One re-check's reaction: the change its question found, or else just
     // the check every re-check sends.
     let rechecked = async |change: Option<DaemonChange>| match change {
-        Some(change) => react(change, Ask::Check).await,
+        Some(change) => {
+            // NM changed hands, so its registry is empty: what the registrar
+            // knows of this shell's registration describes the old NM.
+            if matches!(change, DaemonChange::Owner { .. }) {
+                lost().await;
+            }
+            react(change, Ask::Check).await;
+        }
         None => ask(Ask::Check).await,
     };
 
@@ -2904,9 +2911,13 @@ mod tests {
             seen.woke,
             [(10, Ask::Check), (20, Ask::Check), (25, Ask::Check)]
         );
-        assert!(
-            seen.lost.is_empty(),
-            "a rule that was never in was not lost: {:?}",
+        // Each new NM instance the re-checks found (20 s and 25 s) is told
+        // of as a loss, since it emptied NM's registry; the rule itself was
+        // never in, so nothing else is.
+        assert_eq!(
+            seen.lost.len(),
+            2,
+            "one loss per NM that changed hands: {:?}",
             seen.lost
         );
     }
@@ -3308,6 +3319,94 @@ mod tests {
             "registered at {registered_at} ms, not within the ramp's ceiling of the other \
              shell's exit at 100 s: {attempts:?}"
         );
+    }
+
+    /// **#1746 re-check, LOW-A.** The rule goes at 5 s and the first re-check
+    /// registers fresh, so the registrar knows it holds the identifier. NM
+    /// restarts at 40 s and a second shell takes the identifier at once. The
+    /// 95 s re-check finds NM changed hands and checks, and NM refuses it as
+    /// already registered; the registrar must not read that as this shell's,
+    /// since the fact described the old NM. The other shell exits at 120 s
+    /// and this one registers within the ramp's ceiling.
+    ///
+    /// **Falsification:** drop the `lost()` call on an `Owner` change in
+    /// `rechecked` and the registrar parks, never registering.
+    #[tokio::test(start_paused = true)]
+    async fn an_nm_restart_a_recheck_sees_is_taken_over_once_the_other_leaves() {
+        use super::nm_registrar::{REGISTER_RETRY, Wake, answer, run_registrar};
+        const SETTLE: Duration = Duration::from_millis(10);
+        let started = tokio::time::Instant::now();
+        let at_ms = || {
+            u64::try_from(started.elapsed().as_millis()).expect("a test runs for less than an age")
+        };
+        let (rule_tx, rule_rx) = tokio::sync::watch::channel(true);
+        let rule = Rule {
+            installed: rule_rx,
+            armed: Cell::new(0),
+        };
+        let (item_tx, item_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut items = futures_util::stream::unfold(item_rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        })
+        .boxed_local();
+        let wake = std::sync::Arc::new(Wake::default());
+        let holder = Cell::new(Holder::Nobody);
+        let nm = Cell::new(":1.5");
+        let attempts = RefCell::new(Vec::new());
+        let registrar = run_registrar(
+            wake.clone(),
+            |how| {
+                attempts.borrow_mut().push((at_ms(), how));
+                let outcome = match (holder.get(), how) {
+                    (Holder::Nobody, _) | (Holder::Us, Ask::Renew) => {
+                        holder.set(Holder::Us);
+                        Ok(())
+                    }
+                    (Holder::Us, Ask::Check) | (Holder::Other, _) => Err(already_registered()),
+                };
+                std::future::ready(answer(how, outcome))
+            },
+            REGISTER_RETRY,
+            SETTLE,
+        );
+        let following = follow_daemon_changes(
+            &rule,
+            &mut items,
+            || std::future::ready(Ok(Some(nm.get().to_owned()))),
+            |_| std::future::ready(false),
+            |how| {
+                wake.ask(how);
+                std::future::ready(())
+            },
+            || {
+                wake.lost();
+                std::future::ready(())
+            },
+        );
+        let play = async {
+            let at = |secs| tokio::time::sleep_until(started + Duration::from_secs(secs));
+            at(5).await;
+            rule_tx.send_replace(false);
+            holder.set(Holder::Nobody);
+            at(40).await;
+            nm.set(":1.9");
+            holder.set(Holder::Other);
+            at(100).await;
+            item_tx
+                .send(SignalItem::Resubscribed)
+                .expect("the loop reads its items");
+            rule_tx.send_replace(true);
+            at(120).await;
+            holder.set(Holder::Nobody);
+            std::future::pending::<()>().await;
+        };
+        let _ = tokio::time::timeout(
+            Duration::from_secs(400),
+            futures_util::future::join3(registrar, following, play),
+        )
+        .await;
+        let attempts = attempts.into_inner();
+        assert_eq!(holder.get(), Holder::Us, "{attempts:?}");
     }
 
     /// NM's refusal of a registration under an identifier it already holds

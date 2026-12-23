@@ -94,10 +94,10 @@
 //! The fact can be wrong both ways, in cases nothing here can see:
 //!
 //! - **Set when it should not be.** A second reconnect within one outage
-//!   (the rule is already out, so nothing reports the new unique name), or
-//!   an NM that restarted between two re-checks with no check in between
-//!   finding it gone. Another holder that takes the identifier in that gap
-//!   still reads as this shell's.
+//!   (the rule is already out, so nothing reports the new unique name).
+//!   Another holder that takes the identifier in that gap still reads as
+//!   this shell's. (A re-check that finds NM changed hands is told of as a
+//!   loss, which clears the fact.)
 //! - **Clear when it should not be.** A registration that lands from the new
 //!   connection before the watch has seen the old one's rule go. NM then
 //!   holds this shell's agent and asks it for secrets, but the checks read
@@ -565,8 +565,10 @@ fn log_held_elsewhere(report: retry::Report, attempt: u32, verdict: retry::Step)
             attempt,
             retry_in_secs,
             "wifi_nm: NM already holds a secret agent under this shell's identifier, and not one \
-             this connection registered: most likely another trollshell for this user. NM asks \
-             it, not this shell, for Wi-Fi and VPN secrets. Checking again with backoff, never \
+             this connection registered: another process for this user (most likely a second \
+             trollshell), or this shell's own registration, made just before its bus \
+             connection was seen to reconnect. NM asks that agent, not necessarily this \
+             shell, for Wi-Fi and VPN secrets. Checking again with backoff, never \
              withdrawing it, so this shell registers once it is gone; this line does not repeat \
              while the failure does"
         );
